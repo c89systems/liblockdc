@@ -22,6 +22,20 @@ Normal host and release Make targets provision the required dependency trees
 automatically. The low-level `scripts/build.sh` helper assumes that the matching
 dependency root already exists.
 
+The normal SDK builds the single-file `pouch://` receiver and the importer
+for eligible legacy directories. To build the writable multifile receiver as
+well, configure a separate build after preparing the native dependencies.
+
+```sh
+cmake --preset debug -B build/pouch-multifile \
+  -DLOCKDC_ENABLE_POUCH_MULTIFILE=ON \
+  -DLOCKDC_DIST_DIR="$PWD/build/pouch-multifile/dist"
+cmake --build build/pouch-multifile
+```
+
+Use `pouch+multifile://` to open that receiver explicitly. See
+[Pouch settings and migration](pouch-open-settings-api.md).
+
 PostgreSQL's client/facade SDK is optional. Core builds default to
 `-DLOCKDC_BUILD_POSTGRES=OFF` and require no cpktdb installation. To prepare the
 optional provider SDK, native participant and its validation targets, use
@@ -127,7 +141,8 @@ exact core/provider commands when opening public headers directly. Run
 `make build` after `make clean` to restore the dependency headers, generated
 headers, and compilation database. For the optional PostgreSQL header, prepare
 its SDK and enable `LOCKDC_BUILD_POSTGRES=ON` as described above; keep that
-selection when running `make build`. No separate editor SDK is required.
+selection when running `make build`. The configuration parses ordinary
+`/* ... */` comments for Markdown hover and completion descriptions.
 
 Run the host release suites for the shipped x86_64 GNU and musl builds:
 
@@ -285,6 +300,7 @@ documents images, ports, endpoint exports, overrides and cleanup behavior.
 | --- | --- |
 | `include/lc/` | Public C API and version headers |
 | `src/` | Library implementation and native Lua binding |
+| `experiments/pouch_space/` | Single-file Pouch implementation and storage probes |
 | `lua/` | Public Lua facade |
 | `examples/` | Runnable C and Lua examples |
 | `tests/unit/` | Unit and transport checks |
@@ -293,6 +309,7 @@ documents images, ports, endpoint exports, overrides and cleanup behavior.
 | `scripts/` | Build, test, package and environment commands |
 | `devenv/` | Podman Kube service configuration and guidance |
 | `docs/` | API, storage and lifecycle guides |
+| `docs/archive/` | Multifile format and historical design references |
 
 ## Direct CMake use
 

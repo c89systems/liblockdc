@@ -9,16 +9,16 @@ while retaining those URLs as a supported compatibility mechanism.
 Select Pouch through a single absolute `pouch://` endpoint, for example
 `pouch:///var/lib/my-service/lockd-root`. The configured root is a file on
 platforms with container support. Eligible legacy directories migrate in
-place when no other application holds the root open. Set `disable_migration`
-to true to reject a legacy directory and leave it untouched. See
-[Pouch Space](pouch-space.md). The default is exclusive single-writer
-mode: one live process owns the root append path and normal acquire, update,
-release, queue, attachment, and query operations use the resident logstore fast
-path. Opening a second default writer for the same root fails instead of
-silently downgrading. Explicit shared-root writing remains available for callers
-that need multiple active local writers by adding `?single_writer=false`; that
-mode preserves correctness and process fencing but is not the primary
-performance target.
+place under exclusive ownership. Set `disable_migration=true` to leave a
+legacy directory in place and receive `pouch_migration_disabled`. New and
+existing container roots can open with either setting. See
+[the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
+
+Pouch opens in exclusive single-writer mode by default. Set
+`lc_pouch_settings.single_writer=0` with `LC_POUCH_SETTING_SINGLE_WRITER` for
+shared writers, or use `pouch.single_writer=false` in Lua. C also accepts the
+compatible `?single_writer=false` option. See the
+[storage guide](pouch-storage.md#create-and-open-a-root) for admission rules.
 
 `pouch+multifile://` selects the writable directory receiver when the library
 was built with `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON`. It uses the same settings
@@ -124,14 +124,10 @@ Each field resolves once during client construction, in this order:
 3. the equivalent `pouch://` endpoint query option;
 4. the established Pouch default.
 
-Compression omission inherits the existing root's stored mode; only new roots
-default to `none`. Explicit `none` or `zlib` requests synchronous whole-root
-conversion when different. Competing writers cause a warning and use of the
-stored mode, while conversion errors fail the open. See
-[compression changes on open](pouch-compression.md). Conversion retires one
-source segment or snapshot at a time; indexed collections roll their converted
-output into final canonical parts. Interrupted work resumes even if the next
-open omits compression; no client is admitted to a partly converted root.
+Compression omission inherits the existing root's stored mode. A new root
+defaults to `none`. An explicit different mode requests exclusive conversion.
+See [compression and conversion](pouch-compression.md) for writer admission,
+history pins, space requirements and interrupted work.
 
 The selected typed setting always wins. For C callers,
 `pouch_settings.compression = "none"` overrides both the legacy dedicated field
@@ -149,9 +145,7 @@ query options remain supported for C deployments; Lua accepts only the typed
 Common legacy options are:
 
 - `compression=zlib` for streaming at-rest zlib compression. Omission inherits
-  an existing root; explicitly changing mode converts it before open returns
-  when no other writers are active. Conversion resumes after interruption and
-  replaces one segment or snapshot at a time without a second root. See
+  an existing root. A change requires exclusive conversion. See
   [compression changes](pouch-compression.md).
 - `crypto_key_file=/path/to/pouch.key` with `crypto_generate_key_file=true` for
   encrypted local roots
@@ -169,8 +163,8 @@ Common legacy options are:
   throughput bound
 - `terminal_reclaim_min_bytes=<u64>` to set the minimum active-segment size
   before bounded terminal-history compaction seals it (default 1 MiB)
-- `queue_watch=true` to request filesystem-assisted queue wake-up where the
-  local filesystem supports it, with polling fallback otherwise
+- `queue_watch=true` to request queue notifications, with periodic rescans
+  for time-based and missed changes
 - `query_engine=index|scan` and `query_fallback_engine=index|scan` for the
   namespace query preference used at open
 - `query_indexing=false` for roots that never use indexed queries. This disables

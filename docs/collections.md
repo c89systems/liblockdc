@@ -1180,8 +1180,8 @@ CMOCKA_SKIP_FILTER='test_crash_*' bash scripts/valgrind.sh
 ```
 
 Follow the public C ABI policy when adding receiver fields. Collection leases,
-receiver methods, atomic edits and read preconditions now use core ABI 9,
-advancing once from ABI 8 in v0.25.0. Rebuild consumers and optional providers.
+receiver methods, atomic edits and read preconditions advanced core ABI 8
+in v0.25.0 to ABI 9. See [current ABI compatibility](c-api.md#abi-and-storage-compatibility).
 See [atomic edits](collection-edits.md) for range cuts, recovery descriptors and
 persistent retry outcomes. Ordinary appends remain independent operations.
 Count-retention layouts were introduced with ABI 7. Do not tie

@@ -1,91 +1,283 @@
 # liblockdc
 
-`liblockdc` is a C89/C90 client library for `lockd`, providing persistent state,
-ordered collections, leases, queues, attachments, queries, and built-in implicit
-XA transactions with coordinated commit, rollback, and recovery. It also
-includes Pouch, an embedded storage engine that makes these capabilities
-available directly inside your application without a separate `lockd` server.
+`liblockdc` is a C89/C90 SDK for leased state, attachments, queues, streamed
+queries, and transactions. Connect to a remote `lockd` server over HTTP/1.1,
+HTTP/2, or a Unix socket, or embed Pouch for local storage in the same process.
+Pouch also provides ordered collections, transactional inbox/outbox, and the
+journal for the built-in XA coordinator. An optional PostgreSQL provider can
+participate in that coordinator. C++98-compatible headers and a Lua facade
+are available.
 
-It ships static and shared libraries, C++98-compatible public headers, and a Lua
-facade.
+| Choose | When you need |
+| --- | --- |
+| Remote `lockd` | A separate server for networked clients. Supply its endpoint and, for mTLS, a combined PEM bundle. |
+| Embedded Pouch | A local file managed by your application. Use a `pouch://` endpoint and the same client and lease APIs. |
 
-## Capabilities
+## Install and link the C SDK
 
-- Built-in implicit XA for state and attachment changes, including recovery.
-- Ordered collections with immutable JSON entries, retention, LQL filtering,
-  incremental appends, collection leases, and atomic edits.
-- Leased state, queue delivery, attachments, and bounded byte streaming.
-- Mapped JSON through lonejson, streamed queries, and managed consumers.
-- Durable command receipts, inbox/outbox processing, retries, and dead letters.
-- Remote HTTP/1.1, HTTP/2, mTLS, and Unix domain socket transports.
-- Optional PostgreSQL participation in the existing XA coordinator.
-- C and Lua APIs with integrated libpslog diagnostics.
+Extract the [target SDK archive](docs/releases.md#sdk-archives) and its matching
+cpkt, libpslog, lonejson, and liblql SDKs. Each prefix should contain the
+archive's `include/` and `lib/` directories. Use a compiler and runtime
+compatible with the target SDK. For GNU shared builds, the supplied dependencies
+require glibc 2.43 or later.
 
-Collections and transactional messaging currently require Pouch. The managed XA
-coordinator uses a local Pouch journal; remote lockd participation in that
-coordinator is unsupported. See the feature guides below for backend limits.
+Save the C program in the next section as `quickstart.c` alongside this
+`CMakeLists.txt`.
 
-## Getting started
+```cmake
+cmake_minimum_required(VERSION 3.24)
+project(lockdc_quickstart LANGUAGES C)
 
-Use a [target SDK archive](docs/releases.md#sdk-archives), or build from source:
-
-```bash
-make build
-make test
+find_package(lockdc CONFIG REQUIRED COMPONENTS static)
+add_executable(quickstart quickstart.c)
+set_target_properties(quickstart PROPERTIES
+    C_STANDARD 90 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+target_link_libraries(quickstart PRIVATE lockdc::static)
 ```
 
-These commands prepare the native sanitizer build and run its debug tests. Make
-provisions the pinned compiler and dependency SDKs. See
-[development and verification](docs/development.md) for prerequisites, clangd
-setup, optional PostgreSQL builds, and the test layers. `make help` lists the
-available commands.
+Set the prefix list to your extracted SDK paths. For a cross build, select the
+target compiler or CMake toolchain on the first configure. Toolchains that
+restrict package discovery to specific roots need the SDK prefixes in their
+CMake package search roots.
 
-For local storage, select an absolute endpoint such as
-`pouch:///var/lib/my-service/lockd-root`. Configure it through
-[`lc_pouch_settings` or Lua's `pouch` table](docs/pouch-open-settings-api.md).
-For Lua installation and usage, see [the Lua SDK guide](docs/lua.md).
+```sh
+sdk=/absolute/path/to/sdk-prefixes
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$sdk/lockdc;$sdk/cpkt;$sdk/pslog;$sdk/lonejson;$sdk/liblql"
+cmake --build build
+```
+
+For shared linkage, request the `shared` component and link to
+`lockdc::shared`. See the [SDK archive guide](docs/releases.md#sdk-archives)
+for dependency and runtime layout.
+
+From a source checkout, `make build` prepares the pinned dependencies and
+builds the native Debug SDK and examples. Run `make test` for the Debug suite.
+See [development](docs/development.md) for prerequisites, clangd setup, local
+services, and the release matrix.
+
+## C example: write and read leased state
+
+This program opens a client, acquires a lease, updates a JSON document, streams
+the current state to stdout, and releases the lease. The source and sink are
+borrowed by each operation and closed by the caller.
+
+```c
+#include <lc/lc.h>
+#include <stdio.h>
+
+int main(int argc, char **argv)
+{
+    const char document[] = "{\"status\":\"ready\"}";
+    const char *endpoints[1];
+    lc_client_config config;
+    lc_pouch_settings settings;
+    lc_acquire_req request;
+    lc_update_opts update;
+    lc_get_res result = {0};
+    lc_client *client = NULL;
+    lc_lease *lease = NULL;
+    lc_source *credentials = NULL;
+    lc_source *body = NULL;
+    lc_sink *output = NULL;
+    lc_error error;
+    int rc;
+
+    if (argc != 2 && argc != 3) {
+        fprintf(stderr, "usage: %s ENDPOINT [CLIENT_BUNDLE.pem]\n", argv[0]);
+        return 1;
+    }
+
+    lc_error_init(&error);
+    lc_client_config_init(&config);
+    lc_acquire_req_init(&request);
+    lc_update_opts_init(&update);
+    endpoints[0] = argv[1];
+    config.endpoints = endpoints;
+    config.endpoint_count = 1;
+    config.default_namespace = "default";
+
+    if (argc == 3) {
+        rc = lc_source_from_file(argv[2], &credentials, &error);
+        if (rc != LC_OK)
+            goto done;
+        config.client_bundle_source = credentials;
+    } else {
+        lc_pouch_settings_init(&settings);
+        settings.set_mask = LC_POUCH_SETTING_DURABLE_SYNC;
+        settings.durable_sync = 1;
+        config.pouch_settings = &settings;
+    }
+
+    rc = lc_client_open(&config, &client, &error);
+    lc_source_close(credentials);
+    credentials = NULL;
+    if (rc != LC_OK)
+        goto done;
+
+    request.key = "quickstart";
+    request.owner = "quickstart-client";
+    request.ttl_seconds = 30;
+    rc = client->acquire(client, &request, &lease, &error);
+    if (rc != LC_OK)
+        goto done;
+
+    update.content_type = "application/json";
+    rc = lc_source_from_memory(document, sizeof(document) - 1, &body, &error);
+    if (rc == LC_OK)
+        rc = lease->update(lease, body, &update, &error);
+    if (rc == LC_OK)
+        rc = lc_sink_to_fd(1, &output, &error);
+    if (rc == LC_OK)
+        rc = lease->get(lease, output, NULL, &result, &error);
+    if (rc == LC_OK) {
+        rc = lease->release(lease, NULL, &error);
+        if (rc == LC_OK) {
+            lease = NULL;
+            puts("");
+        }
+    }
+
+done:
+    if (rc != LC_OK)
+        fprintf(stderr, "%d: %s\n", rc,
+                error.message ? error.message : "liblockdc operation failed");
+    lc_get_res_cleanup(&result);
+    lc_sink_close(output);
+    lc_source_close(body);
+    lc_source_close(credentials);
+    lc_lease_close(lease);
+    lc_client_close(client);
+    lc_error_cleanup(&error);
+    return rc == LC_OK ? 0 : 1;
+}
+```
+
+Run it with a fresh Pouch file. The second invocation reopens the same store.
+For ordinary local usage, keep the file in a directory writable by the
+application.
+
+```sh
+work=$(mktemp -d)
+./build/quickstart "pouch://$work/store"
+./build/quickstart "pouch://$work/store"
+```
+
+Each run prints `{"status":"ready"}`. With a running mTLS-enabled `lockd`
+and a bundle containing the CA, client certificate and private key, use the
+same executable with the server endpoint and bundle.
+
+```sh
+./build/quickstart https://lockd.example.com:19441 /absolute/path/to/client.pem
+```
+
+For a collection example, run this from a source checkout after `make build`.
+The [complete collection program](examples/collection_journal.c) demonstrates
+idempotent appends, streaming reads, resume cursors and retention.
+
+```sh
+work=$(mktemp -d)
+./build/debug/examples/lc_example_collection_journal "pouch://$work/journal"
+```
+
+## Lua example: encrypted local Pouch
+
+Install the matching C SDK and Lua rocks as described in the
+[Lua guide](docs/lua.md#distribution-model). Save this as `quickstart.lua`
+and run it with the interpreter that has those rocks installed.
+
+```lua
+local lockdc = require("lockdc")
+local root = assert(arg[1], "supply an absolute Pouch file path")
+assert(root:sub(1, 1) == "/", "Pouch requires an absolute path")
+
+local function check(value, err)
+  if value == nil then
+    error(err.message, 2)
+  end
+  return value
+end
+
+local client = check(lockdc.open({
+  endpoints = { "pouch://" .. root },
+  default_namespace = "default",
+  pouch = {
+    durable_sync = true,
+    compression = "zlib",
+    crypto_key_file = root .. ".key",
+    crypto_generate_key_file = true,
+  },
+}))
+
+local lease = check(client:acquire({
+  key = "quickstart",
+  owner = "lua-quickstart",
+  ttl_seconds = 30,
+}))
+check(lease:update_json({ status = "ready" }))
+check(lease:release())
+local value = check(client:read_json({ key = "quickstart" }))
+print(value.status)
+client:close()
+```
+
+```sh
+work=$(mktemp -d)
+lua quickstart.lua "$work/store"
+lua quickstart.lua "$work/store"
+```
+
+The program prints `ready` and reuses the key file on the second open.
+The key file is separate from the encrypted store. Keep it available when
+backing up or moving the store.
+
+## How single-file Pouch works
+
+- **One file per root.** The container holds namespace records, collection
+  streams, indexes, transaction decisions, and storage metadata. It starts at
+  10 MiB and grows in 1 MiB increments. The engine streams large bodies through
+  bounded buffers and reuses space inside the file after safe reclamation.
+- **Journal and checkpoints.** The journal records changes and checksummed
+  checkpoints bound replay. Recovery validates complete records before
+  admitting writers. Query indexes can be rebuilt from canonical records.
+- **Ownership and durability.** One writer owns the root by default. Set
+  `single_writer=false` explicitly for shared writers. NoSync is the default.
+  Set `durable_sync=true` to wait for the durable journal boundary before a
+  mutation is acknowledged. Recovery and maintenance can require their own
+  syncs. Single-file Pouch requires `fsync_batch_max_ops=0`.
+- **Upgrade in place.** Opening an eligible legacy multifile directory through
+  `pouch://` takes exclusive ownership, streams its data and retained history
+  into a verified container, atomically switches the original path, and then
+  removes the legacy files. Close existing clients and keep the legacy key
+  available before upgrading. Set `disable_migration=true` to reject legacy
+  roots. The optional `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` build also exposes
+  the writable directory receiver at `pouch+multifile://`.
+
+See [storage and recovery](docs/pouch-storage.md),
+[upgrade and opening settings](docs/pouch-open-settings-api.md), and
+[container internals](docs/pouch-space.md).
 
 ## Supported targets
 
 | Platform | Architectures | Libraries |
 | --- | --- | --- |
 | Linux, GNU or musl | `x86_64`, `aarch64`, `armhf` | Static `.a` and shared `.so` |
-| macOS, built with osxcross | `arm64` | Static `.a` and shared `.dylib` |
+| macOS 15 or later, built with osxcross | `arm64` | Static `.a` and shared `.dylib` |
 
-Shared GNU SDKs require glibc 2.43 or newer. Core shared-library ABI is **9**;
-the optional PostgreSQL provider ABI is **0**. See
-[ABI and storage compatibility](docs/c-api.md#abi-and-storage-compatibility) and
-the [release notes](CHANGELOG.md) before upgrading.
+The current tree uses core shared-library ABI **10**. The optional PostgreSQL
+provider has ABI **0**. See [ABI and storage compatibility](docs/c-api.md#abi-and-storage-compatibility)
+and the [release notes](CHANGELOG.md) before upgrading.
 
-## Documentation
+## Guides and examples
 
 | Topic | Guide |
 | --- | --- |
-| C handles, ownership, streaming, JSON, allocation tracking | [C API](docs/c-api.md) and [public header](include/lc/lc.h) |
-| Lua API, installation, and embedding | [Lua SDK](docs/lua.md) |
-| Pouch endpoints, defaults, and configuration | [Opening Pouch](docs/pouch-open-settings-api.md) |
-| Persistence, recovery, and compression changes | [Pouch storage](docs/pouch-storage.md), [compression](docs/pouch-compression.md) |
-| Ordered journals, selection, and retention | [Collections](docs/collections.md) |
-| Incremental writes, ownership, and atomic edits | [Append writers](docs/collection-writer.md), [leases](docs/collection-leases.md), [edits](docs/collection-edits.md) |
+| C handles, ownership and streaming | [C API](docs/c-api.md), [public header](include/lc/lc.h), [C examples](examples/) |
+| Lua installation, usage and embedding | [Lua SDK](docs/lua.md), [Lua examples](examples/lua/README.md) |
+| Pouch options, migration and codecs | [Opening Pouch](docs/pouch-open-settings-api.md), [compression](docs/pouch-compression.md) |
+| Ordered journals and streamed appends | [Collections](docs/collections.md), [append writers](docs/collection-writer.md), [leases](docs/collection-leases.md), [atomic edits](docs/collection-edits.md) |
 | Per-object expiry | [State retention](docs/state-retention.md) |
-| Transactional messaging and dispatch | [Inbox/outbox](docs/inbox-outbox.md), [dispatcher](docs/outbox-dispatch-architecture.md) |
-| XA coordination and PostgreSQL participation | [XA contract](docs/xa.md), [PostgreSQL driver](docs/postgres.md) |
-| Builds, dependencies, tests, and local services | [Development](docs/development.md) |
-| Release preparation and SDK archives | [Releases](docs/releases.md) |
-| Performance workloads and comparisons | [Benchmark guide](benchmark/README.md) |
-
-## Examples
-
-- [Client and lease methods](examples/client_and_lease_methods.c)
-- [Callback-style state updates](examples/acquire_for_update.c)
-- [Collection journal](examples/collection_journal.c)
-- [Outbox producer](examples/outbox_producer.c) and
-  [Lua dispatcher](examples/lua/outbox_dispatcher.lua)
-- [Lua examples and setup](examples/lua/README.md)
-
-The examples are complete programs. The [development guide](docs/development.md)
-explains how to run the local service environment they use.
-
-## License
+| Transactional messaging | [Inbox/outbox](docs/inbox-outbox.md), [dispatcher](docs/outbox-dispatch-architecture.md) |
+| XA and PostgreSQL | [XA contract](docs/xa.md), [provider](docs/postgres.md) |
+| Builds, local services and releases | [Development](docs/development.md), [releases](docs/releases.md), [benchmarks](benchmark/README.md) |
 
 See [LICENSE](LICENSE).

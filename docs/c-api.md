@@ -19,9 +19,8 @@ layout changes follow the
 
 The installed [public header](../include/lc/lc.h) is the detailed API reference;
 the generated `lc/version.h` also documents the compile-time semantic-version
-and ABI macros. Their Doxygen contracts cover every public handle,
-request/result type, field, callback, helper, and compatibility function. The
-conventions are:
+and ABI macros. Adjacent C comments describe types, declarations and ownership
+in clangd hover and completion. Follow these conventions:
 
 - initialize transparent config and request structs with their matching
   `*_init()` helper before setting fields;
@@ -169,13 +168,12 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-Core ABI **9**, introduced in v0.26.0 from ABI **8** in v0.25.0, remains
-unchanged in v0.31.0. ABI 9 consumers remain compatible; the PostgreSQL
-provider's own ABI remains **0**. When upgrading from ABI 8, rebuild C
-consumers, Lua native bindings and the optional PostgreSQL provider together.
-That ABI change covers atomic collection edits and recovery heads; see
-[the edit contract](collection-edits.md) and
-[upgrade instructions](../CHANGELOG.md#upgrading-from-025x).
+The current SDK uses core ABI **10** (`liblockdc.so.10` or
+`liblockdc.10.dylib`). The last released SDK, v0.31.1, uses ABI **9**.
+The appended `lc_pouch_settings.disable_migration` field changes the public
+settings layout. Rebuild C consumers, Lua native bindings and the optional
+PostgreSQL provider against the matching core SDK. The provider's own ABI
+remains **0**. See the [upgrade notes](../CHANGELOG.md#unreleased).
 
 The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
@@ -187,12 +185,11 @@ the matching SDK. Liblockdc's mapped load/save signatures and lonejson map layou
 remain unchanged. See
 [the dependency upgrade notes](../CHANGELOG.md#upgrading-from-030x).
 
-Pouch upgrades released collection heads on open under exclusive root access,
-preserving positions, retry identities, retention and entry bodies. Close other
-clients before the first upgrade and keep older binaries away from the upgraded
-root. Shared-library ABI and on-disk format versions are independent. Earlier
-source migrations, including the mapped `save()` options argument introduced
-with state retention, remain documented in the [release notes](../CHANGELOG.md).
+Single-file Pouch imports an eligible multifile root on open under exclusive
+ownership. Close other clients before upgrading and retain the original key
+outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root).
+Shared-library ABI and on-disk format versions are independent. Earlier
+source migrations remain documented in the [release notes](../CHANGELOG.md).
 
 ## Runnable examples
 

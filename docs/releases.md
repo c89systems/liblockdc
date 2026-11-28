@@ -166,6 +166,8 @@ Add their prefixes to `CMAKE_PREFIX_PATH` or their pkg-config directories to
 `PKG_CONFIG_PATH` as required by the consumer. The core archive includes no
 third-party headers, static archives or shared libraries, and no PostgreSQL or
 Lua module payload. cmocka is used only for tests; cpktmisc is not required.
+See the [C SDK quickstart](../README.md#install-and-link-the-c-sdk) for a
+complete CMake consumer and a client example.
 
 PostgreSQL applications also install the matching optional provider archive and
 the compatible cpktdb SDK. The provider archive supplies its own public header,

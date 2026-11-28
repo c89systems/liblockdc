@@ -110,9 +110,12 @@ changes advance the core ABI once from the latest released ABI.
 
 ## Storage upgrade
 
-Lease support introduced the extended canonical head in v0.25.0 with ABI 8.
-Current receivers use ABI 9 for [atomic edits](collection-edits.md). On Pouch
-root open, released 128-byte collection
+Lease support introduced the extended canonical head in v0.25.0 with ABI 8,
+and [atomic edits](collection-edits.md) advanced it to ABI 9. See
+[current ABI compatibility](c-api.md#abi-and-storage-compatibility).
+An ordinary `pouch://` open imports eligible legacy roots into the
+[single-file container](pouch-storage.md#upgrade-a-multifile-root). The
+multifile receiver and the legacy source preparation step upgrade released 128-byte collection
 heads are automatically upgraded to the 384-byte ownership layout, with no
 active lease and an initial fencing token of zero. Positions, identities,
 retention and canonical entry files are preserved; no entry replay or body

@@ -5,6 +5,7 @@ CompileFlags:
   Add:
     - -D_POSIX_C_SOURCE=200809L
     - -std=c89
+    - -fparse-all-comments
     - -Wall
     - -Wextra
     - -Wpedantic

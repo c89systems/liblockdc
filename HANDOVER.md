@@ -1,5 +1,9 @@
 # Pouch Space host handover
 
+This handover records an earlier development snapshot. See the
+[current storage and deployment guide](docs/pouch-storage.md) for the
+single-file default and migration procedure.
+
 Continue on `experiment/pouch-space`. The implementation at handoff is
 `455daf1e` (`perf(pouch): keep NoSync metadata changes in canonical history`).
 The worktree was clean before this handover. On a fresh checkout, use

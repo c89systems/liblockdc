@@ -1,4 +1,4 @@
-# Pouch Space
+# Pouch Space container internals
 
 ## Scope
 
@@ -7,33 +7,22 @@ hard-float with GNU libc and musl, and on Apple Silicon with macOS 15.0 or
 later. New roots start at 10 MiB and grow in whole 1 MiB increments as needed.
 The default library includes the multifile import and recovery code.
 
-Configure CMake with `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON` to include the
-writable multifile receiver. Open that receiver with an endpoint such as
-`pouch+multifile:///var/lib/my-service/legacy-root`. The ordinary `pouch://`
-endpoint selects the single-file receiver in either build. The option
-defaults to `OFF`.
+See [opening Pouch](pouch-open-settings-api.md) for receiver selection and the
+[storage guide](pouch-storage.md) for the operational contract.
 
-New roots are initialized in a private staging directory tied to the final
-path and published atomically. Reopening the path reclaims abandoned staging
-files after acquiring the directory's creation lock. Concurrent shared opens
-join the published root after validating their settings.
+## Root admission and cutover
 
-An eligible multifile directory migrates on open to a container at the same
-configured path. Migration requires exclusive ownership of the legacy root
-and the key needed to read it. Stop applications with that root open before
-starting an upgrade. The migrator streams into a verified, durable candidate
-on the same filesystem, then atomically exchanges it with the legacy
-directory. Legacy files are reclaimed only after publication is durable.
-Reopening after interruption either rebuilds an unpublished candidate from
-the legacy root or finishes reclamation for the published container.
-Canonical records and retained history carry forward, including saved consumer
-positions, pending transaction decisions, and collection retry receipts.
-Migration requires a dedicated root directory. Move any key file or unrelated
-files outside the root before opening it with the new library.
+Creation locks a private staging directory tied to the final path, then
+initializes its container before atomic publication. Reopening reclaims marked
+abandoned candidates under the same lock. A competing shared opener validates
+the root after joining it.
 
-`disable_migration=true` makes a legacy directory return
-`pouch_migration_disabled`. New and previously migrated roots can still open.
-See [Pouch open settings](pouch-open-settings-api.md).
+During migration, the source directory and the verified container receive a
+matching receipt. An atomic exchange publishes the container at the original
+pathname. The receipt identifies the retired directory during reclamation and
+allows cleanup to resume after a process exits. Before publication, the legacy
+directory remains authoritative and a later open can rebuild the candidate.
+See [the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
 
 ## Observable behavior
 
@@ -53,8 +42,7 @@ See [Pouch open settings](pouch-open-settings-api.md).
   relocation. Any explicitly admitted disposable scratch has bounded capacity,
   recoverable ownership, and measured I/O.
 
-The public storage semantics are defined in the
-[Pouch storage specification](pouch-storage.md).
+The [storage guide](pouch-storage.md) defines the operational contract.
 
 ## Physical ownership and recovery
 
@@ -62,8 +50,8 @@ Checksummed root selectors and a bounded rolling journal choose the accepted
 physical prefix. A copy-on-write directory binds typed identities to extents.
 Each revision batch has one checksum and one starting sequence. Its members
 retain typed ownership, extent checksums, and explicit lengths. The required
-root layout bits identify these encodings before journal replay. Use a freshly
-created experimental container with this layout. Namespace checkpoint controls
+root layout bits identify these encodings before journal replay.
+Namespace checkpoint controls
 carry five variable-width integers in the journal or checkpoint metadata.
 Controls that fit in a directory binding stay in the leaf. Larger controls use
 the existing packed descriptor pages.
@@ -234,10 +222,9 @@ available volume blocks, and per-case logs beneath the supplied directory.
 Record available volume space alongside any capacity failure so container
 pressure can be distinguished from filesystem exhaustion.
 
-The GitHub Actions workflow on `experiment/pouch-space` builds the native
-suite, runs it on Apple Silicon with APFS, and checks cold reopen with Linux
-in both directions. All 69 cases passed on macOS 15.8.2 with 16 KiB pages.
-[Native APFS run](https://github.com/c89systems/liblockdc/actions/runs/45243737998)
+Historical native APFS verification covered Apple Silicon with 16 KiB pages
+and cold reopen with Linux in both directions.
+[Recorded APFS run](https://github.com/c89systems/liblockdc/actions/runs/45243737998)
 
 For cold cross-platform file exchange, `pouch_space_test FILE wire-create`
 writes a checkpointed value and a later journal publication.
@@ -300,6 +287,7 @@ peak resident memory. Review these costs before deployment.
 - [Implementation history, tests, and benchmark results](archive/pouch-space-implementation.md)
 - [Foundation measurements and reproduction](archive/pouch-space-experiment.md)
 - [Original foundation design](archive/pouch-space-foundation-design.md)
+- [Multifile storage and directory conversion](archive/pouch-multifile-storage.md)
 - [Physical interface](../experiments/pouch_space/space.h)
 
 Later implementation commits record their verification and measurements.

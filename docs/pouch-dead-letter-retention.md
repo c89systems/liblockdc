@@ -20,9 +20,9 @@ is reached first. Capacity is a service-protection bound rather than a durable
 admission quota: a short burst may exceed it while the low-priority reclaimer
 works through an existing claim or a crashed terminal transition. Capacity
 checks coalesce at most once per second per dispatcher, so a burst cannot turn
-each terminal transition into a control-directory scan. Once a default
+each terminal transition into a marker inventory scan. Once a default
 capacity breach is observed, maintenance reads marker bodies only through the
-bounded capacity prefix. It may then walk the remaining directory names,
+bounded capacity prefix. It may then walk the remaining marker identities,
 without opening their marker bodies, to find the next marker after its turn
 cursor. It attempts one exact-key reclaim before yielding. Capacity is
 therefore conservative—service protection takes precedence over exact
@@ -66,7 +66,7 @@ the parent key, and measured logical retained bytes. Only after that marker is
 durable does the claimed parent record receive the matching marker identity and
 terminal state.
 
-The dispatcher maintenance thread reads the control directory directly and
+The dispatcher maintenance thread reads the marker inventory directly and
 reclaims one exact parent key at a time. It does not inspect unrelated outbox,
 application, queue, or state records. A marker that precedes a crashed terminal
 write is retained while the original claim is active; once that claim resolves,
@@ -86,7 +86,7 @@ consumer request. A due dead letter can therefore disappear before a management
 call. Replay and deletion require a current dead letter and return
 `LC_ERR_INVALID` if maintenance has already removed it.
 
-Each live Pouch dispatcher performs the same bounded control-directory
+Each live Pouch dispatcher performs the same bounded marker
 discovery at most once per minute when no earlier known marker is due. This is
 how a dispatcher notices a marker published later by another shared writer;
 the cadence is private maintenance work and does not alter `next()` or
@@ -107,7 +107,7 @@ other due or over-capacity work. The cursor is advisory only; a restart safely
 starts a new bounded turn. No dispatcher lock is held across normal delivery,
 and no foreground pull waits for retention work.
 
-Unreadable marker bodies participate in that turn by validated filename
+Unreadable marker bodies participate in that turn by validated marker
 identity. Their errors remain observable, and the marker and parent are left
 intact for diagnosis and retry. A damaged marker cannot prevent later healthy
 dead letters from being reclaimed, including under count or byte overload.
@@ -115,9 +115,9 @@ Its name still consumes count capacity; untrusted bytes are not included in
 the measured byte total. Repairing a marker does not bypass its expiry or the
 configured capacity limits.
 
-When the control hierarchy is first created, Pouch syncs each parent directory
-before publishing a marker, so a durable terminal parent cannot rely on a
-directory entry lost by a power failure.
+The single-file receiver durably publishes marker control values in the
+namespace catalog. The multifile receiver syncs newly created marker directories
+before publishing a marker.
 
 ## Existing data
 

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Make single-file Pouch the default local receiver. An eligible multifile
+  directory migrates at the configured path, with retained history and pending
+  work carried forward. Set `disable_migration=true` to refuse conversion at
+  open. See [upgrade and recovery](docs/pouch-storage.md#upgrade-a-multifile-root).
+- Keep writable multifile Pouch as an opt-in build
+  (`LOCKDC_ENABLE_POUCH_MULTIFILE=ON`) and endpoint (`pouch+multifile://`).
+  Single-file Pouch requires `fsync_batch_max_ops=0`.
+- Advance core ABI **9** to **10** for the appended
+  `lc_pouch_settings.disable_migration` field. Rebuild C consumers, Lua native
+  bindings and the optional PostgreSQL provider against the same core SDK. The
+  provider's own ABI remains **0**.
+
 ## 0.31.1
 
 - Upgrade lonejson to 0.50.0 (ABI 29) and the matching Lua rock across all seven

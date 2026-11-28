@@ -6,8 +6,8 @@ it is independent of implicit/managed XA. Pouch provides the implementation.
 Remote capabilities currently report false; this release has no remote
 collection transport. Future wire bindings are specified below.
 The C receiver, plain C functions and Lua facade provide the same behavior.
-Public layouts use core ABI 9, advancing once from ABI 8 in v0.25.0; rebuild
-consumers, facades and optional providers against the same core.
+Atomic edits advanced the public layouts to ABI 9 after ABI 8 in v0.25.0.
+For the current SDK, see [ABI compatibility](c-api.md#abi-and-storage-compatibility).
 
 ## Public contract
 
