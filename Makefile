@@ -451,7 +451,8 @@ test-all:
 # Keep the complete Debug result for a full verification run.
 __test-all: debug_ctest_failure_mode =
 __test-all: __test-debug
-	$(TIMED) 'test-all e2e' env LOCKDC_E2E_PRESET=debug bash ./scripts/test-e2e.sh
+	$(TIMED) 'test-all e2e fixtures' env $(LOCKD_GO_CACHE_ENV) bash ./scripts/build-e2e-fixtures.sh
+	$(TIMED) 'test-all e2e' bash ./scripts/test-e2e.sh --native "$(DEBUG_BUILD_DIR)"
 
 dev-up:
 	$(TIMED) dev-up $(MAKE_RECURSE) __dev-up
