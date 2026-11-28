@@ -285,10 +285,26 @@ file(WRITE "${consumer_src_dir}/main.c" [=[
 int main(void) {
     lc_client_config config;
     lonejson_int64 value;
+    lc_source *source = NULL;
+    lc_sink *sink = NULL;
+    lc_error error;
+    char byte;
+    int ok;
 
     value = 0;
     lc_client_config_init(&config);
-    return value == 0 && lc_version_string() != 0 ? 0 : 1;
+    lc_error_init(&error);
+    ok = value == 0 && lc_version_string() != 0 &&
+         lc_source_from_memory("x", 1U, &source, &error) == LC_OK &&
+         lc_sink_to_memory(&sink, &error) == LC_OK &&
+         lc_source_read(source, &byte, 1U, &error) == 1U &&
+         lc_sink_write(sink, &byte, 1U, &error) &&
+         lc_source_reset(source, &error) == LC_OK &&
+         source->read(source, &byte, 1U, &error) == 1U && byte == 'x';
+    lc_source_close(source);
+    lc_sink_close(sink);
+    lc_error_cleanup(&error);
+    return ok ? 0 : 1;
 }
 ]=])
 

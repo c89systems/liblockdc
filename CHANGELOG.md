@@ -15,6 +15,8 @@
   method for cloning the local handle, and sink methods for inspecting discard
   and memory sinks. XA and PostgreSQL handles expose their operations as
   receiver methods. Existing standalone entry points remain available.
+- Provide standalone read, reset, and write operations for the source and
+  sink receiver handles.
 
 ### Upgrading a multifile Pouch root
 

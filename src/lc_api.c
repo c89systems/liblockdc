@@ -862,10 +862,37 @@ void lc_message_close(lc_message *message) {
   }
 }
 
+size_t lc_source_read(lc_source *source, void *buffer, size_t count,
+                      lc_error *error) {
+  if (!source || !source->read) {
+    lc_error_set(error, LC_ERR_INVALID, 0L, "source read requires a reader",
+                 NULL, NULL, NULL);
+    return 0U;
+  }
+  return source->read(source, buffer, count, error);
+}
+
+int lc_source_reset(lc_source *source, lc_error *error) {
+  if (!source || !source->reset)
+    return lc_error_set(error, LC_ERR_INVALID, 0L, "source is not resettable",
+                        NULL, NULL, NULL);
+  return source->reset(source, error);
+}
+
 void lc_source_close(lc_source *source) {
   if (source != NULL) {
     source->close(source);
   }
+}
+
+int lc_sink_write(lc_sink *sink, const void *bytes, size_t count,
+                  lc_error *error) {
+  if (!sink || !sink->write) {
+    lc_error_set(error, LC_ERR_INVALID, 0L, "sink write requires a writer",
+                 NULL, NULL, NULL);
+    return 0;
+  }
+  return sink->write(sink, bytes, count, error);
 }
 
 void lc_sink_close(lc_sink *sink) {

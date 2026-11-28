@@ -11,10 +11,9 @@ wrapper. `lc_client_open()` returns an `lc_client *`; methods then live on the
 returned handle as function pointers such as `client->acquire(...)`,
 `lease->update(...)`, `message->ack(...)`, and `service->run(...)`.
 
-The standalone `lc_*` functions remain available as compatibility wrappers and
-as useful entry points for callers that prefer a flat symbol lookup, but the
-primary public surface and examples use the receiver-function form. Receiver
-layout changes follow the
+Every receiver operation has a standalone `lc_*` function. Both forms act on
+the same handle and share its lifetime and error contract. The examples use
+the receiver form. Receiver layout changes follow the
 [shared-library ABI contract](#abi-and-storage-compatibility).
 
 The installed [public header](../include/lc/lc.h) is the detailed API reference;
@@ -30,7 +29,7 @@ in clangd hover and completion. Follow these conventions:
   released with the matching `close()` or `*_cleanup()` helper;
 - close and cleanup helpers accept `NULL`, and cleanup helpers zero their object
   after releasing nested ownership;
-- fallible calls return `LC_OK` or an `LC_ERR_*` status and may populate an
+- status-returning calls return `LC_OK` or an `LC_ERR_*` and may populate an
   `lc_error`, which is released with `lc_error_cleanup()`;
 - `lc_source_from_fd()` and `lc_sink_to_fd()` borrow the descriptor and do not
   close it; path-backed constructors own the descriptor they open;
@@ -66,7 +65,14 @@ lease. Transaction-staged leases cannot be cloned. SDK-created sinks expose
 `sink->memory_bytes()`. The latter borrows the accumulated bytes from a memory
 sink until its next write or close and returns `LC_ERR_INVALID` for other sinks.
 Custom sinks may initialize `write`, `close`, and `impl` as needed and leave
-the new method slots null.
+the inspection methods null.
+
+Use `lc_source_read()` and `lc_source_reset()` for the standalone forms of
+`source->read()` and `source->reset()`. Both read forms advance the same input
+position. Read returns the number of bytes consumed and returns zero at EOF or
+on failure. Inspect the supplied error to distinguish them. A single-pass
+source returns `LC_ERR_INVALID` when reset. `lc_sink_write()` and `sink->write()`
+borrow the input bytes for the call and return nonzero on success.
 
 Typical flow:
 

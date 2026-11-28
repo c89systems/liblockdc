@@ -549,7 +549,7 @@ enum {
  * The source owns `impl` and releases it from `close()`.
  */
 struct lc_source {
-  /* Reads up to `count` bytes into `buffer`; returns zero at EOF. */
+  /* Reads up to count bytes. Zero means EOF or failure with error set. */
   size_t (*read)(lc_source *self, void *buffer, size_t count, lc_error *error);
   /* Rewinds the source when supported; otherwise returns `LC_ERR_INVALID`. */
   int (*reset)(lc_source *self, lc_error *error);
@@ -5441,12 +5441,7 @@ void lc_attachment_delete_all_op_init(lc_attachment_delete_all_op *request);
 int lc_client_open(const lc_client_config *config, lc_client **out,
                    lc_error *error);
 
-/*
- * Creates a rewindable source backed by caller-provided memory.
- *
- * The bytes are borrowed; they must remain valid and unchanged until the
- * source is closed. The caller owns the returned source.
- */
+/* Copies length bytes into a caller-owned, rewindable source. */
 int lc_source_from_memory(const void *bytes, size_t length, lc_source **out,
                           lc_error *error);
 /*
@@ -5476,6 +5471,13 @@ int lc_source_from_fd(int fd, lc_source **out, lc_error *error);
 int lc_source_from_callbacks(lc_source_read_fn read, lc_source_reset_fn reset,
                              lc_source_close_fn close, void *context,
                              lc_source **out, lc_error *error);
+/* Reads up to count bytes into buffer and advances the source through its
+ * read method. Zero means EOF or failure with error set. */
+size_t lc_source_read(lc_source *source, void *buffer, size_t count,
+                      lc_error *error);
+/* Rewinds through the source's reset method. Returns LC_ERR_INVALID for
+ * single-pass sources. */
+int lc_source_reset(lc_source *source, lc_error *error);
 /*
  * Creates a sink that truncates and writes a file path.
  *
@@ -5509,6 +5511,10 @@ int lc_sink_to_memory(lc_sink **out, lc_error *error);
  */
 int lc_sink_memory_bytes(lc_sink *sink, const void **bytes, size_t *length,
                          lc_error *error);
+/* Writes count bytes through the sink's write method. Borrows bytes for the
+ * call. Returns nonzero on success or zero with error set on failure. */
+int lc_sink_write(lc_sink *sink, const void *bytes, size_t count,
+                  lc_error *error);
 /*
  * Copies all bytes from a source into a sink.
  *
