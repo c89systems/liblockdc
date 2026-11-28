@@ -900,9 +900,10 @@ the public API or durable format.
   Pouch defaults to `durable_sync=0`, the same `NoSync` mutation boundary used
   by Go disk's default `failover` mode. Finalized records are immediately
   visible and replay-safe in either policy. `durable_sync=1` enables Pouch's
-  stronger root-scoped `fdatasync` group-commit policy. In that mode,
-  `fsync_batch_max_ops` is a `uint64_t` Pouch open setting and a compatible
-  `pouch://...?fsync_batch_max_ops=<u64>` endpoint option; zero is unbounded,
+  stronger root-scoped group-commit policy. Single-file Pouch groups the ready
+  journal prefix and requires `fsync_batch_max_ops=0`. For multifile Pouch,
+  `fsync_batch_max_ops` is a `uint64_t` open setting and a compatible
+  `pouch+multifile://...?fsync_batch_max_ops=<u64>` endpoint option. Zero is unbounded,
   matching Go's `LogstoreCommitMaxOps`. `durable_sync` is available through
   `lc_pouch_settings` and `pouch://...?durable_sync=true`. The worker dispatches
   ready requests without a coalescing timer. Requests arriving during I/O form
@@ -1685,12 +1686,13 @@ finalized-record publication. Callers that require a stronger boundary opt in
 to `durable_sync=1`; on Linux that mode uses `fdatasync` with per-file
 deduplication inside a root-scoped commit group.
 
-Pouch's durable-sync worker immediately dispatches the ready group and collects
+The multifile durable-sync worker immediately dispatches the ready group and collects
 arrivals during I/O for the next group. A sequential caller does not pay a
 coalescing timer, and every caller still waits for its group's sync outcome.
 The process-local `fsync_batch_max_ops` upper bound is a `uint64_t`, defaults
 to zero for an unbounded group, and is available on the direct Pouch open
-options and the `pouch://` endpoint. Separate processes do not share the SDK's
+options for multifile Pouch and the `pouch+multifile://` endpoint. Single-file
+Pouch requires zero. Separate processes do not share the SDK's
 queue, though the filesystem can coalesce their I/O. The resident writer
 pipeline retains its descriptors and healthy namespace discovery state.
 `lc_pouch_fsync_stats_read` exposes aggregate batch-size and sync-I/O latency

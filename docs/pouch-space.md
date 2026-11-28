@@ -13,6 +13,11 @@ writable multifile receiver. Open that receiver with an endpoint such as
 endpoint selects the single-file receiver in either build. The option
 defaults to `OFF`.
 
+New roots are initialized in a private staging directory tied to the final
+path and published atomically. Reopening the path reclaims abandoned staging
+files after acquiring the directory's creation lock. Concurrent shared opens
+join the published root after validating their settings.
+
 An eligible multifile directory migrates on open to a container at the same
 configured path. Migration requires exclusive ownership of the legacy root
 and the key needed to read it. Stop applications with that root open before

@@ -940,6 +940,16 @@ size_t ps_pouch_queue_waiter_count(lc_pouch *pouch, const char *ns,
   return count;
 }
 
+int ps_pouch_validate_open_options(const lc_pouch_open_options *options,
+                                   lc_error *error) {
+  if (options && options->fsync_batch_max_ops)
+    return lc_error_set(
+        error, LC_ERR_UNSUPPORTED, 0,
+        "single-file Pouch requires fsync_batch_max_ops to be zero", NULL,
+        "pouch_fsync_batch_limit_unsupported", "pouch");
+  return LC_OK;
+}
+
 int ps_pouch_state_open(const char *path, int create,
                         const lc_allocator *allocator,
                         const ps_pouch_state_options *options, lc_pouch **out,
@@ -954,6 +964,9 @@ int ps_pouch_state_open(const char *path, int create,
     return lc_error_set(e, LC_ERR_INVALID, 0, "container pouch needs output",
                         NULL, NULL, "pouch");
   *out = NULL;
+  rc = ps_pouch_validate_open_options(options ? &options->logical : NULL, e);
+  if (rc != LC_OK)
+    return rc;
   rc = lc_pouch_runtime_open(path, allocator,
                              options ? &options->logical : NULL, &pouch, e);
   if (rc != LC_OK)

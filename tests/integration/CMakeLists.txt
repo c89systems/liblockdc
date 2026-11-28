@@ -57,9 +57,11 @@ if(TARGET lc_static AND lc_pouch_container_dir)
       ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
     target_link_libraries(lc_pouch_root_admission_test PRIVATE lc_static)
     target_link_options(lc_pouch_root_admission_test PRIVATE
-      "LINKER:--wrap=lc_pouch_path_ensure_directory")
+      "LINKER:--wrap=lc_pouch_path_ensure_directory"
+      "LINKER:--wrap=fdatasync" "LINKER:--wrap=unlinkat")
     lc_configure_c_test_target(lc_pouch_root_admission_test)
-    foreach(mode retry shared shared-keys)
+    foreach(mode retry shared shared-keys crash-before-publish crash-after-publish
+        unmarked-candidate batch-limit)
       add_test(NAME pouch_root_admission_${mode}
         COMMAND lc_pouch_root_admission_test "${CMAKE_CURRENT_BINARY_DIR}" ${mode})
       set_tests_properties(pouch_root_admission_${mode} PROPERTIES

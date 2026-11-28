@@ -333,9 +333,9 @@ typedef struct lc_pouch_settings {
    * Default zero is NoSync. Recovery/retirement barriers can still force sync.
    */
   int durable_sync;
-  /** Maximum durable group-commit requests; zero leaves it unbounded.
-   * Ready requests dispatch without a fill delay. The root queue is shared
-   * among handles in this process; separate processes have separate queues. */
+  /** Multifile durable group-commit request limit; zero leaves it unbounded.
+   * Single-file Pouch requires zero. Multifile ready requests dispatch without
+   * a fill delay, and handles in this process share the root queue. */
   uint64_t fsync_batch_max_ops;
   /** Target immutable segment size; zero uses the Pouch default. */
   uint64_t segment_target_bytes;

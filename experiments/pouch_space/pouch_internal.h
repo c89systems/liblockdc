@@ -4,6 +4,7 @@
 #include "root.h"
 /* Borrowed for an active harness call; NULL for another storage owner. */
 ps_root *ps_pouch_state_root(lc_pouch *);
+int ps_pouch_validate_open_options(const lc_pouch_open_options *, lc_error *);
 /* Private integration diagnostic: observe notification admission without I/O.
  */
 size_t ps_pouch_queue_waiter_count(lc_pouch *, const char *, const char *);

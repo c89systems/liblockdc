@@ -21,8 +21,8 @@ mode preserves correctness and process fencing but is not the primary
 performance target.
 
 `pouch+multifile://` selects the writable directory receiver when the library
-was built with `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON`. It uses the same Pouch
-settings and absolute path syntax. With the default build, the scheme returns
+was built with `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON`. It uses the same settings
+interface and absolute path syntax. With the default build, the scheme returns
 `pouch_multifile_disabled`. Automatic migration through `pouch://` works in
 both builds.
 
@@ -105,11 +105,15 @@ and also drives state/collection expiry and dropped-partition cleanup, normally
 on a 30-minute cadence. Outbox receipt/dead-letter reclamation instead belongs
 to its explicitly acquired dispatcher.
 
-The durable-sync worker dispatches ready requests without a batching delay.
-Requests arriving during I/O form the next group. `fsync_batch_max_ops` is an
-upper bound, not a minimum group size; zero is unbounded. Handles in one process
+Single-file Pouch groups durable writes by the ready journal prefix and
+requires `fsync_batch_max_ops=0`. A nonzero limit fails at open with
+`pouch_fsync_batch_limit_unsupported`.
+
+The multifile durable-sync worker dispatches ready requests without a batching
+delay. Requests arriving during I/O form the next group. Zero
+`fsync_batch_max_ops` leaves group size unbounded. Handles in one process
 share the root's batcher and use their lowest nonzero bound. Separate processes
-have separate SDK queues.
+have separate queues.
 
 ## Resolution rules
 
@@ -153,8 +157,8 @@ Common legacy options are:
   encrypted local roots
 - `disable_migration=true` to make open reject a legacy directory without
   changing it
-- `durable_sync=true` and `fsync_batch_max_ops=<u64>` for root-scoped durable
-  group commit
+- `durable_sync=true` for root-scoped durable group commit.
+  `pouch+multifile://` also accepts `fsync_batch_max_ops=<u64>` as a group size limit.
 - `segment_target_bytes=<u64>` for rolling segment sizing
 - `indexer_flush_docs=<u64>` and `indexer_flush_interval_seconds=<u64>` for
   bounded query-index publication: exclusive roots publish at the document
