@@ -565,6 +565,9 @@ static void namespace_handoff(void) {
     REQUIRE(ps_coordination_namespace_handoff(peer, domains[i], 0, 0, &acquired,
                                               &e) == LC_ERR_PENDING &&
             !acquired);
+    if (domains[i] == PS_COORDINATION_NAMESPACE_STATE)
+      REQUIRE(e.server_code &&
+              !strcmp(e.server_code, "pouch_namespace_state_busy"));
     lc_error_cleanup(&e);
     REQUIRE(ps_coordination_users(owner) == 1 &&
             ps_coordination_users(peer) == 0);

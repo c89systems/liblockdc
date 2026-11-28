@@ -638,7 +638,11 @@ int ps_coordination_namespace_handoff(ps_coordination *owner,
                                       uint64_t identity, int pressured,
                                       ps_coordination_guard **out,
                                       lc_error *e) {
-  return namespace_handoff(owner, domain, identity, pressured, 0, out, e);
+  int rc = namespace_handoff(owner, domain, identity, pressured, 0, out, e);
+  if (rc == LC_ERR_PENDING && domain == PS_COORDINATION_NAMESPACE_STATE)
+    return lc_error_set(e, rc, 0L, "pouch namespace state authority is busy",
+                        NULL, "pouch_namespace_state_busy", "pouch");
+  return rc;
 }
 int ps_coordination_namespace_maintenance(ps_coordination *owner,
                                           uint64_t identity, int pressured,

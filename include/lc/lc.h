@@ -5954,7 +5954,9 @@ int lc_lease_keepalive(lc_lease *lease, const lc_keepalive_req *req,
 /* Releases a bound lease and closes the handle on success. */
 int lc_lease_release(lc_lease *lease, const lc_release_req *req,
                      lc_error *error);
-/* Streams an attachment upload onto a bound lease. */
+/* Streams an attachment upload onto a bound lease. For Pouch, LC_ERR_PENDING
+ * with server_code pouch_namespace_state_busy leaves the source unread and
+ * lets the caller retry with the same source. */
 int lc_lease_attach(lc_lease *lease, const lc_attach_req *req, lc_source *src,
                     lc_attach_res *out, lc_error *error);
 /* Lists the attachments currently associated with a bound lease. */

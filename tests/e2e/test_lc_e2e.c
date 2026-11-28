@@ -5307,6 +5307,16 @@ static int pouch_e2e_outbox_effect_index(const char *effect_key,
   return 0;
 }
 
+static int pouch_e2e_retry_namespace_busy(int rc, unsigned int attempt,
+                                          lc_error *error) {
+  if (rc != LC_ERR_PENDING || !error->server_code ||
+      strcmp(error->server_code, "pouch_namespace_state_busy") ||
+      attempt == 15U)
+    return 0;
+  lc_error_cleanup(error);
+  return 1;
+}
+
 static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
                                                 int expect_checkpoint,
                                                 lc_error *error) {
@@ -5322,6 +5332,7 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
   lc_sink *sink;
   lc_source *source;
   const void *bytes;
+  const char *operation = "read existing checkpoint";
   size_t length;
   int rc;
 
@@ -5379,6 +5390,7 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
                              error);
   if (rc != LC_OK)
     goto done;
+  operation = "write checkpoint";
   rc = lc_lease_update(lease, source, NULL, error);
   if (rc != LC_OK)
     goto done;
@@ -5388,6 +5400,7 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
   if (rc != LC_OK)
     goto done;
   memset(&get_res, 0, sizeof(get_res));
+  operation = "read new checkpoint";
   rc = lease->get(lease, sink, &get_opts, &get_res, error);
   if (rc != LC_OK)
     goto done;
@@ -5409,9 +5422,17 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
     goto done;
   attach.name = attachment_name;
   attach.content_type = "text/plain";
-  rc = lc_lease_attach(lease, &attach, source, &attach_res, error);
+  operation = "attach checkpoint";
+  for (unsigned int attempt = 0U;; ++attempt) {
+    rc = lc_lease_attach(lease, &attach, source, &attach_res, error);
+    /* A busy namespace state gate returns before consuming the source. */
+    if (!pouch_e2e_retry_namespace_busy(rc, attempt, error))
+      break;
+  }
 
 done:
+  if (rc != LC_OK && error->message)
+    fprintf(stderr, "shared outbox %s failed: %s\n", operation, error->message);
   if (source != NULL)
     lc_source_close(source);
   if (sink != NULL)
@@ -5519,7 +5540,12 @@ static int pouch_e2e_shared_outbox_child(
       }
       held = 1;
     }
-    rc = lc_outbox_job_complete(job, NULL, &error);
+    result->stage = 6;
+    for (unsigned int attempt = 0U;; ++attempt) {
+      rc = lc_outbox_job_complete(job, NULL, &error);
+      if (!pouch_e2e_retry_namespace_busy(rc, attempt, &error))
+        break;
+    }
     if (rc != LC_OK) {
       lc_outbox_job_close(job);
       goto done;
