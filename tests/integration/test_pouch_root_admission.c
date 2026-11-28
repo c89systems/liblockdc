@@ -48,7 +48,7 @@ int __wrap_lc_pouch_path_ensure_directory(const char *path, const char *message,
 static void pause_creation(void) {
   char unused;
   CHECK(write(creation_notify, "x", 1) == 1);
-  (void)read(creation_notify, &unused, 1);
+  CHECK(read(creation_notify, &unused, 1) == 0);
   _exit(3);
 }
 
