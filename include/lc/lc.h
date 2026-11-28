@@ -576,6 +576,12 @@ struct lc_sink {
   void (*close)(lc_sink *self);
   /* Private implementation pointer owned by the sink. */
   void *impl;
+  /* Returns nonzero for a sink created by lc_sink_to_discard(). */
+  int (*is_discard)(const lc_sink *self);
+  /* Borrows an in-memory sink's bytes until the next write or close.
+   * Returns LC_ERR_INVALID for other sinks or missing output pointers. */
+  int (*memory_bytes)(lc_sink *self, const void **bytes, size_t *length,
+                      lc_error *error);
 };
 
 /* Collection-wide ownership for many independently committed appends. owner
@@ -2625,6 +2631,290 @@ int lc_xa_coordinator_operation_cancel(lc_xa_coordinator_operation *operation,
 int lc_xa_coordinator_operation_close_blocking(
     lc_xa_coordinator_operation *operation, lc_error *error);
 
+/* Retained local Pouch XA journal. Its blocking durability operations
+ * are serialized by the coordinator or provider worker. */
+struct lc_xa_store {
+  /* Retain a journal for an explicitly linked provider. Close releases a
+   * reference after its worker has stopped using the journal. */
+  int (*retain)(lc_xa_store *self, lc_error *error);
+  /* Consumes one journal reference; wait for its worker calls before release.
+   */
+  void (*close)(lc_xa_store *self);
+  /* Register stable resource/backend identity in .xa. Re-registration must
+   * match. Only resource_id, system_id, database_oid and role_oid are used. */
+  int (*register_blocking)(lc_xa_store *self,
+                           const lc_xa_branch_record *identity,
+                           lc_error *error);
+  /* Durably enrolls an exact branch identity before native prepare. Enrollment
+   * must precede sealing; an existing branch cannot change native identity. */
+  int (*enroll_blocking)(lc_xa_store *self, const lc_xa_branch_record *branch,
+                         lc_error *error);
+  /* Validates phase-two direction against the immutable global decision before
+   * recording transmission intent. A provider must not send before this
+   * succeeds.
+   */
+  int (*progress_blocking)(lc_xa_store *self, const lc_xa_branch_record *branch,
+                           lc_error *error);
+  /* Copies the descriptor and, when non-NULL, its authoritative coordinator YES
+   * vote into prepared. prepared_observed is separate native preparation
+   * evidence; an observed prepare after ABORT does not create a YES vote. */
+  int (*read_blocking)(lc_xa_store *self, const char *txn_id,
+                       const char *branch_id, lc_xa_branch_record *out,
+                       int *prepared, lc_error *error);
+  /* The resource copies the function table and pins the journal. Its owning
+   * process/thread drives native I/O. Zero deadlines select the provider's 30s
+   * default; -1 selects infinity. Durability runs on the provider worker. */
+  int (*open_resource)(lc_xa_store *self, const lc_xa_driver *driver,
+                       const void *configuration, lc_xa_resource **out,
+                       lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_store_impl *impl;
+};
+
+/* Retained validity token for a borrowed native connection. Use it
+ * only on its owning process and thread. */
+struct lc_xa_borrow {
+  /* Adds one owning-process/thread reference for a cursor/result/callback. */
+  int (*retain)(lc_xa_borrow *self, lc_error *error);
+  /* Validates the current native scope and copies its borrowed connection view.
+   * A retained token remains releasable after native access has been
+   * invalidated.
+   */
+  int (*view)(lc_xa_borrow *self, lc_xa_connection_view *out, lc_error *error);
+  /* Consumes one reference on the owning process/thread. The final release
+   * destroys the token even if provider cleanup reports an error; never retry
+   * that reference. Release results/cursors first: outstanding protocol fails
+   * the branch and preserves durable cleanup. Foreign-owner rejection releases
+   * none.
+   */
+  int (*release)(lc_xa_borrow *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_borrow_impl *impl;
+};
+
+/* Owned driver-backed participant. Native operations run on its
+ * owning process and thread. */
+struct lc_xa_resource {
+  /* Borrowed identity while this live receiver remains retained. Backend fields
+   * become authoritative after successful registration; copy before later work.
+   */
+  const lc_xa_branch_record *(*identity)(lc_xa_resource *self);
+  /* Starts provider capability/backend validation and durable registration. */
+  int (*register_start)(lc_xa_resource *self, int64_t deadline_ms,
+                        lc_xa_operation **out, lc_error *error);
+  /* Starts/enrolls a branch under the caller's valid global ID. Successful
+   * completion makes one branch available through take_branch().
+   */
+  int (*branch_start)(lc_xa_resource *self, const char *txn_id,
+                      int64_t deadline_ms, lc_xa_operation **out,
+                      lc_error *error);
+  /* Recovers exact journal/backend identity without SQL replay. commit is zero
+   * or one and must match the durable decision; success yields one owned
+   * branch.
+   */
+  int (*recover_start)(lc_xa_resource *self, const char *txn_id,
+                       const char *branch_id, int commit, int64_t deadline_ms,
+                       lc_xa_operation **out, lc_error *error);
+  /* Observes an enrolled native outcome without resolving or publishing work.
+   */
+  int (*status_start)(lc_xa_resource *self, const char *txn_id,
+                      const char *branch_id, int64_t deadline_ms,
+                      lc_xa_operation **out, lc_error *error);
+  /* Starts bounded diagnostic inventory (at most 64 rows). PostgreSQL uses GID
+   * order, NULL for the first cursor and zero for its default limit of 64. */
+  int (*inventory_start)(lc_xa_resource *self, const char *after_gid,
+                         size_t limit, int64_t deadline_ms,
+                         lc_xa_operation **out, lc_error *error);
+  /* Consumes the receiver and prevents new starts/borrows, including on
+   * retained branches. Existing operations finish; retained branches remain
+   * inspectable and closeable. Final release may wait for journal fsync, never
+   * network I/O.
+   */
+  int (*close_blocking)(lc_xa_resource *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_resource_impl *impl;
+};
+
+/* Owned enrolled native branch. Operations retain this receiver. */
+struct lc_xa_branch {
+  /* Starts durable prepare/YES voting. Drain protocol and release SQL
+   * borrows/results first; enroll every member before the first prepare. */
+  int (*prepare_start)(lc_xa_branch *self, int64_t deadline_ms,
+                       lc_xa_operation **out, lc_error *error);
+  /* Resolves in the immutable decision's direction; commit must be zero or one.
+   * Timeout/cancellation cannot reverse an already durable COMMIT. */
+  int (*resolve_start)(lc_xa_branch *self, int commit, int64_t deadline_ms,
+                       lc_xa_operation **out, lc_error *error);
+  /* Opens an exact-connection borrow for application work on an open branch. */
+  int (*borrow)(lc_xa_branch *self, lc_xa_borrow **out, lc_error *error);
+  /* Borrowed branch record while this receiver is live; copy before later work.
+   */
+  const lc_xa_branch_record *(*record)(lc_xa_branch *self);
+  /* Consumes the caller reference. Native destruction waits for every pin,
+   * including the creating operation after take_branch(), to be
+   * released. */
+  int (*close)(lc_xa_branch *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_branch_impl *impl;
+};
+
+/* Owned participant operation. Drive readiness until terminal and
+ * then close explicitly. */
+struct lc_xa_operation {
+  /* Advances bounded native work. LC_ERR_PENDING with a NULL result needs wait/
+   * advance; a non-NULL result is terminal, including pending recovery. */
+  int (*advance)(lc_xa_operation *self, lc_error *error);
+  /* Copies current readiness after nonterminal LC_ERR_PENDING. Honor the
+   * absolute deadline; an already due deadline requires immediate advancement.
+   */
+  int (*wait)(lc_xa_operation *self, lc_xa_wait *out, lc_error *error);
+  /* NULL until terminal (or for a foreign owner). The snapshot is borrowed
+   * until operation close; a result alone does not prove a successful return
+   * status. */
+  const lc_xa_result *(*result)(lc_xa_operation *self);
+  /* Transfer the successful start/recover branch exactly once. Unclaimed
+   * branches are closed by operation_close_blocking; result never owns a shell.
+   */
+  int (*take_branch)(lc_xa_operation *self, lc_xa_branch **out,
+                     lc_error *error);
+  /* Stops owned transmissions, preserving potentially prepared work for
+   * recovery. Pending journal cleanup is completed by the blocking close. */
+  int (*cancel)(lc_xa_operation *self, lc_error *error);
+  /* Consumes the operation, closes unclaimed branches and releases retained
+   * branch/resource pins. May wait for durability cleanup, never native I/O. */
+  int (*close_blocking)(lc_xa_operation *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_operation_impl *impl;
+};
+
+/* Retained Pouch XA coordinator. Native operations run on its
+ * owning process and thread. */
+struct lc_xa_coordinator {
+  /* Runs completed-history maintenance on the serialized journal worker. The
+   * same policy runs automatically at open and once per minute while idle;
+   * enabled count caps also run on final transaction release. Drive the
+   * operation to observe cleanup errors. */
+  int (*retire_start)(lc_xa_coordinator *self, int64_t deadline_ms,
+                      lc_xa_coordinator_operation **out, lc_error *error);
+  /* Adds an owning-process/thread reference. Child operations and transactions
+   * also retain this receiver independently of the caller's reference. */
+  int (*retain)(lc_xa_coordinator *self, lc_error *error);
+  /* Consumes one reference. Final release stops the journal worker and native
+   * resources; may wait for journal fsync, never native network responses. */
+  int (*close_blocking)(lc_xa_coordinator *self, lc_error *error);
+  /* Copies linked driver/configuration and starts backend registration. Close
+   * each operation before starting another on this coordinator. */
+  int (*register_start)(lc_xa_coordinator *self, const lc_xa_driver *driver,
+                        const void *configuration, int64_t deadline_ms,
+                        lc_xa_coordinator_operation **out, lc_error *error);
+  /* Diagnostic/manual resource receiver, borrowed while coordinator is
+   * retained. The coordinator owns it: do not close it or overlap its
+   * operations with managed operations. No driver configuration/credentials
+   * enter the journal. */
+  lc_xa_resource *(*resource)(lc_xa_coordinator *self, const char *resource_id);
+  /* Creates a global ID before durable work. Successful completion transfers an
+   * independently owned transaction through
+   * take_transaction(). */
+  int (*begin_start)(lc_xa_coordinator *self, int64_t deadline_ms,
+                     lc_xa_coordinator_operation **out, lc_error *error);
+  /* Adopts an existing local, unvoted Pouch transaction (for outbox-first use),
+   * or reserves its known ID before its first participant. Existing decisions,
+   * external branches and active ownership cannot be adopted. */
+  int (*adopt_start)(lc_xa_coordinator *self, const char *txn_id,
+                     int64_t deadline_ms, lc_xa_coordinator_operation **out,
+                     lc_error *error);
+  /* Recovery never replays SQL. An active other owner yields LC_ERR_PENDING;
+   * fenced abandoned undecided work selects ABORT. Missing registered resources
+   * remain pending and cannot publish Pouch state/effects. */
+  int (*recover_start)(lc_xa_coordinator *self, const char *txn_id,
+                       int64_t deadline_ms, lc_xa_coordinator_operation **out,
+                       lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_coordinator_impl *impl;
+};
+
+/* Retained coordinator-owned global transaction. Final close releases
+ * its fenced owner lease and preserves durable recovery state. */
+struct lc_xa_transaction {
+  /* Borrowed stable global ID while this transaction is retained; NULL for a
+   * foreign owner. Copy the ID before releasing the final reference. */
+  const char *(*id)(lc_xa_transaction *self);
+  /* Adds one owning-process/thread transaction reference. */
+  int (*retain)(lc_xa_transaction *self, lc_error *error);
+  /* Releases a reference. Final close invalidates branch access and
+   * relinquishes its owner lease, retaining durable identity/decision for
+   * recovery. */
+  int (*close_blocking)(lc_xa_transaction *self, lc_error *error);
+  /* Enrolls a registered native resource under the same global ID. Enroll every
+   * participant before commit seals the set; success does not vote YES. */
+  int (*enroll_start)(lc_xa_transaction *self, const char *resource_id,
+                      int64_t deadline_ms, lc_xa_coordinator_operation **out,
+                      lc_error *error);
+  /* Pouch acquire on the journal worker, bound automatically to the global ID.
+   * No blocking acquire wait is accepted. Configuration strings are copied. */
+  int (*acquire_start)(lc_xa_transaction *self, const lc_acquire_req *request,
+                       int64_t deadline_ms, lc_xa_coordinator_operation **out,
+                       lc_error *error);
+  /* Opens a checked connection scope for an already enrolled native resource.
+   */
+  int (*borrow)(lc_xa_transaction *self, const char *resource_id,
+                lc_xa_borrow **out, lc_error *error);
+  /* Refreshes the fenced owner lease during long application work. Drive this
+   * operation before expiry; renewal does not prepare or resolve participants.
+   */
+  int (*renew_start)(lc_xa_transaction *self, int64_t deadline_ms,
+                     lc_xa_coordinator_operation **out, lc_error *error);
+  /* Seal enrollment, prepare all members, persist the immutable decision,
+   * resolve native participants, then apply Pouch. A failed prepare selects
+   * ABORT; errors after durable COMMIT retain COMMIT. Release every SQL
+   * borrow/result first. */
+  int (*commit_start)(lc_xa_transaction *self, int64_t deadline_ms,
+                      lc_xa_coordinator_operation **out, lc_error *error);
+  /* Selects ABORT for undecided work and resolves/applies in the durable
+   * direction. An existing COMMIT is preserved and can never become ABORT. */
+  int (*rollback_start)(lc_xa_transaction *self, int64_t deadline_ms,
+                        lc_xa_coordinator_operation **out, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_transaction_impl *impl;
+};
+
+/* Owned coordinator operation. Drive readiness until terminal and
+ * then close explicitly. */
+struct lc_xa_coordinator_operation {
+  /* Advances bounded work. Inspect result->done on LC_ERR_PENDING: zero needs
+   * wait/advance; nonzero is terminal and may still need subsequent recovery.
+   */
+  int (*advance)(lc_xa_coordinator_operation *self, lc_error *error);
+  /* Wait after LC_ERR_PENDING unless result.done is true. A negative fd with an
+   * already due deadline means advance immediately; do not add a polling delay.
+   */
+  int (*wait)(lc_xa_coordinator_operation *self, lc_xa_wait *out,
+              lc_error *error);
+  /* Borrowed snapshot available before first advancement, including the global
+   * ID for begin/adopt/recover. Inspect done and the advance status together;
+   * copy fields before closing the operation. NULL for a foreign owner. */
+  const lc_xa_coordinator_result *(*result)(lc_xa_coordinator_operation *self);
+  /* Successful begin/adopt/recovery transfers its preallocated transaction
+   * once.
+   */
+  int (*take_transaction)(lc_xa_coordinator_operation *self,
+                          lc_xa_transaction **out, lc_error *error);
+  /* Successful acquire transfers its independently owned lease once. */
+  int (*take_lease)(lc_xa_coordinator_operation *self, lc_lease **out,
+                    lc_error *error);
+  /* Stops further native transmission. In-flight journal work is observed
+   * before reclamation; cancellation never changes durable COMMIT or invents
+   * rollback.
+   */
+  int (*cancel)(lc_xa_coordinator_operation *self, lc_error *error);
+  /* Consumes the operation and releases any unclaimed transaction/lease. Stops
+   * unfinished native work and waits for journal cleanup, preserving the
+   * durable decision and recoverable identity. */
+  int (*close_blocking)(lc_xa_coordinator_operation *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_xa_coordinator_operation_impl *impl;
+};
+
 /* Request used to acquire the TC leader lease. */
 typedef struct lc_tc_lease_acquire_req {
   /* Non-empty identity of the leadership candidate. */
@@ -3968,6 +4258,9 @@ struct lc_lease {
 
   /* Private implementation pointer; callers must not inspect or modify it. */
   void *impl;
+  /* Copies this handle for the same lease. Close the copy independently.
+   * Returns NULL for staged leases or when allocation fails. */
+  lc_lease *(*clone)(const lc_lease *self);
 };
 
 /*
@@ -4891,6 +5184,15 @@ struct lc_client {
   int (*collection_capabilities)(lc_client *self,
                                  lc_collection_capabilities *out,
                                  lc_error *error);
+  /* Opens a local Pouch XA journal, retains this client and clears *out on
+   * error. */
+  int (*open_xa_store)(lc_client *self, lc_xa_store **out, lc_error *error);
+  /* Opens a local Pouch XA coordinator and retains this client. A NULL
+   * config selects the default policy. Use native operations from their
+   * owning process and thread. */
+  int (*open_xa_coordinator)(lc_client *self,
+                             const lc_xa_coordinator_config *config,
+                             lc_xa_coordinator **out, lc_error *error);
 };
 
 /*
@@ -5202,7 +5504,8 @@ int lc_sink_to_memory(lc_sink **out, lc_error *error);
  * Returns the bytes accumulated by an in-memory sink.
  *
  * The returned buffer is borrowed from `sink` and remains valid until the sink
- * is written again or closed.
+ * is written again or closed. Returns LC_ERR_INVALID for other sinks or
+ * missing output pointers.
  */
 int lc_sink_memory_bytes(lc_sink *sink, const void **bytes, size_t *length,
                          lc_error *error);

@@ -54,19 +54,19 @@ byte-equality requirement. Core package metadata never discovers cpktdb.
 
 ## Managed C transactions
 
-Open `lc_xa_coordinator` with the retained Pouch client. Register each explicitly
-linked provider through `lc_xa_coordinator_register_start`, passing
+Open the coordinator with `client->open_xa_coordinator(client, ...)`. Register
+each explicitly linked provider through `coordinator->register_start()`, passing
 `lc_postgres_driver()` and its `lc_postgres_config`. Registration copies the
 configuration before native work begins. Resource IDs remain stable across process
 restart; credentials are supplied again from application configuration.
 
-`lc_xa_coordinator_begin_start` creates an independent global ID before any
-business lease or SQL branch. After success, use
-`lc_xa_coordinator_operation_take_transaction` once. Enroll the registered resource
-IDs with `lc_xa_transaction_enroll_start`, and use `lc_xa_transaction_acquire_start`
-for Pouch leases under that same ID. Its successful operation transfers a lease
-through `lc_xa_coordinator_operation_take_lease`; existing state/attachment methods
-then stage application work. Enroll every participant before preparing.
+`coordinator->begin_start()` creates an independent global ID before any
+business lease or SQL branch. After success, use `operation->take_transaction()`
+once. Enroll the registered resource IDs with `transaction->enroll_start()`.
+Use `transaction->acquire_start()` for Pouch leases under the same ID. Its
+successful operation transfers a lease through `operation->take_lease()`.
+The lease's state and attachment methods stage application work. Enroll every
+participant before preparing.
 
 `lc_xa_transaction_borrow` exposes each exact branch connection through the public
 generic borrow. Release all SQL borrows, results and protocol work before calling
@@ -76,11 +76,12 @@ SQL and finally applies Pouch. A failed prepare selects ABORT; a failure after
 durable COMMIT preserves COMMIT. `lc_xa_transaction_rollback_start` cannot reverse
 an existing COMMIT.
 
-Drive every operation with `lc_xa_coordinator_operation_advance` and its wait
-descriptor. Honor the descriptor's absolute deadline, including an immediately
-due deadline with a negative fd. `LC_ERR_PENDING` with `result.done == 0` needs
-further advancement; `result.done == 1` is terminal even when its return code is
-pending. Only one managed operation runs on a coordinator at a time. Close its
+Drive every operation with `operation->advance()` and obtain its readiness
+descriptor with `operation->wait()`. Honor the absolute deadline, including an
+immediately due deadline with a negative fd. `LC_ERR_PENDING` with
+`result.done == 0` needs further advancement. `result.done == 1` is terminal
+even when its return code is pending. Only one managed operation runs on a
+coordinator at a time. Close its
 operation before starting another. `result.txn_id` exists before the first journal
 write and remains available after errors/cancellation; `decision` is observed from
 the journal and `applied` acknowledges proven participant application. An error
@@ -172,7 +173,7 @@ replays application work to rebuild receipts.
 ## Registration and ownership
 
 For provider-independent C code, explicitly register the linked provider through
-`lc_xa_resource_open(store, lc_postgres_driver(), &config, &resource, &error)`.
+`store->open_resource(store, lc_postgres_driver(), &config, &resource, &error)`.
 `config` is an `lc_postgres_config`. Core copies the public `lc_xa_driver` table,
 retains the journal and exposes `lc_xa_resource_*`, `lc_xa_branch_*` and
 `lc_xa_operation_*` operations without PostgreSQL types in its headers.
@@ -180,11 +181,11 @@ The table ABI has an explicit size/version; missing callbacks or unsupported
 versions fail before opening native work. Registration still validates the
 backend before any branch starts.
 
-Drive operations with `lc_xa_operation_advance` and `lc_xa_operation_wait`.
-`lc_xa_operation_result` provides a terminal snapshot; successful start/recover
-operations transfer their branch exactly once through
-`lc_xa_operation_take_branch`. Taking a branch allocates nothing. Closing an
-operation closes any unclaimed branch. Taking a branch keeps the creating
+Drive operations with `operation->advance()` and `operation->wait()`.
+`operation->result()` provides a terminal snapshot. Successful start and
+recovery operations transfer their branch once through `operation->take_branch()`.
+Taking a branch allocates nothing. Closing an operation closes any unclaimed
+branch. Taking a branch keeps the creating
 operation's lifetime pin: closing the branch first defers native destruction
 until that operation closes. Closing a resource prevents new starts and borrows,
 including through retained branches. Existing operations can finish; retained
@@ -198,6 +199,13 @@ The native and generic interfaces have different lifetime responsibilities:
 | Native `lc_postgres_*` | Caller keeps the borrowed journal alive through resource close. | Close a branch's active operation before the branch. Resource close consumes remaining children; never reuse their pointers. |
 | Generic `lc_xa_resource_*` | Resource retains the journal independently. | Operations retain resources/branches, including transferred branches until operation close. Resource close prevents new work and releases its caller reference. |
 | Managed `lc_xa_coordinator_*` | Coordinator retains the local Pouch client/journal. | Operations and transactions retain their coordinator; releasing its caller reference leaves children usable. |
+
+The native provider opens through `lc_postgres_open()`. Use
+`resource->register_start()` and `resource->branch_start()` to register and start
+a branch, `branch->borrow()` to obtain a checked SQL scope, and
+`borrow->postgres()` to obtain its borrowed connection. Native operations also
+expose `advance()`, `wait()`, and `result()`. The standalone functions remain
+available for all three interfaces.
 
 Native start/recovery success returns one owned branch in `result->branch`.
 Prepare and resolve results only echo the existing branch; they do not transfer

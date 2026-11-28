@@ -986,6 +986,7 @@ lc_lease *lc_lease_new(lc_client_handle *client, const char *ns,
   lease->pub.delete_attachment = lc_lease_delete_attachment_method;
   lease->pub.delete_all_attachments = lc_lease_delete_all_attachments_method;
   lease->pub.close = lc_lease_close_method;
+  lease->pub.clone = lc_lease_clone;
   lease->client = client;
   lease->ns = lc_client_strdup(client, ns);
   lease->key = lc_client_strdup(client, key);
@@ -2752,6 +2753,8 @@ int lc_client_open_with_pouch_factory(const lc_client_config *config,
   client->pub.create_collection = lc_client_create_collection_method;
   client->pub.open_collection = lc_client_open_collection_method;
   client->pub.list_collections = lc_client_list_collections_method;
+  client->pub.open_xa_store = lc_xa_store_open;
+  client->pub.open_xa_coordinator = lc_xa_coordinator_open;
   client->pub.collection_capabilities =
       lc_client_collection_capabilities_method;
   client->pub.acquire_for_update = lc_client_acquire_for_update_method;
@@ -3022,6 +3025,13 @@ int lc_sink_to_file(const char *path, lc_sink **out, lc_error *error) {
   return LC_OK;
 }
 
+static void lc_sink_bind_methods(lc_sink *sink) {
+  sink->write = lc_sink_pub_write;
+  sink->close = lc_sink_pub_close;
+  sink->is_discard = lc_sink_is_discard;
+  sink->memory_bytes = lc_sink_memory_bytes;
+}
+
 int lc_sink_to_fd(int fd, lc_sink **out, lc_error *error) {
   lc_fd_sink *sink;
 
@@ -3035,8 +3045,7 @@ int lc_sink_to_fd(int fd, lc_sink **out, lc_error *error) {
                         NULL, NULL, NULL);
   }
   sink->fd = fd;
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.write_impl = lc_fd_sink_write;
   sink->base.close_impl = lc_fd_sink_close;
   *out = &sink->base.pub;
@@ -3055,8 +3064,7 @@ int lc_sink_to_discard(lc_sink **out, lc_error *error) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to allocate discard sink", NULL, NULL, NULL);
   }
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.pub.impl = &lc_discard_sink_marker;
   sink->base.write_impl = lc_discard_sink_write;
   sink->base.close_impl = lc_discard_sink_close;
@@ -3084,45 +3092,48 @@ int lc_sink_to_memory(lc_sink **out, lc_error *error) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to allocate memory sink", NULL, NULL, NULL);
   }
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.write_impl = lc_memory_sink_write;
   sink->base.close_impl = lc_memory_sink_close;
   *out = &sink->base.pub;
   return LC_OK;
 }
 
+static lc_memory_sink *lc_sink_as_memory(lc_sink *sink) {
+  lc_sink_impl *impl;
+
+  if (sink == NULL || sink->write != lc_sink_pub_write ||
+      sink->close != lc_sink_pub_close) {
+    return NULL;
+  }
+  impl = (lc_sink_impl *)sink;
+  if (impl->write_impl != lc_memory_sink_write) {
+    return NULL;
+  }
+  return (lc_memory_sink *)sink;
+}
+
 int lc_sink_memory_bytes(lc_sink *sink, const void **bytes, size_t *length,
                          lc_error *error) {
   lc_memory_sink *memory_sink;
 
-  (void)error;
-  if (sink == NULL || bytes == NULL || length == NULL) {
-    return LC_ERR_INVALID;
+  memory_sink = lc_sink_as_memory(sink);
+  if (memory_sink == NULL || bytes == NULL || length == NULL) {
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "sink memory bytes requires a memory sink and outputs",
+                        NULL, NULL, NULL);
   }
-  memory_sink = (lc_memory_sink *)sink;
   *bytes = memory_sink->bytes;
   *length = memory_sink->length;
   return LC_OK;
 }
 
 int lc_sink_memory_reserve(lc_sink *sink, size_t capacity, lc_error *error) {
-  lc_sink_impl *impl;
   lc_memory_sink *memory_sink;
   unsigned char *next;
 
-  if (sink == NULL) {
-    return LC_OK;
-  }
-  if (sink->write != lc_sink_pub_write || sink->close != lc_sink_pub_close) {
-    return LC_OK;
-  }
-  impl = (lc_sink_impl *)sink;
-  if (impl->write_impl != lc_memory_sink_write) {
-    return LC_OK;
-  }
-  memory_sink = (lc_memory_sink *)sink;
-  if (capacity <= memory_sink->capacity) {
+  memory_sink = lc_sink_as_memory(sink);
+  if (memory_sink == NULL || capacity <= memory_sink->capacity) {
     return LC_OK;
   }
   next = (unsigned char *)realloc(memory_sink->bytes, capacity);

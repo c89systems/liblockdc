@@ -648,10 +648,10 @@ test_public_store_pins_client_and_preserves_resource_identity(void **state) {
   lc_xa_branch_record loaded;
   lc_xa_branch_record wrong;
   int prepared = -1;
-  assert_int_equal(lc_xa_store_open(f->client, &journal, &f->error), LC_OK);
+  assert_int_equal(f->client->open_xa_store(f->client, &journal, &f->error),
+                   LC_OK);
   assert_int_equal(
-      lc_xa_store_register_blocking(journal, &f->branches[0], &f->error),
-      LC_OK);
+      journal->register_blocking(journal, &f->branches[0], &f->error), LC_OK);
   assert_int_equal(
       lc_xa_store_register_blocking(journal, &f->branches[0], &f->error),
       LC_OK);
@@ -939,7 +939,7 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
       LC_ERR_INVALID);
   table = fixture_driver;
   assert_int_equal(
-      lc_xa_resource_open(journal, &table, &d, &resource, &f->error), LC_OK);
+      journal->open_resource(journal, &table, &d, &resource, &f->error), LC_OK);
   memset(&table, 0, sizeof(table)); /* The resource copied its contract. */
   foreign.resource = resource;
   foreign.passed = 0;
@@ -966,11 +966,11 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
   lc_xa_store_close(journal);
   lc_client_close(f->client);
   f->client = NULL;
-  assert_int_equal(lc_xa_resource_register_start(resource, 0, &op, &f->error),
+  assert_int_equal(resource->register_start(resource, 0, &op, &f->error),
                    LC_OK);
-  assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_ERR_PENDING);
-  assert_null(lc_xa_operation_result(op));
-  assert_int_equal(lc_xa_operation_wait(op, &wait, &f->error), LC_OK);
+  assert_int_equal(op->advance(op, &f->error), LC_ERR_PENDING);
+  assert_null(op->result(op));
+  assert_int_equal(op->wait(op, &wait, &f->error), LC_OK);
   assert_int_equal(wait.fd, 7);
   assert_int_equal(wait.events, 1U);
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_OK);
@@ -991,17 +991,15 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_OK);
   assert_int_equal(lc_xa_operation_cancel(op, &f->error),
                    LC_OK); /* Completed no-op. */
-  assert_int_equal(lc_xa_operation_take_branch(op, &branch, &f->error), LC_OK);
+  assert_int_equal(op->take_branch(op, &branch, &f->error), LC_OK);
   assert_int_equal(lc_xa_operation_take_branch(op, &duplicate, &f->error),
                    LC_ERR_INVALID);
   assert_null(duplicate);
   assert_int_equal(lc_xa_operation_close_blocking(op, &f->error), LC_OK);
-  assert_string_equal(lc_xa_branch_record_get(branch)->txn_id,
-                      d.identity.txn_id);
-  assert_int_equal(lc_xa_branch_prepare_start(branch, 0, &op, &f->error),
-                   LC_OK);
-  assert_int_equal(lc_xa_branch_close(branch, &f->error), LC_OK);
-  assert_int_equal(lc_xa_resource_close_blocking(resource, &f->error), LC_OK);
+  assert_string_equal(branch->record(branch)->txn_id, d.identity.txn_id);
+  assert_int_equal(branch->prepare_start(branch, 0, &op, &f->error), LC_OK);
+  assert_int_equal(branch->close(branch, &f->error), LC_OK);
+  assert_int_equal(resource->close_blocking(resource, &f->error), LC_OK);
   assert_int_equal(d.branch_closes, 0);
   assert_int_equal(d.closes, 0);
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_ERR_PENDING);
@@ -1503,20 +1501,18 @@ static int64_t coordinator_now(void) {
   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 static int coordinator_await(fixture *f) {
+  lc_xa_coordinator_operation *op = f->operation;
   int64_t deadline = coordinator_now() + 10000;
   for (;;) {
     lc_xa_wait wait;
     struct pollfd fd;
     int rc;
     clear_error(f);
-    rc = lc_xa_coordinator_operation_advance(f->operation, &f->error);
-    if (rc != LC_ERR_PENDING ||
-        lc_xa_coordinator_operation_result(f->operation)->done)
+    rc = op->advance(op, &f->error);
+    if (rc != LC_ERR_PENDING || op->result(op)->done)
       return rc;
     assert_true(coordinator_now() < deadline);
-    assert_int_equal(
-        lc_xa_coordinator_operation_wait(f->operation, &wait, &f->error),
-        LC_OK);
+    assert_int_equal(op->wait(op, &wait, &f->error), LC_OK);
     fd.fd = wait.fd;
     fd.events =
         (wait.events & 1U ? POLLIN : 0) | (wait.events & 2U ? POLLOUT : 0);
@@ -1539,13 +1535,14 @@ static void coordinator_close_operation(fixture *f) {
   f->operation = NULL;
 }
 static void coordinator_begin(fixture *f) {
-  assert_int_equal(lc_xa_coordinator_begin_start(f->coordinators[0], 0,
-                                                 &f->operation, &f->error),
-                   LC_OK);
+  lc_xa_coordinator *coordinator = f->coordinators[0];
+  assert_int_equal(
+      coordinator->begin_start(coordinator, 0, &f->operation, &f->error),
+      LC_OK);
   assert_true(lc_xid_is_valid(
       lc_xa_coordinator_operation_result(f->operation)->txn_id));
   assert_int_equal(coordinator_await(f), LC_OK);
-  assert_int_equal(lc_xa_coordinator_operation_take_transaction(
+  assert_int_equal(f->operation->take_transaction(
                        f->operation, &f->transactions[0], &f->error),
                    LC_OK);
   coordinator_close_operation(f);
@@ -1554,18 +1551,20 @@ static void
 test_coordinator_state_only_commit_and_retained_receivers(void **state) {
   fixture *f = (fixture *)*state;
   lc_acquire_req acquire;
+  lc_lease *copy;
   lc_source *body;
   const lc_xa_coordinator_result *result;
-  assert_int_equal(
-      lc_xa_coordinator_open(f->client, NULL, &f->coordinators[0], &f->error),
-      LC_OK);
+  assert_int_equal(f->client->open_xa_coordinator(
+                       f->client, NULL, &f->coordinators[0], &f->error),
+                   LC_OK);
   coordinator_begin(f);
   lc_acquire_req_init(&acquire);
   acquire.key = "business";
   acquire.owner = "managed-state";
   acquire.ttl_seconds = 30L;
-  assert_int_equal(lc_xa_transaction_acquire_start(f->transactions[0], &acquire,
-                                                   0, &f->operation, &f->error),
+  assert_int_equal(f->transactions[0]->acquire_start(f->transactions[0],
+                                                     &acquire, 0, &f->operation,
+                                                     &f->error),
                    LC_OK);
   assert_int_equal(coordinator_await(f), LC_OK);
   assert_int_equal(lc_xa_coordinator_operation_take_lease(f->operation,
@@ -1574,9 +1573,15 @@ test_coordinator_state_only_commit_and_retained_receivers(void **state) {
   coordinator_close_operation(f);
   assert_string_equal(f->lease->txn_id,
                       lc_xa_transaction_id(f->transactions[0]));
+  copy = f->lease->clone(f->lease);
+  assert_non_null(copy);
+  assert_ptr_not_equal(copy, f->lease);
+  assert_string_equal(copy->lease_id, f->lease->lease_id);
+  f->lease->close(f->lease);
+  f->lease = copy;
   assert_int_equal(
       lc_source_from_memory("{\"value\":42}", 12U, &body, &f->error), LC_OK);
-  assert_int_equal(lc_lease_update(f->lease, body, NULL, &f->error), LC_OK);
+  assert_int_equal(f->lease->update(f->lease, body, NULL, &f->error), LC_OK);
   body->close(body);
   visible(f, 0);
   assert_int_equal(lc_xa_transaction_commit_start(f->transactions[0], 0,

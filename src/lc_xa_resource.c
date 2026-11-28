@@ -2,7 +2,8 @@
 
 #include <unistd.h>
 
-struct lc_xa_resource {
+struct lc_xa_resource_impl {
+  lc_xa_resource pub;
   lc_xa_driver driver;
   lc_xa_store *store;
   void *native;
@@ -11,13 +12,15 @@ struct lc_xa_resource {
   unsigned long references;
   int closed;
 };
-struct lc_xa_branch {
+struct lc_xa_branch_impl {
+  lc_xa_branch pub;
   lc_xa_resource *resource;
   void *native;
   unsigned long references;
   int closed;
 };
-struct lc_xa_operation {
+struct lc_xa_operation_impl {
+  lc_xa_operation pub;
   lc_xa_resource *resource;
   lc_xa_branch *branch;
   void *native;
@@ -31,25 +34,25 @@ static int invalid(lc_error *error, const char *message) {
   return lc_error_set(error, LC_ERR_INVALID, 0L, message, NULL, NULL, "xa");
 }
 static int owner(lc_xa_resource *resource, lc_error *error) {
-  if (resource == NULL || resource->process != getpid() ||
-      !pthread_equal(resource->thread, pthread_self()))
+  if (resource == NULL || resource->impl->process != getpid() ||
+      !pthread_equal(resource->impl->thread, pthread_self()))
     return invalid(error, "XA handle belongs to another process/thread");
   return LC_OK;
 }
 static void resource_release(lc_xa_resource *resource) {
-  if (--resource->references != 0UL)
+  if (--resource->impl->references != 0UL)
     return;
-  resource->driver.close_blocking(resource->native);
-  lc_xa_store_close(resource->store);
+  resource->impl->driver.close_blocking(resource->impl->native);
+  lc_xa_store_close(resource->impl->store);
   lc_free_with_allocator(NULL, resource);
 }
 static void branch_release(lc_xa_branch *branch) {
   lc_xa_resource *resource;
-  if (--branch->references != 0UL)
+  if (--branch->impl->references != 0UL)
     return;
-  resource = branch->resource;
-  if (branch->native != NULL)
-    resource->driver.branch_close(branch->native);
+  resource = branch->impl->resource;
+  if (branch->impl->native != NULL)
+    resource->impl->driver.branch_close(branch->impl->native);
   lc_free_with_allocator(NULL, branch);
   resource_release(resource);
 }
@@ -75,22 +78,30 @@ int lc_xa_resource_open(lc_xa_store *store, const lc_xa_driver *driver,
     *out = NULL;
   if (out == NULL || !valid_driver(driver))
     return invalid(error, "XA resource requires a complete supported driver");
-  resource =
-      (lc_xa_resource *)lc_calloc_with_allocator(NULL, 1U, sizeof(*resource));
+  resource = (lc_xa_resource *)lc_calloc_with_allocator(
+      NULL, 1U, sizeof(struct lc_xa_resource_impl));
   if (resource == NULL)
     return lc_error_set(error, LC_ERR_NOMEM, 0L, "cannot allocate XA resource",
                         NULL, NULL, NULL);
+  resource->impl = (struct lc_xa_resource_impl *)resource;
+  resource->identity = lc_xa_resource_identity;
+  resource->register_start = lc_xa_resource_register_start;
+  resource->branch_start = lc_xa_resource_branch_start;
+  resource->recover_start = lc_xa_resource_recover_start;
+  resource->status_start = lc_xa_resource_status_start;
+  resource->inventory_start = lc_xa_resource_inventory_start;
+  resource->close_blocking = lc_xa_resource_close_blocking;
   rc = lc_xa_store_retain(store, error);
   if (rc != LC_OK) {
     lc_free_with_allocator(NULL, resource);
     return rc;
   }
-  resource->driver = *driver;
-  resource->store = store;
-  resource->thread = pthread_self();
-  resource->process = getpid();
-  resource->references = 1UL;
-  rc = driver->open(store, configuration, &resource->native, error);
+  resource->impl->driver = *driver;
+  resource->impl->store = store;
+  resource->impl->thread = pthread_self();
+  resource->impl->process = getpid();
+  resource->impl->references = 1UL;
+  rc = driver->open(store, configuration, &resource->impl->native, error);
   if (rc != LC_OK) {
     lc_xa_store_close(store);
     lc_free_with_allocator(NULL, resource);
@@ -100,8 +111,8 @@ int lc_xa_resource_open(lc_xa_store *store, const lc_xa_driver *driver,
   return LC_OK;
 }
 const lc_xa_branch_record *lc_xa_resource_identity(lc_xa_resource *resource) {
-  return owner(resource, NULL) == LC_OK && !resource->closed
-             ? resource->driver.identity(resource->native)
+  return owner(resource, NULL) == LC_OK && !resource->impl->closed
+             ? resource->impl->driver.identity(resource->impl->native)
              : NULL;
 }
 
@@ -115,39 +126,54 @@ static int operation_open(lc_xa_resource *resource, lc_xa_branch *branch,
     *out = NULL;
   if (owner(resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (out == NULL || resource->closed || (branch != NULL && branch->closed))
+  if (out == NULL || resource->impl->closed ||
+      (branch != NULL && branch->impl->closed))
     return invalid(error,
                    "XA receiver is closed or operation output is missing");
-  op = (lc_xa_operation *)lc_calloc_with_allocator(NULL, 1U, sizeof(*op));
+  op = (lc_xa_operation *)lc_calloc_with_allocator(
+      NULL, 1U, sizeof(struct lc_xa_operation_impl));
   if (op == NULL)
     return lc_error_set(error, LC_ERR_NOMEM, 0L, "cannot allocate XA operation",
                         NULL, NULL, NULL);
-  op->resource = resource;
-  op->creates_branch = creates_branch;
+  op->impl = (struct lc_xa_operation_impl *)op;
+  op->advance = lc_xa_operation_advance;
+  op->wait = lc_xa_operation_wait;
+  op->result = lc_xa_operation_result;
+  op->take_branch = lc_xa_operation_take_branch;
+  op->cancel = lc_xa_operation_cancel;
+  op->close_blocking = lc_xa_operation_close_blocking;
+  op->impl->resource = resource;
+  op->impl->creates_branch = creates_branch;
   if (creates_branch) {
-    branch =
-        (lc_xa_branch *)lc_calloc_with_allocator(NULL, 1U, sizeof(*branch));
+    branch = (lc_xa_branch *)lc_calloc_with_allocator(
+        NULL, 1U, sizeof(struct lc_xa_branch_impl));
     if (branch == NULL) {
       lc_free_with_allocator(NULL, op);
       return lc_error_set(error, LC_ERR_NOMEM, 0L, "cannot allocate XA branch",
                           NULL, NULL, NULL);
     }
-    branch->resource = resource;
-    branch->references = 1UL;
-    ++resource->references;
+    branch->impl = (struct lc_xa_branch_impl *)branch;
+    branch->prepare_start = lc_xa_branch_prepare_start;
+    branch->resolve_start = lc_xa_branch_resolve_start;
+    branch->borrow = lc_xa_branch_borrow;
+    branch->record = lc_xa_branch_record_get;
+    branch->close = lc_xa_branch_close;
+    branch->impl->resource = resource;
+    branch->impl->references = 1UL;
+    ++resource->impl->references;
   } else if (branch != NULL)
-    ++branch->references;
-  op->branch = branch;
-  ++resource->references;
+    ++branch->impl->references;
+  op->impl->branch = branch;
+  ++resource->impl->references;
   *out = op;
   return LC_OK;
 }
 static int started(lc_xa_operation *op, int rc, lc_xa_operation **out) {
   if (rc == LC_OK)
     return rc;
-  if (op->branch != NULL)
-    branch_release(op->branch);
-  resource_release(op->resource);
+  if (op->impl->branch != NULL)
+    branch_release(op->impl->branch);
+  resource_release(op->impl->resource);
   lc_free_with_allocator(NULL, op);
   *out = NULL;
   return rc;
@@ -158,10 +184,11 @@ int lc_xa_resource_register_start(lc_xa_resource *resource, int64_t deadline,
   int rc = operation_open(resource, NULL, 0, out, error);
   if (rc != LC_OK)
     return rc;
-  return started(*out,
-                 resource->driver.register_start(resource->native, deadline,
-                                                 &(*out)->native, error),
-                 out);
+  return started(
+      *out,
+      resource->impl->driver.register_start(resource->impl->native, deadline,
+                                            &(*out)->impl->native, error),
+      out);
 }
 int lc_xa_resource_branch_start(lc_xa_resource *resource, const char *txn_id,
                                 int64_t deadline, lc_xa_operation **out,
@@ -170,9 +197,9 @@ int lc_xa_resource_branch_start(lc_xa_resource *resource, const char *txn_id,
   if (rc != LC_OK)
     return rc;
   return started(*out,
-                 resource->driver.branch_start(resource->native, txn_id,
-                                               deadline, &(*out)->native,
-                                               error),
+                 resource->impl->driver.branch_start(
+                     resource->impl->native, txn_id, deadline,
+                     &(*out)->impl->native, error),
                  out);
 }
 int lc_xa_resource_recover_start(lc_xa_resource *resource, const char *txn_id,
@@ -183,9 +210,9 @@ int lc_xa_resource_recover_start(lc_xa_resource *resource, const char *txn_id,
   if (rc != LC_OK)
     return rc;
   return started(*out,
-                 resource->driver.recover_start(resource->native, txn_id,
-                                                branch_id, commit, deadline,
-                                                &(*out)->native, error),
+                 resource->impl->driver.recover_start(
+                     resource->impl->native, txn_id, branch_id, commit,
+                     deadline, &(*out)->impl->native, error),
                  out);
 }
 int lc_xa_resource_status_start(lc_xa_resource *resource, const char *txn_id,
@@ -195,9 +222,9 @@ int lc_xa_resource_status_start(lc_xa_resource *resource, const char *txn_id,
   if (rc != LC_OK)
     return rc;
   return started(*out,
-                 resource->driver.status_start(resource->native, txn_id,
-                                               branch_id, deadline,
-                                               &(*out)->native, error),
+                 resource->impl->driver.status_start(
+                     resource->impl->native, txn_id, branch_id, deadline,
+                     &(*out)->impl->native, error),
                  out);
 }
 int lc_xa_resource_inventory_start(lc_xa_resource *resource,
@@ -208,58 +235,63 @@ int lc_xa_resource_inventory_start(lc_xa_resource *resource,
   if (rc != LC_OK)
     return rc;
   return started(*out,
-                 resource->driver.inventory_start(resource->native, after_gid,
-                                                  limit, deadline,
-                                                  &(*out)->native, error),
+                 resource->impl->driver.inventory_start(
+                     resource->impl->native, after_gid, limit, deadline,
+                     &(*out)->impl->native, error),
                  out);
 }
 int lc_xa_branch_prepare_start(lc_xa_branch *branch, int64_t deadline,
                                lc_xa_operation **out, lc_error *error) {
-  lc_xa_resource *resource = branch != NULL ? branch->resource : NULL;
+  lc_xa_resource *resource = branch != NULL ? branch->impl->resource : NULL;
   int rc = operation_open(resource, branch, 0, out, error);
   if (rc != LC_OK)
     return rc;
-  return started(*out,
-                 resource->driver.prepare_start(branch->native, deadline,
-                                                &(*out)->native, error),
-                 out);
+  return started(
+      *out,
+      resource->impl->driver.prepare_start(branch->impl->native, deadline,
+                                           &(*out)->impl->native, error),
+      out);
 }
 int lc_xa_branch_resolve_start(lc_xa_branch *branch, int commit,
                                int64_t deadline, lc_xa_operation **out,
                                lc_error *error) {
-  lc_xa_resource *resource = branch != NULL ? branch->resource : NULL;
+  lc_xa_resource *resource = branch != NULL ? branch->impl->resource : NULL;
   int rc = operation_open(resource, branch, 0, out, error);
   if (rc != LC_OK)
     return rc;
-  return started(*out,
-                 resource->driver.resolve_start(
-                     branch->native, commit, deadline, &(*out)->native, error),
-                 out);
+  return started(
+      *out,
+      resource->impl->driver.resolve_start(
+          branch->impl->native, commit, deadline, &(*out)->impl->native, error),
+      out);
 }
 int lc_xa_branch_borrow(lc_xa_branch *branch, lc_xa_borrow **out,
                         lc_error *error) {
   if (out != NULL)
     *out = NULL;
-  if (branch == NULL || owner(branch->resource, error) != LC_OK)
+  if (branch == NULL || owner(branch->impl->resource, error) != LC_OK)
     return invalid(error, "XA branch belongs to another process/thread");
-  if (branch->closed || branch->resource->closed || out == NULL)
+  if (branch->impl->closed || branch->impl->resource->impl->closed ||
+      out == NULL)
     return invalid(error, "XA branch is closed or borrow output is missing");
-  return branch->resource->driver.borrow(branch->native, out, error);
+  return branch->impl->resource->impl->driver.borrow(branch->impl->native, out,
+                                                     error);
 }
 const lc_xa_branch_record *lc_xa_branch_record_get(lc_xa_branch *branch) {
-  return branch != NULL && owner(branch->resource, NULL) == LC_OK &&
-                 !branch->closed
-             ? branch->resource->driver.branch_record(branch->native)
+  return branch != NULL && owner(branch->impl->resource, NULL) == LC_OK &&
+                 !branch->impl->closed
+             ? branch->impl->resource->impl->driver.branch_record(
+                   branch->impl->native)
              : NULL;
 }
 int lc_xa_branch_close(lc_xa_branch *branch, lc_error *error) {
   if (branch == NULL)
     return LC_OK;
-  if (owner(branch->resource, error) != LC_OK)
+  if (owner(branch->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (branch->closed)
+  if (branch->impl->closed)
     return invalid(error, "XA branch is already closed");
-  branch->closed = 1;
+  branch->impl->closed = 1;
   branch_release(branch);
   return LC_OK;
 }
@@ -268,68 +300,71 @@ int lc_xa_resource_close_blocking(lc_xa_resource *resource, lc_error *error) {
     return LC_OK;
   if (owner(resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (resource->closed)
+  if (resource->impl->closed)
     return invalid(error, "XA resource is already closed");
-  resource->closed = 1;
+  resource->impl->closed = 1;
   resource_release(resource);
   return LC_OK;
 }
 
 static void snapshot(lc_xa_operation *op) {
   void *branch = NULL;
-  if (op->resource->driver.result(op->native, &op->result, &branch)) {
-    op->terminal = 1;
-    if (op->creates_branch && op->branch != NULL && branch != NULL)
-      op->branch->native = branch;
+  if (op->impl->resource->impl->driver.result(op->impl->native,
+                                              &op->impl->result, &branch)) {
+    op->impl->terminal = 1;
+    if (op->impl->creates_branch && op->impl->branch != NULL && branch != NULL)
+      op->impl->branch->impl->native = branch;
   }
 }
 int lc_xa_operation_advance(lc_xa_operation *op, lc_error *error) {
   int rc;
-  if (op == NULL || owner(op->resource, error) != LC_OK)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK)
     return invalid(error, "XA operation belongs to another process/thread");
-  rc = op->resource->driver.advance(op->native, error);
+  rc = op->impl->resource->impl->driver.advance(op->impl->native, error);
   snapshot(op);
-  if (op->terminal)
-    op->terminal_rc = rc;
+  if (op->impl->terminal)
+    op->impl->terminal_rc = rc;
   return rc;
 }
 int lc_xa_operation_wait(lc_xa_operation *op, lc_xa_wait *out,
                          lc_error *error) {
-  if (op == NULL || owner(op->resource, error) != LC_OK || out == NULL)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK || out == NULL)
     return invalid(error, "XA operation wait requires its owner and output");
-  return op->resource->driver.wait(op->native, out, error);
+  return op->impl->resource->impl->driver.wait(op->impl->native, out, error);
 }
 const lc_xa_result *lc_xa_operation_result(lc_xa_operation *op) {
-  return op != NULL && owner(op->resource, NULL) == LC_OK && op->terminal
-             ? &op->result
+  return op != NULL && owner(op->impl->resource, NULL) == LC_OK &&
+                 op->impl->terminal
+             ? &op->impl->result
              : NULL;
 }
 int lc_xa_operation_take_branch(lc_xa_operation *op, lc_xa_branch **out,
                                 lc_error *error) {
   if (out != NULL)
     *out = NULL;
-  if (op == NULL || owner(op->resource, error) != LC_OK || out == NULL)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK || out == NULL)
     return invalid(error, "taking an XA branch requires its owner and output");
-  if (!op->terminal || op->terminal_rc != LC_OK || !op->creates_branch ||
-      op->branch == NULL || op->branch->native == NULL)
+  if (!op->impl->terminal || op->impl->terminal_rc != LC_OK ||
+      !op->impl->creates_branch || op->impl->branch == NULL ||
+      op->impl->branch->impl->native == NULL)
     return invalid(error, "XA operation has no successful unclaimed branch");
-  *out = op->branch;
+  *out = op->impl->branch;
   /* Transfer a caller reference while keeping the native operation's pin.
    * Its provider may still reference the branch until operation close. */
-  ++op->branch->references;
-  op->creates_branch = 0;
+  ++op->impl->branch->impl->references;
+  op->impl->creates_branch = 0;
   return LC_OK;
 }
 int lc_xa_operation_cancel(lc_xa_operation *op, lc_error *error) {
   int rc;
-  if (op == NULL || owner(op->resource, error) != LC_OK)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK)
     return invalid(error, "XA operation cancellation requires its owner");
-  if (op->terminal)
-    return op->resource->driver.cancel(op->native, error);
-  rc = op->resource->driver.cancel(op->native, error);
+  if (op->impl->terminal)
+    return op->impl->resource->impl->driver.cancel(op->impl->native, error);
+  rc = op->impl->resource->impl->driver.cancel(op->impl->native, error);
   snapshot(op);
-  if (op->terminal)
-    op->terminal_rc =
+  if (op->impl->terminal)
+    op->impl->terminal_rc =
         LC_ERR_INVALID; /* Cancellation cannot transfer a branch. */
   return rc;
 }
@@ -337,13 +372,13 @@ int lc_xa_operation_close_blocking(lc_xa_operation *op, lc_error *error) {
   lc_xa_resource *resource;
   if (op == NULL)
     return LC_OK;
-  if (owner(op->resource, error) != LC_OK)
+  if (owner(op->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  resource = op->resource;
+  resource = op->impl->resource;
   snapshot(op);
-  resource->driver.operation_close_blocking(op->native);
-  if (op->branch != NULL)
-    branch_release(op->branch);
+  resource->impl->driver.operation_close_blocking(op->impl->native);
+  if (op->impl->branch != NULL)
+    branch_release(op->impl->branch);
   resource_release(resource);
   lc_free_with_allocator(NULL, op);
   return LC_OK;

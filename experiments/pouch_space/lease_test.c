@@ -1113,7 +1113,7 @@ static void concurrency(const char *directory) {
           REQUIRE(producer.at == LARGE_BYTES);
           ok(peer.lease->release(peer.lease, NULL, &e), &e);
           size_t at = 0;
-          lc_sink sink = {large_check, NULL, &at};
+          lc_sink sink = {.write = large_check, .impl = &at};
           lc_get_opts opts;
           lc_get_opts_init(&opts);
           lc_get_res got = {0};

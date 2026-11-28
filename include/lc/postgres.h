@@ -232,6 +232,134 @@ int lc_sql_borrow_release(lc_sql_borrow *borrow, lc_error *error);
 const lc_xa_branch_record *
 lc_postgres_branch_record(const lc_postgres_branch *branch);
 
+/* Owned native PostgreSQL participant. Drive it from its owning
+ * process and thread. */
+struct lc_postgres {
+  /* Starts capability/backend validation and durable identity registration.
+   * Failed re-registration disables new branches without replacing identity. */
+  int (*register_start)(lc_postgres *self, int64_t deadline_ms,
+                        lc_postgres_operation **out, lc_error *error);
+  /* Starts a native transaction and durably enrolls its exact XID under the
+   * supplied valid global ID. Enroll every member before preparing any branch.
+   */
+  int (*branch_start)(lc_postgres *self, const char *txn_id,
+                      int64_t deadline_ms, lc_postgres_operation **out,
+                      lc_error *error);
+  /* Verifies the durable decision and exact enrolled backend/branch identity,
+   * then resolves/reconciles without SQL replay. Success returns an owned
+   * branch.
+   */
+  int (*recover_start)(lc_postgres *self, const char *txn_id,
+                       const char *branch_id, int commit, int64_t deadline_ms,
+                       lc_postgres_operation **out, lc_error *error);
+  /* Observe the exact enrolled native XID after backend verification. This does
+   * not choose a decision, persist intent, resolve work or authorize
+   * publication.
+   */
+  int (*status_start)(lc_postgres *self, const char *txn_id,
+                      const char *branch_id, int64_t deadline_ms,
+                      lc_postgres_operation **out, lc_error *error);
+  /* Bounded, GID-ordered inventory scoped to resource role/database and its
+   * stable resource prefix. after_gid is NULL for the first page; last GID
+   * continues it. Zero limit selects 64; valid positive limits are 1
+   * through 64.
+   */
+  int (*inventory_start)(lc_postgres *self, const char *after_gid, size_t limit,
+                         int64_t deadline_ms, lc_postgres_operation **out,
+                         lc_error *error);
+  /* Consumes the native resource and any remaining operations/branches. Their
+   * pointers must not be reused; close the borrowed journal only after return.
+   * May wait for journal fsync, never native network responses. */
+  int (*close_blocking)(lc_postgres *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_postgres_impl *impl;
+};
+
+/* Owned native PostgreSQL branch. Close its active operation first. */
+struct lc_postgres_branch {
+  /* Release all borrows/results and drain application protocol first.
+   * Unexpected transaction, COPY or pipeline state fails the branch. Prepare
+   * intent is durable before PREPARE is sent; retrieval failure never produces
+   * a YES vote.
+   */
+  int (*prepare_start)(lc_postgres_branch *self, int64_t deadline_ms,
+                       lc_postgres_operation **out, lc_error *error);
+  /* commit is 0 or 1. Existing .txns decision must agree. Recovery verifies
+   * exact backend and journal identity, then resolves/reconciles without
+   * replaying SQL. */
+  int (*resolve_start)(lc_postgres_branch *self, int commit,
+                       int64_t deadline_ms, lc_postgres_operation **out,
+                       lc_error *error);
+  /* Consumes a branch after its active operation is closed. Earlier closure
+   * returns LC_ERR_INVALID and leaves the branch intact. Prepared work remains
+   * durable for recovery; retained borrow tokens become invalid but releasable.
+   */
+  int (*close)(lc_postgres_branch *self, lc_error *error);
+  /* Scoped exact-connection borrow. Tokens are retained beyond connection
+   * close; stale, fork and thread checks precede native pointer access. Only
+   * one borrower may own the protocol. Connection-associated results and copies
+   * that preserve their events pin validity tokens and must be freed before
+   * prepare. Releasing while protocol/results remain invalidates the branch,
+   * closes owned work and leaves durable cleanup for recovery. Returned cpkt
+   * pointer transfers no ownership; never free/reset it.
+   */
+  int (*borrow)(lc_postgres_branch *self, lc_sql_borrow **out, lc_error *error);
+  /* Generic public adapter scope backed by the same retained validity token.
+   * The view's native_connection is the exact cpkt connection used by PREPARE.
+   */
+  int (*borrow_generic)(lc_postgres_branch *self, lc_xa_borrow **out,
+                        lc_error *error);
+  /* Snapshot identity; pointer remains borrowed until branch_close. */
+  const lc_xa_branch_record *(*record)(const lc_postgres_branch *self);
+  /* Private implementation pointer. */
+  struct lc_postgres_branch_impl *impl;
+};
+
+/* Owned PostgreSQL operation. Drive readiness until terminal and
+ * then close explicitly. */
+struct lc_postgres_operation {
+  /* Advances bounded nonblocking work. LC_ERR_PENDING is nonterminal only while
+   * result() is NULL; otherwise close and retry recovery
+   * later. */
+  int (*advance)(lc_postgres_operation *self, lc_error *error);
+  /* Copies current readiness after nonterminal LC_ERR_PENDING. Honor the
+   * absolute monotonic deadline; an already due deadline requires advancement.
+   */
+  int (*wait)(lc_postgres_operation *self, lc_postgres_wait *out,
+              lc_error *error);
+  /* NULL until terminal (or for a foreign owner). The result is borrowed until
+   * operation close; observe the advance status before using an owned branch.
+   */
+  const lc_postgres_result *(*result)(const lc_postgres_operation *self);
+  /* Stops owned native work and preserves possibly prepared work for recovery.
+   * LC_ERR_PENDING means journal cleanup is still in flight; drive the
+   * operation or use close_blocking() to rendezvous with that worker. */
+  int (*cancel)(lc_postgres_operation *self, lc_error *error);
+  /* Consumes the operation, waiting only for in-flight durability cleanup.
+   * Successful start/recovery branches remain owned until branch/resource
+   * close.
+   */
+  void (*close_blocking)(lc_postgres_operation *self);
+  /* Private implementation pointer. */
+  struct lc_postgres_operation_impl *impl;
+};
+
+/* Owned validity token for the exact native PostgreSQL connection.
+ * Release it even after invalidation. */
+struct lc_sql_borrow {
+  /* Validates the live process/thread scope before returning a borrowed native
+   * connection. Revalidate before every use; never free/reset the pointer. */
+  int (*postgres)(lc_sql_borrow *self, cpkt_postgres_connection **out,
+                  lc_error *error);
+  /* Consumes the owning-thread token, including when final protocol cleanup
+   * fails; do not retry a consumed token. Foreign-owner rejection releases
+   * none.
+   */
+  int (*release)(lc_sql_borrow *self, lc_error *error);
+  /* Private implementation pointer. */
+  struct lc_sql_borrow_impl *impl;
+};
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
 #endif

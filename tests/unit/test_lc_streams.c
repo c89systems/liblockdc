@@ -115,12 +115,13 @@ static void test_copy_memory_source_to_memory_sink(void **state) {
   assert_int_equal(rc, LC_OK);
   rc = lc_sink_to_memory(&sink, &error);
   assert_int_equal(rc, LC_OK);
+  assert_false(sink->is_discard(sink));
 
   rc = lc_copy(source, sink, &written, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(written, sizeof(payload) - 1U);
 
-  rc = lc_sink_memory_bytes(sink, &bytes, &length, &error);
+  rc = sink->memory_bytes(sink, &bytes, &length, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(length, sizeof(payload) - 1U);
   assert_memory_equal(bytes, payload, sizeof(payload) - 1U);
@@ -149,10 +150,19 @@ static void test_copy_memory_source_to_discard_sink(void **state) {
   rc = lc_sink_to_discard(&sink, &error);
   assert_int_equal(rc, LC_OK);
   assert_true(lc_sink_is_discard(sink));
+  assert_true(sink->is_discard(sink));
 
   rc = lc_copy(source, sink, &written, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(written, sizeof(payload) - 1U);
+
+  {
+    const void *bytes = NULL;
+    size_t length = 0U;
+
+    assert_int_equal(sink->memory_bytes(sink, &bytes, &length, &error),
+                     LC_ERR_INVALID);
+  }
 
   lc_source_close(source);
   lc_sink_close(sink);
@@ -426,6 +436,14 @@ static void test_sink_memory_bytes_rejects_invalid_arguments(void **state) {
   assert_int_equal(rc, LC_ERR_INVALID);
   rc = lc_sink_memory_bytes(sink, &bytes, NULL, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
+  rc = lc_sink_memory_bytes(&public_sink.pub, &bytes, &length, &error);
+  assert_int_equal(rc, LC_ERR_INVALID);
+
+  lc_sink_close(sink);
+  assert_int_equal(lc_sink_to_fd(STDOUT_FILENO, &sink, &error), LC_OK);
+  assert_false(sink->is_discard(sink));
+  assert_int_equal(sink->memory_bytes(sink, &bytes, &length, &error),
+                   LC_ERR_INVALID);
 
   lc_sink_close(sink);
   lc_error_cleanup(&error);

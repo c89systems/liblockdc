@@ -191,11 +191,11 @@ static int await(lc_postgres_operation *op) {
   int64_t deadline = now_ms() + 30000;
   for (;;) {
     clear_error();
-    rc = lc_postgres_operation_advance(op, &error);
-    if (rc != LC_ERR_PENDING || lc_postgres_operation_result(op) != NULL)
+    rc = op->advance(op, &error);
+    if (rc != LC_ERR_PENDING || op->result(op) != NULL)
       return rc;
     REQUIRE(now_ms() < deadline);
-    REQUIRE(lc_postgres_operation_wait(op, &wait, &error) == LC_OK);
+    REQUIRE(op->wait(op, &wait, &error) == LC_OK);
     fd.fd = wait.fd;
     fd.events =
         (wait.events & 1U ? POLLIN : 0) | (wait.events & 2U ? POLLOUT : 0);
@@ -207,18 +207,18 @@ static int await(lc_postgres_operation *op) {
 static lc_postgres_branch *start(lc_postgres *resource, const char *txn) {
   lc_postgres_operation *op = NULL;
   lc_postgres_branch *branch;
-  REQUIRE(lc_postgres_branch_start(resource, txn, 0, &op, &error) == LC_OK);
+  REQUIRE(resource->branch_start(resource, txn, 0, &op, &error) == LC_OK);
   REQUIRE(await(op) == LC_OK);
-  branch = lc_postgres_operation_result(op)->branch;
+  branch = op->result(op)->branch;
   REQUIRE(branch != NULL);
-  lc_postgres_operation_close_blocking(op);
+  op->close_blocking(op);
   return branch;
 }
 
 static int prepare(lc_postgres_branch *branch) {
   lc_postgres_operation *op = NULL;
   int rc;
-  REQUIRE(lc_postgres_prepare_start(branch, 0, &op, &error) == LC_OK);
+  REQUIRE(branch->prepare_start(branch, 0, &op, &error) == LC_OK);
   rc = await(op);
   lc_postgres_operation_close_blocking(op);
   return rc;
@@ -297,8 +297,8 @@ static void borrow_work(lc_postgres_branch *branch, const char *name) {
   cpkt_postgres_connection *connection;
   pthread_t thread;
   char sql[512];
-  REQUIRE(lc_postgres_branch_borrow(branch, &borrow, &error) == LC_OK);
-  REQUIRE(lc_sql_borrow_postgres(borrow, &connection, &error) == LC_OK);
+  REQUIRE(branch->borrow(branch, &borrow, &error) == LC_OK);
+  REQUIRE(borrow->postgres(borrow, &connection, &error) == LC_OK);
   REQUIRE(pthread_create(&thread, NULL, wrong_thread, borrow) == 0);
   REQUIRE(pthread_join(thread, NULL) == 0);
   {
@@ -320,7 +320,7 @@ static void borrow_work(lc_postgres_branch *branch, const char *name) {
   fixture_command(connection, sql);
   (void)snprintf(sql, sizeof(sql), "SELECT pg_current_xact_id()::text");
   scalar(connection, sql, lc_postgres_branch_record(branch)->full_xid);
-  REQUIRE(lc_sql_borrow_release(borrow, &error) == LC_OK);
+  REQUIRE(borrow->release(borrow, &error) == LC_OK);
 }
 
 static void resolve(lc_postgres_branch *branch, int commit,

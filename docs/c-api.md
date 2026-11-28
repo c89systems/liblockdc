@@ -51,6 +51,22 @@ that cannot be represented on the calling architecture.
 | `lc_collection`, `lc_collection_writer` | Ordered journals and incremental appends |
 | `lc_outbox`, `lc_outbox_dispatcher` | Transactional production and explicit dispatch |
 | `lc_source`, `lc_sink` | Byte input/output abstractions |
+| `lc_xa_coordinator`, `lc_xa_transaction`, `lc_xa_coordinator_operation` | Managed XA transactions and their asynchronous operations |
+| `lc_xa_store`, `lc_xa_resource`, `lc_xa_branch`, `lc_xa_operation`, `lc_xa_borrow` | Local XA journal, driver-backed participation, and checked connection scopes |
+
+`client->open_xa_store()` and `client->open_xa_coordinator()` open local Pouch
+XA handles that retain the client. An XA coordinator starts work through
+`coordinator->begin_start()` and related methods. The returned operation
+exposes `advance()`, `wait()`, and `result()` for integration with an event
+loop. See the [XA and PostgreSQL guide](postgres.md) for the full lifecycle.
+
+`lease->clone()` makes an independently closable local handle for the same
+lease. Transaction-staged leases cannot be cloned. SDK-created sinks expose
+`sink->is_discard()` and
+`sink->memory_bytes()`. The latter borrows the accumulated bytes from a memory
+sink until its next write or close and returns `LC_ERR_INVALID` for other sinks.
+Custom sinks may initialize `write`, `close`, and `impl` as needed and leave
+the new method slots null.
 
 Typical flow:
 
@@ -170,10 +186,11 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 The current SDK uses core ABI **10** (`liblockdc.so.10` or
 `liblockdc.10.dylib`). The last released SDK, v0.31.1, uses ABI **9**.
-The appended `lc_pouch_settings.disable_migration` field changes the public
-settings layout. Rebuild C consumers, Lua native bindings and the optional
-PostgreSQL provider against the matching core SDK. The provider's own ABI
-remains **0**. See the [upgrade notes](../CHANGELOG.md#unreleased).
+The appended `lc_pouch_settings.disable_migration` field and the new client,
+lease, and sink methods change public layouts. Rebuild C consumers, Lua native
+bindings and the optional PostgreSQL provider against the matching core SDK.
+The provider's own ABI remains **0**. See the
+[upgrade notes](../CHANGELOG.md#unreleased).
 
 The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on

@@ -46,17 +46,17 @@ static void test_references_pin_provider_scope(void **unused) {
   lc_xa_connection_view info;
   (void)unused;
   open_scope(&s);
-  assert_int_equal(lc_xa_borrow_retain(s.borrow, NULL), LC_OK);
-  assert_int_equal(lc_xa_borrow_release(s.borrow, NULL), LC_OK);
+  assert_int_equal(s.borrow->retain(s.borrow, NULL), LC_OK);
+  assert_int_equal(s.borrow->release(s.borrow, NULL), LC_OK);
   assert_int_equal(s.released, 0);
   lc_xa_connection_view_init(&info);
-  assert_int_equal(lc_xa_borrow_view(s.borrow, &info, NULL), LC_OK);
+  assert_int_equal(s.borrow->view(s.borrow, &info, NULL), LC_OK);
   assert_ptr_equal(info.native_connection, &s.native);
   assert_int_equal(info.generation, 7U);
   s.valid = 0;
-  assert_int_equal(lc_xa_borrow_view(s.borrow, &info, NULL), LC_ERR_INVALID);
+  assert_int_equal(s.borrow->view(s.borrow, &info, NULL), LC_ERR_INVALID);
   assert_null(info.native_connection);
-  assert_int_equal(lc_xa_borrow_release(s.borrow, NULL), LC_OK);
+  assert_int_equal(s.borrow->release(s.borrow, NULL), LC_OK);
   assert_int_equal(s.released, 1);
 }
 static void *foreign_thread(void *context) {

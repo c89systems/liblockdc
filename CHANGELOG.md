@@ -9,10 +9,15 @@
 - Keep writable multifile Pouch as an opt-in build
   (`LOCKDC_ENABLE_POUCH_MULTIFILE=ON`) and endpoint (`pouch+multifile://`).
   Single-file Pouch requires `fsync_batch_max_ops=0`.
+- Add client methods for opening the Pouch XA store and coordinator, a lease
+  method for cloning the local handle, and sink methods for inspecting discard
+  and memory sinks. XA and PostgreSQL handles expose their operations as
+  receiver methods. Existing standalone entry points remain available.
 - Advance core ABI **9** to **10** for the appended
-  `lc_pouch_settings.disable_migration` field. Rebuild C consumers, Lua native
-  bindings and the optional PostgreSQL provider against the same core SDK. The
-  provider's own ABI remains **0**.
+  `lc_pouch_settings.disable_migration` field and the expanded client, lease,
+  and sink receivers. Rebuild C consumers, Lua native bindings and the optional
+  PostgreSQL provider against the same core SDK. The provider's own ABI remains
+  **0**.
 
 ## 0.31.1
 
