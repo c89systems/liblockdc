@@ -26,10 +26,14 @@ static size_t mutex_calls, mutex_fail;
 static int mutex_armed;
 #endif
 static char path[1400];
-#define REQUIRE(x) do { \
-  __atomic_add_fetch(&checks, 1, __ATOMIC_RELAXED); \
-  if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); abort(); } \
-} while (0)
+#define REQUIRE(x)                                                             \
+  do {                                                                         \
+    __atomic_add_fetch(&checks, 1, __ATOMIC_RELAXED);                          \
+    if (!(x)) {                                                                \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x);                  \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
 #ifdef __linux__
 static int allocation_fails(void) {
   return measuring && ++allocations == allocation_fail;
@@ -41,10 +45,12 @@ char *__real_lc_strdup_with_allocator(const lc_allocator *, const char *);
 void *__wrap_lc_alloc_with_allocator(const lc_allocator *a, size_t n) {
   return allocation_fails() ? NULL : __real_lc_alloc_with_allocator(a, n);
 }
-void *__wrap_lc_calloc_with_allocator(const lc_allocator *a, size_t n, size_t b) {
+void *__wrap_lc_calloc_with_allocator(const lc_allocator *a, size_t n,
+                                      size_t b) {
   return allocation_fails() ? NULL : __real_lc_calloc_with_allocator(a, n, b);
 }
-void *__wrap_lc_realloc_with_allocator(const lc_allocator *a, void *p, size_t n) {
+void *__wrap_lc_realloc_with_allocator(const lc_allocator *a, void *p,
+                                       size_t n) {
   return allocation_fails() ? NULL : __real_lc_realloc_with_allocator(a, p, n);
 }
 char *__wrap_lc_strdup_with_allocator(const lc_allocator *a, const char *p) {
@@ -52,7 +58,7 @@ char *__wrap_lc_strdup_with_allocator(const lc_allocator *a, const char *p) {
 }
 int __real_pthread_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *);
 int __wrap_pthread_mutex_init(pthread_mutex_t *mutex,
-                               const pthread_mutexattr_t *attributes) {
+                              const pthread_mutexattr_t *attributes) {
   if (mutex_armed && ++mutex_calls == mutex_fail)
     return EAGAIN;
   return __real_pthread_mutex_init(mutex, attributes);
@@ -86,13 +92,17 @@ static ps_coordination *owner_open(int shared, const ps_coordination_io *io,
 }
 static void pipe_write(int fd, char value) {
   ssize_t n;
-  do { n = write(fd, &value, 1); } while (n < 0 && errno == EINTR);
+  do {
+    n = write(fd, &value, 1);
+  } while (n < 0 && errno == EINTR);
   REQUIRE(n == 1);
 }
 static char pipe_read(int fd) {
   char value;
   ssize_t n;
-  do { n = read(fd, &value, 1); } while (n < 0 && errno == EINTR);
+  do {
+    n = read(fd, &value, 1);
+  } while (n < 0 && errno == EINTR);
   REQUIRE(n == 1);
   return value;
 }
@@ -100,7 +110,8 @@ typedef struct syscall_fault {
   size_t calls, fail;
   int reason;
 } syscall_fault;
-static int guarded_fcntl(void *context, int fd, int command, struct flock *lock) {
+static int guarded_fcntl(void *context, int fd, int command,
+                         struct flock *lock) {
   syscall_fault *fault = context;
   if (++fault->calls == fault->fail) {
     errno = fault->reason;
@@ -109,7 +120,7 @@ static int guarded_fcntl(void *context, int fd, int command, struct flock *lock)
   return fcntl(fd, command, lock);
 }
 static ssize_t storage_write(void *context, int fd, const void *bytes, size_t n,
-                                off_t at) {
+                             off_t at) {
   int *reject = context;
   if (*reject) {
     errno = EIO;
@@ -182,7 +193,8 @@ static void lifecycle(void) {
   ps_coordination_options invalid = {0};
   invalid.shared = 2;
   REQUIRE(ps_coordination_open(invalid_fd, &invalid, &owner, &e) ==
-              LC_ERR_INVALID && !owner);
+              LC_ERR_INVALID &&
+          !owner);
   lc_error_cleanup(&e);
   REQUIRE(fcntl(invalid_fd, F_GETFD) >= 0);
   REQUIRE(!flock(invalid_fd, LOCK_EX | LOCK_NB));
@@ -194,13 +206,15 @@ static void lifecycle(void) {
   ps_coordination *a = owner_open(1, NULL, &e);
   ps_coordination *b = owner_open(1, NULL, &e);
   int fd = file_open();
-  REQUIRE(ps_coordination_open(fd, NULL, &owner, &e) == LC_ERR_PENDING && !owner);
+  REQUIRE(ps_coordination_open(fd, NULL, &owner, &e) == LC_ERR_PENDING &&
+          !owner);
   REQUIRE(fcntl(fd, F_GETFD) >= 0 && close(fd) == 0);
   lc_error_cleanup(&e);
   for (int domain = PS_COORDINATION_PUBLICATION;
        domain <= PS_COORDINATION_NAMESPACE; ++domain) {
-    uint64_t identity = domain == PS_COORDINATION_TRANSACTION ? 255 :
-                        domain == PS_COORDINATION_NAMESPACE ? UINT64_MAX : 0;
+    uint64_t identity = domain == PS_COORDINATION_TRANSACTION ? 255
+                        : domain == PS_COORDINATION_NAMESPACE ? UINT64_MAX
+                                                              : 0;
     guard = busy = NULL;
     ok(ps_coordination_lock(a, domain, identity, 0, &guard, &e), &e);
     REQUIRE(ps_coordination_close(a, &e) == LC_ERR_INVALID);
@@ -208,7 +222,8 @@ static void lifecycle(void) {
     /* Closing an unrelated description must not drop OFD authority. */
     REQUIRE(close(file_open()) == 0);
     REQUIRE(ps_coordination_lock(b, domain, identity, 0, &busy, &e) ==
-                LC_ERR_PENDING && !busy);
+                LC_ERR_PENDING &&
+            !busy);
     lc_error_cleanup(&e);
     ps_coordination_unlock(guard);
     ok(ps_coordination_lock(b, domain, identity, 0, &busy, &e), &e);
@@ -222,7 +237,8 @@ static void lifecycle(void) {
           !busy);
   lc_error_cleanup(&e);
   REQUIRE(ps_coordination_lock(b, PS_COORDINATION_NAMESPACE, 0, 0, &busy, &e) ==
-              LC_ERR_PENDING && !busy);
+              LC_ERR_PENDING &&
+          !busy);
   lc_error_cleanup(&e);
   ps_coordination_unlock(guard);
   ok(ps_coordination_lock(a, PS_COORDINATION_CONTROL_STATE, 0, 0, &guard, &e),
@@ -272,10 +288,12 @@ static void lifecycle(void) {
           !guard);
   lc_error_cleanup(&e);
   REQUIRE(ps_coordination_lock(a, PS_COORDINATION_PUBLICATION, 1, 0, &guard,
-                                &e) == LC_ERR_INVALID && !guard);
+                               &e) == LC_ERR_INVALID &&
+          !guard);
   lc_error_cleanup(&e);
   REQUIRE(ps_coordination_lock(a, PS_COORDINATION_NAMESPACE, 0, 2, &guard,
-                                &e) == LC_ERR_INVALID && !guard);
+                               &e) == LC_ERR_INVALID &&
+          !guard);
   lc_error_cleanup(&e);
   ok(ps_coordination_close(a, &e), &e);
   ok(ps_coordination_close(b, &e), &e);
@@ -306,8 +324,9 @@ static void lifecycle(void) {
   lc_error_cleanup(&e);
   guard = NULL;
   REQUIRE(ps_coordination_lock(ps_space_coordination(space),
-                                PS_COORDINATION_TRANSACTION, 0, 0, &guard,
-                                &e) == LC_ERR_TRANSPORT && !guard);
+                               PS_COORDINATION_TRANSACTION, 0, 0, &guard,
+                               &e) == LC_ERR_TRANSPORT &&
+          !guard);
   lc_error_cleanup(&e);
   ps_writer_close(writer);
   ok(ps_close(space, &e), &e);
@@ -320,7 +339,7 @@ typedef struct root_records {
   lc_pouch_record_header headers[2];
 } root_records;
 static int root_prefix(void *context, size_t at, lc_pouch_record_header *header,
-                         const void **key, const void **metadata, lc_error *e) {
+                       const void **key, const void **metadata, lc_error *e) {
   root_records *r = context;
   (void)e;
   *header = r->headers[at];
@@ -343,8 +362,8 @@ static void root_lifetime(void) {
     lc_pouch_state_entry entry = {0};
     entry.seen = 1;
     entry.index_seq = i + 1;
-    entry.record_type = i ? LC_POUCH_STATE_RECORD_HIGH_WATER
-                          : LC_POUCH_STATE_RECORD_STATE_META;
+    entry.record_type =
+        i ? LC_POUCH_STATE_RECORD_HIGH_WATER : LC_POUCH_STATE_RECORD_STATE_META;
     entry.control = i != 0;
     entry.found = !i;
     entry.key = i ? NULL : "live-lease";
@@ -353,7 +372,8 @@ static void root_lifetime(void) {
     entry.content_type = i ? NULL : "application/test";
     ok(ps_checkpoint_record_encode(NULL, &entry, &records.records[i], &e), &e);
     ok(lc_pouch_record_header_decode(records.records[i].bytes,
-                                      &records.headers[i], &e), &e);
+                                     &records.headers[i], &e),
+       &e);
     bytes += records.records[i].length;
   }
   lc_pouch_storage_batch batch = {2, root_prefix, &records};
@@ -365,7 +385,8 @@ static void root_lifetime(void) {
   ps_namespace_release(ns);
   ps_coordination_guard *guard = NULL;
   ok(ps_coordination_lock(ps_space_coordination(ps_root_space(root)),
-                            PS_COORDINATION_TRANSACTION, 8, 0, &guard, &e), &e);
+                          PS_COORDINATION_TRANSACTION, 8, 0, &guard, &e),
+     &e);
   ps_stats before, after;
   ok(ps_status(ps_root_space(root), &before, &e), &e);
   REQUIRE(before.reserve_owners && before.reserve_entries);
@@ -422,8 +443,9 @@ static void *wait_guard(void *context) {
   lc_error e;
   ps_coordination_guard *guard = NULL;
   lc_error_init(&e);
-  ok(ps_coordination_lock(w->owner, PS_COORDINATION_NAMESPACE, w->identity,
-                           1, &guard, &e), &e);
+  ok(ps_coordination_lock(w->owner, PS_COORDINATION_NAMESPACE, w->identity, 1,
+                          &guard, &e),
+     &e);
   __atomic_store_n(&w->held, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&w->release, __ATOMIC_ACQUIRE))
     sched_yield();
@@ -432,8 +454,8 @@ static void *wait_guard(void *context) {
   return NULL;
 }
 static void counter_step(ps_coordination *owner, int fd,
-                          enum ps_coordination_domain domain, uint64_t identity,
-                          lc_error *e) {
+                         enum ps_coordination_domain domain, uint64_t identity,
+                         lc_error *e) {
   ps_coordination_guard *guard = NULL;
   uint64_t value;
   ok(ps_coordination_lock(owner, domain, identity, 1, &guard, e), e);
@@ -650,8 +672,8 @@ static void faults(void) {
     measuring = 1;
     int rc = ps_coordination_open(fd, &options, &owner, &e);
     if (rc == LC_OK)
-      rc = ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE, 7, 0,
-                                 &guard, &e);
+      rc = ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE, 7, 0, &guard,
+                                &e);
     measuring = 0;
     if (!cut) {
       sites = allocations;
@@ -662,8 +684,9 @@ static void faults(void) {
     ps_coordination_unlock(guard);
     if (owner) {
       ok(ps_coordination_check(owner, &e), &e);
-      ok(ps_coordination_lock(owner, PS_COORDINATION_TRANSACTION, 0, 0,
-                               &guard, &e), &e);
+      ok(ps_coordination_lock(owner, PS_COORDINATION_TRANSACTION, 0, 0, &guard,
+                              &e),
+         &e);
       ps_coordination_unlock(guard);
       ok(ps_coordination_close(owner, &e), &e);
     } else {
@@ -686,7 +709,7 @@ static void faults(void) {
       int rc = ps_coordination_open(fd, &options, &owner, no_error ? NULL : &e);
       if (rc == LC_OK)
         rc = ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE, 9, 0,
-                                   &guard, no_error ? NULL : &e);
+                                  &guard, no_error ? NULL : &e);
       mutex_armed = 0;
       if (!cut) {
         mutex_sites = mutex_calls;
@@ -712,7 +735,7 @@ static void faults(void) {
     ps_coordination *owner = owner_open(1, &io, &e);
     ps_coordination_guard *guard = NULL;
     int rc = ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE, 8, 0,
-                                   &guard, &e);
+                                  &guard, &e);
     if (!reason_index) {
       ok(rc, &e);
       REQUIRE(fault.calls == 2);
@@ -722,7 +745,8 @@ static void faults(void) {
       lc_error_cleanup(&e);
       ok(ps_coordination_check(owner, &e), &e);
       ok(ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE, 8, 0, &guard,
-                               &e), &e);
+                              &e),
+         &e);
     }
     fault.fail = fault.calls + 1;
     fault.reason = EINTR;
@@ -741,17 +765,20 @@ static void faults(void) {
   ok(ps_coordination_open(file_open(), &linked, &a, &e), &e);
   ps_coordination *b = owner_open(1, NULL, &e);
   ps_coordination_guard *guard = NULL, *busy = NULL;
-  ok(ps_coordination_lock(a, PS_COORDINATION_TRANSACTION, 0, 0, &guard, &e), &e);
+  ok(ps_coordination_lock(a, PS_COORDINATION_TRANSACTION, 0, 0, &guard, &e),
+     &e);
   fault.fail = fault.calls + 1;
   ps_coordination_unlock(guard);
   REQUIRE(__atomic_load_n(&failed, __ATOMIC_ACQUIRE) == 1);
   REQUIRE(ps_coordination_check(a, &e) == LC_ERR_TRANSPORT);
   lc_error_cleanup(&e);
   REQUIRE(ps_coordination_lock(a, PS_COORDINATION_TRANSACTION, 1, 0, &guard,
-                                &e) == LC_ERR_TRANSPORT && !guard);
+                               &e) == LC_ERR_TRANSPORT &&
+          !guard);
   lc_error_cleanup(&e);
   REQUIRE(ps_coordination_lock(b, PS_COORDINATION_TRANSACTION, 0, 0, &busy,
-                                &e) == LC_ERR_PENDING && !busy);
+                               &e) == LC_ERR_PENDING &&
+          !busy);
   lc_error_cleanup(&e);
   ok(ps_coordination_close(a, &e), &e);
   ok(ps_coordination_lock(b, PS_COORDINATION_TRANSACTION, 0, 0, &busy, &e), &e);
@@ -830,18 +857,19 @@ static void independent_stream_authority(void) {
   lc_error_cleanup(&e);
 }
 static void child_hold(int ready, int command,
-                        enum ps_coordination_domain domain, uint64_t identity) {
+                       enum ps_coordination_domain domain, uint64_t identity) {
   lc_error e;
   lc_error_init(&e);
   ps_coordination *owner = owner_open(1, NULL, &e);
   ps_coordination_guard *guard = NULL, *peer = NULL;
   REQUIRE(ps_coordination_lock(owner, domain, identity, 0, &guard, &e) ==
-              LC_ERR_PENDING && !guard);
+              LC_ERR_PENDING &&
+          !guard);
   lc_error_cleanup(&e);
   /* A different domain makes progress while the selected byte is held. */
-  enum ps_coordination_domain independent = domain == PS_COORDINATION_PUBLICATION
-                                              ? PS_COORDINATION_RECOVERY
-                                              : PS_COORDINATION_PUBLICATION;
+  enum ps_coordination_domain independent =
+      domain == PS_COORDINATION_PUBLICATION ? PS_COORDINATION_RECOVERY
+                                            : PS_COORDINATION_PUBLICATION;
   ok(ps_coordination_lock(owner, independent, 0, 0, &peer, &e), &e);
   ps_coordination_unlock(peer);
   pipe_write(ready, 'P');
@@ -891,8 +919,9 @@ static void child_handoff(int ready, int command, uint64_t identity) {
   ok(ps_coordination_close(owner, &e), &e);
   lc_error_cleanup(&e);
 }
-static pid_t spawn(const char *self, const char *mode, int ready[2], int command[2],
-                     enum ps_coordination_domain domain, uint64_t identity) {
+static pid_t spawn(const char *self, const char *mode, int ready[2],
+                   int command[2], enum ps_coordination_domain domain,
+                   uint64_t identity) {
   pid_t child = fork();
   REQUIRE(child >= 0);
   if (!child) {
@@ -962,13 +991,15 @@ static void processes(const char *self) {
       ps_coordination_unlock(guard);
       REQUIRE(pipe_read(ready[0]) == 'H');
       REQUIRE(ps_coordination_lock(owner, domain, identity, 0, &busy, &e) ==
-                  LC_ERR_PENDING && !busy);
+                  LC_ERR_PENDING &&
+              !busy);
       lc_error_cleanup(&e);
       /* Closing another root owner must not release the child's authority. */
       ok(ps_coordination_close(owner, &e), &e);
       owner = owner_open(1, NULL, &e);
       REQUIRE(ps_coordination_lock(owner, domain, identity, 0, &busy, &e) ==
-                  LC_ERR_PENDING && !busy);
+                  LC_ERR_PENDING &&
+              !busy);
       lc_error_cleanup(&e);
       if (abrupt)
         REQUIRE(!kill(child, SIGKILL));
@@ -986,8 +1017,8 @@ static void processes(const char *self) {
   int ready[2], command[2], status;
   REQUIRE(!pipe(ready) && !pipe(command));
   for (size_t i = 0; i < 4; ++i)
-    children[i] = spawn(self, "counter", ready, command,
-                         PS_COORDINATION_PUBLICATION, 0);
+    children[i] =
+        spawn(self, "counter", ready, command, PS_COORDINATION_PUBLICATION, 0);
   REQUIRE(!close(ready[1]) && !close(command[0]));
   for (size_t i = 0; i < 4; ++i)
     REQUIRE(pipe_read(ready[0]) == 'R');
@@ -1010,7 +1041,7 @@ int main(int argc, char **argv) {
     REQUIRE(snprintf(path, sizeof(path), "%s", argv[2]) < (int)sizeof(path));
     if (!strcmp(argv[3], "hold"))
       child_hold(atoi(argv[4]), atoi(argv[5]), atoi(argv[6]),
-                   strtoull(argv[7], NULL, 10));
+                 strtoull(argv[7], NULL, 10));
     else if (!strcmp(argv[3], "handoff"))
       child_handoff(atoi(argv[4]), atoi(argv[5]), strtoull(argv[7], NULL, 10));
     else
@@ -1023,7 +1054,8 @@ int main(int argc, char **argv) {
   REQUIRE(snprintf(directory, sizeof(directory), "%s/coordination-%ld-XXXXXX",
                    argv[1], (long)getpid()) < (int)sizeof(directory));
   REQUIRE(mkdtemp(directory));
-  REQUIRE(snprintf(path, sizeof(path), "%s/store", directory) < (int)sizeof(path));
+  REQUIRE(snprintf(path, sizeof(path), "%s/store", directory) <
+          (int)sizeof(path));
   if (!strcmp(argv[2], "lifecycle"))
     lifecycle();
   else if (!strcmp(argv[2], "root-lifetime"))

@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.32.0
 
 - Make single-file Pouch the default local receiver. An eligible multifile
   directory migrates at the configured path, with retained history and pending
@@ -13,6 +13,13 @@
   method for cloning the local handle, and sink methods for inspecting discard
   and memory sinks. XA and PostgreSQL handles expose their operations as
   receiver methods. Existing standalone entry points remain available.
+
+### Upgrading from 0.31.x
+
+- Back up multifile roots before opening them with this release. A successful
+  automatic migration replaces the root directory with a single-file store
+  at the same path and removes the legacy files. Set `disable_migration=true`
+  to defer the conversion until you are ready.
 - Advance core ABI **9** to **10** for the appended
   `lc_pouch_settings.disable_migration` field and the expanded client, lease,
   and sink receivers. Rebuild C consumers, Lua native bindings and the optional

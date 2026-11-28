@@ -341,8 +341,8 @@ static key_slot *new_slot(ps_key_checkpoint *c, const void *key, size_t bytes,
   if (bytes <= SIZE_MAX - sizeof(*s) - 1)
     s = lc_calloc_with_allocator(&c->allocator, 1,
                                  sizeof(*s) + (key ? bytes + 1 : 0));
-  if (!s || (id && !lc_pouch_namespace_format_snapshot_leaf(
-                      id, s->leaf, sizeof(s->leaf)))) {
+  if (!s || (id && !lc_pouch_namespace_format_snapshot_leaf(id, s->leaf,
+                                                            sizeof(s->leaf)))) {
     if (s)
       close_slot(c, s);
     failure(e, LC_ERR_NOMEM, "cannot allocate checkpoint key slot");
@@ -1683,8 +1683,8 @@ static int admission(void *context, const lc_pouch_record_header *h,
     return rc;
   }
   rc = admit_key(d, key, (size_t)h->key_len, kind,
-                 LC_POUCH_RECORD_HEADER_BYTES + h->key_len + h->meta_len + 512, 0,
-                 e);
+                 LC_POUCH_RECORD_HEADER_BYTES + h->key_len + h->meta_len + 512,
+                 0, e);
   if (rc == LC_OK && deletion) {
     slot_change *change = delta_find(d, key, (size_t)h->key_len, kind);
     if (deletion > change->slot->required_deletion)
@@ -2080,10 +2080,9 @@ int ps_checkpoint_delta_replay(ps_checkpoint_delta *d,
     key =
         superseded || (entry->control && !entry->decision) ? NULL : entry->key;
     d->planning = 1;
-    rc =
-        admit_key(d, key, key ? strlen(key) : 0,
-                  entry->control ? PS_KEY_DECISION : PS_KEY_METADATA, bytes, 1,
-                  e);
+    rc = admit_key(d, key, key ? strlen(key) : 0,
+                   entry->control ? PS_KEY_DECISION : PS_KEY_METADATA, bytes, 1,
+                   e);
     d->planning = 0;
   }
   if (rc == LC_OK) {

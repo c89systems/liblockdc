@@ -18,8 +18,7 @@ static int checkpoint_probe_call(checkpoint_probe *probe) {
 }
 static ssize_t checkpoint_probe_read(void *context, int fd, void *bytes,
                                      size_t length, off_t offset) {
-  return checkpoint_probe_call(context) ? -1
-                                        : pread(fd, bytes, length, offset);
+  return checkpoint_probe_call(context) ? -1 : pread(fd, bytes, length, offset);
 }
 static ssize_t checkpoint_probe_write(void *context, int fd, const void *bytes,
                                       size_t length, off_t offset) {
@@ -30,7 +29,7 @@ static int checkpoint_probe_sync(void *context, int fd) {
   return checkpoint_probe_call(context) ? -1 : ps_native_io.sync(NULL, fd);
 }
 static int checkpoint_probe_reserve(void *context, int fd, off_t offset,
-                                     off_t length) {
+                                    off_t length) {
   return checkpoint_probe_call(context)
              ? -1
              : ps_native_io.reserve(NULL, fd, offset, length);
@@ -69,8 +68,12 @@ static void checkpoint_unchanged(ps_space *space, checkpoint_probe *probe) {
 }
 static void checkpoint_idempotence(int durable) {
   checkpoint_probe probe = {0};
-  ps_io io = {&probe, checkpoint_probe_read, checkpoint_probe_write,
-              checkpoint_probe_sync, checkpoint_probe_reserve, NULL};
+  ps_io io = {&probe,
+              checkpoint_probe_read,
+              checkpoint_probe_write,
+              checkpoint_probe_sync,
+              checkpoint_probe_reserve,
+              NULL};
   ps_budget_plan plan = {0};
   ps_budget *budget = NULL;
   ps_writer *private = NULL;

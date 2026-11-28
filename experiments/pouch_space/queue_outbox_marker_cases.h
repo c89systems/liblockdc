@@ -290,7 +290,8 @@ static void outbox_notifications(const char *directory) {
     lc_pouch_close(peer);
     _exit(0);
   }
-  REQUIRE(lc_pouch_queue_watch_wait(p, "work/a", "queue", observed, 5000U) == 1);
+  REQUIRE(lc_pouch_queue_watch_wait(p, "work/a", "queue", observed, 5000U) ==
+          1);
   int status;
   REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
           WEXITSTATUS(status) == 0);

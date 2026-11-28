@@ -318,14 +318,12 @@ static uint32_t *sync_word(ps_space *s) {
 }
 /* The second half of the existing sync slot is live advisory state. Keep
  * the durability word and the bitmap boundaries at their original offsets. */
-static uint32_t *queue_word(ps_space *s) {
-  return sync_word(s) + 1;
-}
+static uint32_t *queue_word(ps_space *s) { return sync_word(s) + 1; }
 static int wait_for_change(uint32_t *word, uint32_t observed, uint64_t ns) {
 #ifdef __APPLE__
-  return os_sync_wait_on_address_with_timeout(
-      word, observed, sizeof(*word), OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-      OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+  return os_sync_wait_on_address_with_timeout(word, observed, sizeof(*word),
+                                              OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                                              OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
 #else
   /* The legacy syscall uses the kernel layout even when libc's timespec
    * uses 64-bit seconds on a 32-bit target. */
@@ -366,7 +364,8 @@ void ps_readiness_sync_wake(ps_space *s) { signal_change(sync_word(s)); }
 uint32_t ps_readiness_queue_observe(ps_space *s) {
   return s->readiness ? __atomic_load_n(queue_word(s), __ATOMIC_ACQUIRE) : 0;
 }
-int ps_readiness_queue_wait(ps_space *s, uint32_t observed, uint64_t timeout_ms) {
+int ps_readiness_queue_wait(ps_space *s, uint32_t observed,
+                            uint64_t timeout_ms) {
   int rc;
   if (ps_readiness_queue_observe(s) != observed)
     return 1;

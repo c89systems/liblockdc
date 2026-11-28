@@ -176,7 +176,7 @@ static int cs_clear(ps_collection_segment *s, uint64_t start, uint64_t end,
 /* Exclusive recovery owns the entire segment. Inspect the rejected suffix
  * before turning an already-clean range into a write and a durability fence. */
 static int cs_suffix_dirty(ps_collection_segment *s, uint64_t at, int *dirty,
-                            lc_error *e) {
+                           lc_error *e) {
   static const unsigned char zero[PS_CHUNK] = {0};
   int rc;
   size_t take;

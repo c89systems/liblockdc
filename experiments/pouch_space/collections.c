@@ -613,7 +613,8 @@ static int order_refresh(void *context, lc_collection_order *order,
         c->ids.snapshot != c->head.snapshot ||
         order->replay_segment != c->head.active ||
         c->ids.replay_segment != c->head.active ||
-        order->replay_offset > active.tail || c->ids.replay_offset > active.tail) {
+        order->replay_offset > active.tail ||
+        c->ids.replay_offset > active.tail) {
       c->trusted = 0;
       stale_projection = 1;
     }
@@ -1746,9 +1747,8 @@ int ps_collection_client_visit(ps_root *root, lc_client *client,
   for (i = 0U; i < list.count; ++i) {
     collection = NULL;
     if (rc == LC_OK) {
-      rc =
-          receiver_open(list.items[i], logical->pouch, logical, 0, &collection,
-                        e);
+      rc = receiver_open(list.items[i], logical->pouch, logical, 0, &collection,
+                         e);
       list.items[i] = NULL;
       if (rc == LC_OK)
         rc = collection->describe(collection, &info, e);
@@ -1804,8 +1804,7 @@ static int capture_maintenance(void *context, const void *name, size_t length,
 }
 static int maintenance_admit(ps_namespace *ns, lc_pouch *pouch,
                              const maintenance_item *item, int cache,
-                             lc_collection **out,
-                             lc_error *e) {
+                             lc_collection **out, lc_error *e) {
   ps_catalog_view *view = NULL;
   ps_catalog_info current;
   ps_collection_owner *owner = NULL;
@@ -1896,7 +1895,8 @@ int ps_collection_maintenance_run(ps_root *root, lc_pouch *pouch,
     int cache = reuse_projection && i == 0U;
     collection = NULL;
     dropped = 0;
-    rc = maintenance_admit(ns, pouch, &list.items[i], cache, &collection, &local);
+    rc = maintenance_admit(ns, pouch, &list.items[i], cache, &collection,
+                           &local);
     if (rc == LC_OK && collection && !options->cleanup_only)
       rc = lc_collection_retention_maintain(collection, &dropped, out, &local);
     if (rc == LC_OK && collection && !dropped)

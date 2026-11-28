@@ -629,8 +629,9 @@ static void shared_autonomous_capacity(const char *directory, int codec,
           (cycle == CYCLES || churn_expired(&owners[peer], &e)))
         break;
       if (real_clock(CLOCK_MONOTONIC) - start >= 24) {
-        fprintf(stderr, "worker: allocated=%llu retired=%llu live=%llu "
-                        "checkpoints=%llu pressure=%d\n",
+        fprintf(stderr,
+                "worker: allocated=%llu retired=%llu live=%llu "
+                "checkpoints=%llu pressure=%d\n",
                 (unsigned long long)stats.allocated_bytes,
                 (unsigned long long)stats.retired_bytes,
                 (unsigned long long)stats.live_bytes,
@@ -646,8 +647,9 @@ static void shared_autonomous_capacity(const char *directory, int codec,
       longest_wait = waited;
     checkpoints = stats.checkpoints;
     if (getenv("POUCH_SPACE_CHURN_TRACE"))
-      fprintf(stderr, "worker cycle=%llu allocated=%llu retired=%llu "
-                      "checkpoints=%llu pressure=%d\n",
+      fprintf(stderr,
+              "worker cycle=%llu allocated=%llu retired=%llu "
+              "checkpoints=%llu pressure=%d\n",
               (unsigned long long)cycle,
               (unsigned long long)stats.allocated_bytes,
               (unsigned long long)stats.retired_bytes,

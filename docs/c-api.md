@@ -184,13 +184,13 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-The current SDK uses core ABI **10** (`liblockdc.so.10` or
-`liblockdc.10.dylib`). The last released SDK, v0.31.1, uses ABI **9**.
+The v0.32.0 SDK uses core ABI **10** (`liblockdc.so.10` or
+`liblockdc.10.dylib`). The v0.31.1 SDK uses ABI **9**.
 The appended `lc_pouch_settings.disable_migration` field and the new client,
 lease, and sink methods change public layouts. Rebuild C consumers, Lua native
 bindings and the optional PostgreSQL provider against the matching core SDK.
 The provider's own ABI remains **0**. See the
-[upgrade notes](../CHANGELOG.md#unreleased).
+[upgrade notes](../CHANGELOG.md#upgrading-from-031x).
 
 The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
