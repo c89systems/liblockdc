@@ -184,7 +184,7 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-The v0.32.0 SDK uses core ABI **10** (`liblockdc.so.10` or
+The v0.33.0 SDK uses core ABI **10** (`liblockdc.so.10` or
 `liblockdc.10.dylib`). The v0.31.1 SDK uses ABI **9**.
 The appended `lc_pouch_settings.disable_migration` field and the new client,
 lease, and sink methods change public layouts. Rebuild C consumers, Lua native

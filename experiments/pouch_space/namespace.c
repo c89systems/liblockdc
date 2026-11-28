@@ -260,7 +260,7 @@ static int recover(ps_stream *stream, uint64_t checkpoint, uint64_t capacity,
       rc = lc_pouch_state_record_read_with_crc(
           ps_record_recovery_input(stream), &allocator, s->leaf, inner,
           frame.end, !frame.framed, cursor >= checkpoint, NULL,
-          ps_stream_recovery_crc, &record, &next, &found, &truncated, e);
+          ps_stream_recovery_crc, 0, &record, &next, &found, &truncated, e);
       if (rc != LC_OK || !found)
         break;
       inner = next;

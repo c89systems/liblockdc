@@ -487,6 +487,26 @@ static int lc_collection_file_head_write(lc_collection_handle *collection,
   return rc;
 }
 
+static int
+lc_collection_read_legacy_head(const char *path,
+                               unsigned char bytes[LC_COLLECTION_HEAD_BYTES],
+                               lc_error *error) {
+  size_t i;
+  int rc = lc_cc_read_file(path, bytes, 128U, 0, NULL, NULL, error);
+  if (rc == LC_OK)
+    rc = lc_collection_head_prefix_valid(bytes, 128U, error);
+  for (i = 96U; rc == LC_OK && i < 124U; ++i) {
+    if (bytes[i] != 0U)
+      rc = lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
+                                 "collection upgrade head has unknown fields");
+  }
+  if (rc == LC_OK) {
+    memset(bytes + 96U, 0, LC_COLLECTION_HEAD_BYTES - 96U);
+    lc_cc_seal(bytes, LC_COLLECTION_HEAD_BYTES);
+  }
+  return rc;
+}
+
 static int lc_collection_file_head_read(lc_collection_handle *collection,
                                         lc_error *error) {
   unsigned char bytes[LC_COLLECTION_HEAD_BYTES];
@@ -560,7 +580,6 @@ int lc_collection_migrate_head(lc_pouch *pouch, const char *directory,
   lc_collection_disk_head head;
   struct stat st;
   char *path;
-  size_t i;
   int rc;
   path = lc_pouch_path_join(&pouch->allocator, directory, "head");
   if (path == NULL)
@@ -577,23 +596,10 @@ int lc_collection_migrate_head(lc_pouch *pouch, const char *directory,
   else if (st.st_size == LC_COLLECTION_HEAD_BYTES)
     rc = lc_collection_recode_head(pouch, directory, &head, error);
   else {
-    memset(bytes, 0, sizeof(bytes));
-    rc = lc_cc_read_file(path, bytes, 128U, 0, NULL, NULL, error);
+    rc = lc_collection_read_legacy_head(path, bytes, error);
     if (rc == LC_OK)
-      rc = lc_collection_head_prefix_valid(bytes, 128U, error);
-    for (i = 96U; rc == LC_OK && i < 124U; ++i)
-      if (bytes[i] != 0U)
-        rc =
-            lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                  "collection upgrade head has unknown fields");
-    if (rc == LC_OK) {
-      /* The released head's complete semantic prefix is unchanged. Its CRC
-       * and reserved bytes become zeroed ownership metadata, never a body. */
-      memset(bytes + 96U, 0, sizeof(bytes) - 96U);
-      lc_cc_seal(bytes, sizeof(bytes));
       rc = lc_pouch_path_write_bytes_file_mode(path, bytes, sizeof(bytes),
                                                (unsigned int)st.st_mode, error);
-    }
   }
   lc_free_with_allocator(&pouch->allocator, path);
   return rc;
@@ -2725,6 +2731,7 @@ int lc_collection_owned_open(lc_pouch *pouch, lc_client_handle *client,
 int lc_collection_recode_head(lc_pouch *pouch, const char *directory,
                               lc_collection_disk_head *head, lc_error *error) {
   lc_collection_handle collection;
+  struct stat identity;
   int rc;
   memset(&collection, 0, sizeof(collection));
   collection.control = lc_collection_file_control(&collection);
@@ -2733,8 +2740,18 @@ int lc_collection_recode_head(lc_pouch *pouch, const char *directory,
   collection.directory = (char *)directory;
   collection.head_fd = -1;
   collection.head_path = lc_cc_path(&collection, "head");
-  rc = collection.head_path ? lc_collection_head_read(&collection, error)
-                            : LC_ERR_NOMEM;
+  if (!collection.head_path) {
+    rc = LC_ERR_NOMEM;
+  } else if (pouch->legacy_state_format &&
+             stat(collection.head_path, &identity) == 0 &&
+             identity.st_size == 128) {
+    unsigned char bytes[LC_COLLECTION_HEAD_BYTES];
+    rc = lc_collection_read_legacy_head(collection.head_path, bytes, error);
+    if (rc == LC_OK)
+      rc = lc_collection_head_decode(bytes, &collection.head, error);
+  } else {
+    rc = lc_collection_head_read(&collection, error);
+  }
   if (collection.head_fd >= 0)
     (void)close(collection.head_fd);
   lc_free_with_allocator(&collection.allocator, collection.head_path);

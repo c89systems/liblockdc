@@ -30,6 +30,9 @@ the directory layout, codec work files and multifile-specific behavior.
 
 An ordinary `pouch://` open migrates an eligible legacy directory at the same
 configured pathname, including builds with the multifile receiver disabled.
+The importer reads layout version 1 from prior releases. Newly written stores
+use layout version 2, which records a key's lifetime alongside its index.
+Collection journals retain their entry generations and offsets during import.
 Before the first open with the new SDK:
 
 1. Close clients and stop services using the legacy root. Migration acquires

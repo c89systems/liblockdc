@@ -1,11 +1,13 @@
 # Release notes
 
-## 0.32.0
+## 0.33.0
 
 - Make single-file Pouch the default local receiver. An eligible multifile
   directory migrates at the configured path, with retained history and pending
   work carried forward. Set `disable_migration=true` to refuse conversion at
   open. See [upgrade and recovery](docs/pouch-storage.md#upgrade-a-multifile-root).
+- Use Pouch layout version **2** for new stores. Migration reads previously
+  released multifile layout **1** and reconstructs key lifetimes during replay.
 - Keep writable multifile Pouch as an opt-in build
   (`LOCKDC_ENABLE_POUCH_MULTIFILE=ON`) and endpoint (`pouch+multifile://`).
   Single-file Pouch requires `fsync_batch_max_ops=0`.
@@ -14,7 +16,7 @@
   and memory sinks. XA and PostgreSQL handles expose their operations as
   receiver methods. Existing standalone entry points remain available.
 
-### Upgrading from 0.31.x
+### Upgrading a multifile Pouch root
 
 - Back up multifile roots before opening them with this release. A successful
   automatic migration replaces the root directory with a single-file store

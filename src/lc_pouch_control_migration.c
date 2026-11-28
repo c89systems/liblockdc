@@ -851,10 +851,11 @@ static int lc_pouch_migration_legacy_lease_is_explicit(lc_pouch *pouch,
   if (txn_id == NULL || txn_id[0] == '\0') {
     return LC_OK;
   }
-  rc = lc_pouch_migration_txn_namespace_exists(pouch, &txn_namespace_exists,
-                                               error);
-  if (rc != LC_OK || !txn_namespace_exists) {
-    return rc;
+  if (!pouch->storage.ops) {
+    rc = lc_pouch_migration_txn_namespace_exists(pouch, &txn_namespace_exists,
+                                                 error);
+    if (rc != LC_OK || !txn_namespace_exists)
+      return rc;
   }
   memset(&result, 0, sizeof(result));
   rc = lc_pouch_state_read(pouch, LC_POUCH_MIGRATION_TXN_NAMESPACE, txn_id,
@@ -937,7 +938,8 @@ lc_pouch_migration_lease_visit(const lc_pouch_state_visit_entry *entry,
 
 static int lc_pouch_migration_defer_unrelated_protocol_error(
     lc_pouch_migration_namespace *migration, int rc, lc_error *error) {
-  if (rc != LC_ERR_PROTOCOL || migration->legacy_control_error) {
+  if (rc != LC_ERR_PROTOCOL || migration->legacy_control_error ||
+      migration->pouch->storage.ops) {
     return rc;
   }
   migration->incomplete = 1;
@@ -1055,7 +1057,7 @@ static int lc_pouch_migration_scan_namespace(lc_pouch *pouch, const char *ns,
                                                            error);
   }
   *incomplete |= migration.incomplete;
-  if (rc == LC_OK && !migration.incomplete) {
+  if (rc == LC_OK && !migration.incomplete && !pouch->storage.ops) {
     rc = lc_pouch_migration_sync_namespace(pouch, ns, error);
   }
   return rc;
@@ -1132,6 +1134,24 @@ static int lc_pouch_migration_marker_write(lc_pouch *pouch, lc_error *error) {
                                      error);
   lc_free_with_allocator(&pouch->allocator, path);
   return rc;
+}
+
+static int lc_pouch_control_import_namespace(void *context, const char *ns,
+                                             lc_error *error) {
+  int incomplete = 0;
+  return lc_pouch_migration_scan_namespace(context, ns, &incomplete, error);
+}
+
+int lc_pouch_control_migration_import(lc_pouch *source, lc_pouch *target,
+                                      lc_error *error) {
+  int complete;
+  int rc = lc_pouch_migration_marker_complete(source, &complete, error);
+  if (rc != LC_OK || complete)
+    return rc;
+  /* Upgrade historical controls in the private candidate after importing all
+   * namespaces. The caller flushes the candidate before publication. */
+  return lc_pouch_storage_namespaces_visit(
+      target, lc_pouch_control_import_namespace, target, error);
 }
 
 int lc_pouch_control_migration_run(lc_pouch *pouch, lc_error *error) {

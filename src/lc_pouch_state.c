@@ -63,6 +63,7 @@
 #define LC_POUCH_STATE_DECISION_DISCARDED "discarded"
 #define LC_POUCH_STATE_INDEX_TRAILER_BYTES 20U
 #define LC_POUCH_STATE_INDEX_TRAILER_MAGIC 0x4c435349UL
+#define LC_POUCH_LEGACY_INDEX_TRAILER_BYTES 12U
 /* A capture owns one heap buffer for candidate checksums and payload copying.
  * Keep large I/O chunks without consuming default musl thread stacks or
  * allocating scratch space per record. Never materialize a whole payload. */
@@ -6689,6 +6690,18 @@ static int lc_pouch_state_meta_trailer(const unsigned char *meta,
 static int lc_pouch_state_meta_set_lifetime(unsigned char *, size_t, uint64_t,
                                             lc_error *);
 
+/* Collection journals have their own identity and generation. Their wire
+ * trailer has always needed only the index fields. Layout 1 state also uses
+ * this shorter trailer when recovering a previously started conversion. */
+static size_t lc_pouch_state_remove_lifetime(unsigned char *meta, size_t length,
+                                             int has_query_index_seq) {
+  size_t trailer = has_query_index_seq
+                       ? LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES
+                       : LC_POUCH_STATE_INDEX_TRAILER_BYTES;
+  memmove(meta + length - trailer, meta + length - trailer + 8U, trailer - 8U);
+  return length - 8U;
+}
+
 static int lc_pouch_state_reserve_index_records(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
     unsigned long count, int query_index_changed,
@@ -6931,6 +6944,34 @@ static int lc_pouch_state_batch_prefix(void *context, size_t index,
   header->meta_len = items[index].meta_len;
   *key = items[index].key;
   *metadata = items[index].meta;
+  return LC_OK;
+}
+
+/* Layout 1 stored the same index and query fields without a lifetime.
+ * Normalize only the private metadata buffer. File offsets still use the
+ * original prefix length, and import assigns lifetimes during replay. */
+static int lc_pouch_state_expand_legacy_trailer(unsigned char *meta,
+                                                size_t capacity, size_t *length,
+                                                lc_error *error) {
+  size_t trailer_bytes = LC_POUCH_LEGACY_INDEX_TRAILER_BYTES;
+  size_t offset;
+  if (!meta || *length < trailer_bytes || *length > capacity ||
+      capacity - *length < 8U)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "legacy pouch state trailer exceeds its bound", NULL,
+                        NULL, "pouch");
+  if (*length >= trailer_bytes + LC_POUCH_STATE_QUERY_EXTENSION_BYTES &&
+      lc_pouch_state_get32(meta + *length - trailer_bytes) ==
+          LC_POUCH_STATE_QUERY_INDEX_TRAILER_MAGIC)
+    trailer_bytes += LC_POUCH_STATE_QUERY_EXTENSION_BYTES;
+  offset = *length - trailer_bytes;
+  if (lc_pouch_state_get32(meta + offset) != LC_POUCH_STATE_INDEX_TRAILER_MAGIC)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "legacy pouch state trailer is invalid", NULL, NULL,
+                        "pouch");
+  memmove(meta + offset + 8U, meta + offset, trailer_bytes);
+  memset(meta + offset, 0, 8U);
+  *length += 8U;
   return LC_OK;
 }
 static void lc_pouch_state_batch_retired(void *context, size_t index) {
@@ -8516,15 +8557,16 @@ int lc_pouch_state_record_read_with_crc(
     lc_pouch_record_io io, const lc_allocator *allocator, const char *leaf,
     uint64_t start, uint64_t end, int allow_truncated_tail, int verify_payload,
     unsigned char **scratch, lc_pouch_state_record_crc_fn checksum,
-    lc_pouch_state_entry *entry, uint64_t *next, int *found,
-    int *truncated_tail, lc_error *error) {
+    int short_index_trailer, lc_pouch_state_entry *entry, uint64_t *next,
+    int *found, int *truncated_tail, lc_error *error) {
   lc_pouch_record_header header;
   unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
   unsigned char *key = NULL, *meta = NULL;
   struct iovec parts[2];
   uint64_t payload, cursor;
+  size_t meta_capacity, meta_size;
   unsigned long crc = 0UL;
-  int rc;
+  int rc, legacy_trailer;
   if (!io.ops || !io.ops->read || !allocator || !leaf || !entry || !next ||
       !found || !truncated_tail || start > end || end > (uint64_t)LC_I64_MAX ||
       (verify_payload && !checksum && !scratch))
@@ -8549,6 +8591,10 @@ int lc_pouch_state_record_read_with_crc(
   if (!payload)
     goto truncated;
   payload += start;
+  legacy_trailer =
+      short_index_trailer && header.type != LC_POUCH_STATE_RECORD_HIGH_WATER;
+  meta_size = header.meta_len;
+  meta_capacity = meta_size + (legacy_trailer ? 8U : 0U);
   if (header.key_len) {
     key = lc_alloc_with_allocator(allocator, header.key_len);
     if (!key)
@@ -8556,8 +8602,8 @@ int lc_pouch_state_record_read_with_crc(
                           "failed to allocate pouch state record key", NULL,
                           NULL, "pouch");
   }
-  if (header.meta_len) {
-    meta = lc_alloc_with_allocator(allocator, header.meta_len);
+  if (meta_size) {
+    meta = lc_alloc_with_allocator(allocator, meta_capacity);
     if (!meta) {
       lc_free_with_allocator(allocator, key);
       return lc_error_set(error, LC_ERR_NOMEM, 0L,
@@ -8597,6 +8643,12 @@ int lc_pouch_state_record_read_with_crc(
     rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                       "pouch state segment payload CRC mismatch", NULL, NULL,
                       "pouch");
+  if (rc == LC_OK && legacy_trailer) {
+    rc = lc_pouch_state_expand_legacy_trailer(meta, meta_capacity, &meta_size,
+                                              error);
+    if (rc == LC_OK)
+      header.meta_len = (unsigned long)meta_size;
+  }
   if (rc == LC_OK)
     rc = lc_pouch_state_record_select(allocator, &header, key, meta, leaf,
                                       start, payload, entry, error);
@@ -8624,7 +8676,7 @@ int lc_pouch_state_record_read(
     int *found, int *truncated_tail, lc_error *error) {
   return lc_pouch_state_record_read_with_crc(
       io, allocator, leaf, start, end, allow_truncated_tail, verify_payload,
-      scratch, NULL, entry, next, found, truncated_tail, error);
+      scratch, NULL, 0, entry, next, found, truncated_tail, error);
 }
 
 static int lc_pouch_state_record_sink_write(lc_sink *sink, const void *bytes,
@@ -8640,9 +8692,9 @@ static int lc_pouch_state_record_append_inner(
     const lc_allocator *allocator, lc_pouch_crypto *crypto,
     lc_pouch_record_io io, const char *leaf,
     const lc_pouch_state_entry *request, lc_source *source,
-    int disable_compression, lc_pouch_state_entry *result,
-    const lc_pouch_state_entry *expected, const char *binding,
-    lc_error *error) {
+    int disable_compression, int short_index_trailer,
+    lc_pouch_state_entry *result, const lc_pouch_state_entry *expected,
+    const char *binding, lc_error *error) {
   static const char placeholder[] =
       "0000000000000000000000000000000000000000000000000000000000000000";
   lc_pouch_state_entry record;
@@ -8699,12 +8751,13 @@ static int lc_pouch_state_record_append_inner(
     rc = lc_pouch_state_meta_set_index_sequences(
         allocator, &meta, &meta_length, request->index_seq,
         expected->query_index_seq, error);
-  reserved_metadata = meta_length;
+  reserved_metadata =
+      meta_length - (rc == LC_OK && short_index_trailer ? 8U : 0U);
   if (rc == LC_OK &&
       (start >
            (uint64_t)LC_I64_MAX - LC_POUCH_RECORD_HEADER_BYTES - key_length ||
-       meta_length > (uint64_t)LC_I64_MAX - start -
-                         LC_POUCH_RECORD_HEADER_BYTES - key_length))
+       reserved_metadata > (uint64_t)LC_I64_MAX - start -
+                               LC_POUCH_RECORD_HEADER_BYTES - key_length))
     rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                       "pouch state record exceeds offset range", NULL, NULL,
                       "pouch");
@@ -8720,7 +8773,7 @@ static int lc_pouch_state_record_append_inner(
   if (rc == LC_OK) {
     started = 1;
     rc = lc_pouch_record_write_prefix(io, request->record_type, request->key,
-                                      key_length, meta, meta_length, 0, 0,
+                                      key_length, meta, reserved_metadata, 0, 0,
                                       LC_POUCH_RECORD_FLAG_PENDING, error);
   }
   memset(&sink, 0, sizeof(sink));
@@ -8754,7 +8807,7 @@ static int lc_pouch_state_record_append_inner(
     }
   }
   record.payload_span.payload_offset =
-      start + LC_POUCH_RECORD_HEADER_BYTES + key_length + meta_length;
+      start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata;
   record.payload_span.payload_length = record.cipher_bytes;
   if (rc == LC_OK)
     rc = lc_pouch_state_encode_payload_meta_into(
@@ -8781,7 +8834,8 @@ static int lc_pouch_state_record_append_inner(
       (request->record_type == LC_POUCH_STATE_RECORD_STATE_LINK ||
        request->record_type == LC_POUCH_STATE_RECORD_STATE_META))
     meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
-  if (rc == LC_OK && meta_length != reserved_metadata)
+  if (rc == LC_OK &&
+      meta_length != reserved_metadata + (short_index_trailer ? 8U : 0U))
     rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
                       "converted metadata changed reservation size", NULL, NULL,
                       "pouch");
@@ -8797,8 +8851,12 @@ static int lc_pouch_state_record_append_inner(
   if (rc == LC_OK)
     rc = lc_pouch_state_decode_record(
         allocator, &header, (const unsigned char *)request->key, meta, leaf,
-        start, start + LC_POUCH_RECORD_HEADER_BYTES + key_length + meta_length,
+        start,
+        start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata,
         header.payload_len, header.payload_crc, &record, error);
+  if (rc == LC_OK && short_index_trailer)
+    meta_length = lc_pouch_state_remove_lifetime(
+        meta, meta_length, expected && expected->has_query_index_seq);
   if (rc == LC_OK)
     rc = lc_pouch_record_finalize(
         io, start, header.type, request->key, key_length, meta, meta_length,
@@ -8833,8 +8891,8 @@ int lc_pouch_state_record_append(const lc_allocator *allocator,
                                  lc_pouch_state_entry *result,
                                  lc_error *error) {
   return lc_pouch_state_record_append_inner(
-      allocator, crypto, io, leaf, request, source, disable_compression, result,
-      NULL, NULL, error);
+      allocator, crypto, io, leaf, request, source, disable_compression, 0,
+      result, NULL, NULL, error);
 }
 
 typedef struct lc_pouch_state_recode_input {
@@ -8960,7 +9018,7 @@ static int lc_pouch_state_record_recode_impl(
     const lc_allocator *allocator, lc_pouch_crypto *crypto,
     lc_pouch_record_io input_io, lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding, int preserve_type,
-    lc_pouch_state_entry *result, lc_error *error) {
+    int short_index_trailer, lc_pouch_state_entry *result, lc_error *error) {
   lc_pouch_state_recode_input input;
   lc_pouch_crypto_reader *reader = NULL;
   lc_source *decoded = NULL;
@@ -9011,9 +9069,9 @@ static int lc_pouch_state_record_recode_impl(
           ? LC_POUCH_STATE_RECORD_OBJECT_PUT
           : LC_POUCH_STATE_RECORD_STATE_PUT;
   if (rc == LC_OK)
-    rc = lc_pouch_state_record_append_inner(allocator, crypto, output, leaf,
-                                            &request, &input.plain, 0, result,
-                                            entry, binding, error);
+    rc = lc_pouch_state_record_append_inner(
+        allocator, crypto, output, leaf, &request, &input.plain, 0,
+        short_index_trailer, result, entry, binding, error);
 done:
   lc_pouch_crypto_reader_close(reader);
   lc_error_cleanup(&local);
@@ -9025,8 +9083,9 @@ int lc_pouch_state_record_recode(
     lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding,
     lc_pouch_state_entry *result, lc_error *error) {
-  return lc_pouch_state_record_recode_impl(
-      allocator, crypto, input, output, leaf, entry, binding, 0, result, error);
+  return lc_pouch_state_record_recode_impl(allocator, crypto, input, output,
+                                           leaf, entry, binding, 0, 0, result,
+                                           error);
 }
 
 int lc_pouch_state_record_import_history(
@@ -9034,12 +9093,13 @@ int lc_pouch_state_record_import_history(
     lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding,
     lc_pouch_state_entry *result, lc_error *error) {
-  return lc_pouch_state_record_recode_impl(
-      allocator, crypto, input, output, leaf, entry, binding, 1, result, error);
+  return lc_pouch_state_record_recode_impl(allocator, crypto, input, output,
+                                           leaf, entry, binding, 1, 0, result,
+                                           error);
 }
 
 static int lc_pouch_state_read_next_record(
-    FILE *fp, const lc_allocator *allocator, const char *container_leaf,
+    FILE *fp, lc_pouch *pouch, const char *container_leaf,
     int allow_truncated_tail, int verify_payload, unsigned char **scratch,
     uint64_t file_size, lc_pouch_state_entry *entry, int *found,
     int *truncated_tail, lc_error *error) {
@@ -9055,10 +9115,11 @@ static int lc_pouch_state_read_next_record(
     return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                         "failed to read pouch state record offset",
                         strerror(errno), NULL, "pouch");
-  rc = lc_pouch_state_record_read(lc_pouch_record_stdio_io(fp), allocator,
-                                  container_leaf, (uint64_t)start, file_size,
-                                  allow_truncated_tail, verify_payload, scratch,
-                                  entry, &next, found, truncated_tail, error);
+  rc = lc_pouch_state_record_read_with_crc(
+      lc_pouch_record_stdio_io(fp), &pouch->allocator, container_leaf,
+      (uint64_t)start, file_size, allow_truncated_tail, verify_payload, scratch,
+      NULL, pouch->legacy_state_format, entry, &next, found, truncated_tail,
+      error);
   if (rc == LC_OK && *found) {
     off_t current = ftello(fp);
     if (current < 0 ||
@@ -9155,8 +9216,8 @@ lc_pouch_state_scan_file(lc_pouch *pouch, const char *segment_path,
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -9666,8 +9727,8 @@ static int lc_pouch_state_collect_decisions_file(
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -9846,8 +9907,8 @@ static int lc_pouch_state_cache_replay_file(
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -10369,11 +10430,23 @@ static int lc_pouch_legacy_history_file(lc_pouch_legacy_history *history,
   while (rc == LC_OK) {
     lc_pouch_state_cache_record *selected;
     int found = 0, truncated = 0;
-    rc = lc_pouch_state_read_next_record(file, &pouch->allocator, leaf, active,
-                                         0, NULL, (uint64_t)info.st_size,
-                                         &entry, &found, &truncated, error);
+    rc = lc_pouch_state_read_next_record(file, pouch, leaf, active, 0, NULL,
+                                         (uint64_t)info.st_size, &entry, &found,
+                                         &truncated, error);
     if (rc != LC_OK || !found)
       break;
+    if (pouch->legacy_state_format && !entry.control) {
+      /* Layout 1 identifies a lifetime by the first surviving body and
+       * subsequent deletes in replay order. Preserve the namespace index. */
+      selected = lc_pouch_state_cache_record_find(history->cache, entry.key);
+      if (selected && selected->lifetime <= entry.index_seq)
+        entry.lifetime = selected->lifetime;
+      if (entry.payload_span.present &&
+          (!entry.lifetime ||
+           (selected && (!selected->found || !selected->payload_span.present) &&
+            entry.index_seq > selected->index_seq)))
+        entry.lifetime = entry.index_seq;
+    }
     rc = lc_pouch_state_cache_apply_entry(pouch, history->cache, &entry, 0,
                                           error);
     if (rc != LC_OK)
@@ -19003,6 +19076,9 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
         0, 0, 0, writer->retention != 0, &writer->metadata, &meta_length,
         error);
+  if (rc == LC_OK)
+    meta_length =
+        lc_pouch_state_remove_lifetime(writer->metadata, meta_length, 0);
   if (rc == LC_OK &&
       record->record_offset > (uint64_t)LC_I64_MAX -
                                   LC_POUCH_STATE_RECORD_HEADER_BYTES -
@@ -19288,22 +19364,24 @@ int lc_pouch_collection_writer_publish(lc_pouch_collection_writer *writer,
         record->descriptor[0] != '\0' ? record->descriptor : NULL, &span,
         record->context, binding, binding_length,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
-        0, 0, 0, record->retention, writer->metadata, record->metadata_length,
-        &meta, &meta_length, error);
+        0, 0, 0, record->retention, writer->metadata,
+        record->metadata_length + 8U, &meta, &meta_length, error);
+  if (rc == LC_OK)
+    rc =
+        lc_pouch_state_meta_set_index_seq(meta, meta_length, generation, error);
+  if (rc == LC_OK)
+    meta_length = lc_pouch_state_remove_lifetime(meta, meta_length, 0);
   if (rc == LC_OK && meta_length != record->metadata_length)
     rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                       "collection state metadata reservation changed size",
                       NULL, "collection_corrupt", "pouch");
   if (rc == LC_OK) {
-    rc =
-        lc_pouch_state_meta_set_index_seq(meta, meta_length, generation, error);
-    if (rc == LC_OK)
-      rc = lc_pouch_record_finalize(
-          writer->output, record->record_offset,
-          record->kind ? record->kind : LC_POUCH_STATE_RECORD_STATE_PUT,
-          record->append_id, strlen(record->append_id), meta, meta_length,
-          record->stream_extents ? 0 : record->stored_bytes,
-          record->stream_extents ? 0 : record->stored_crc, error);
+    rc = lc_pouch_record_finalize(
+        writer->output, record->record_offset,
+        record->kind ? record->kind : LC_POUCH_STATE_RECORD_STATE_PUT,
+        record->append_id, strlen(record->append_id), meta, meta_length,
+        record->stream_extents ? 0 : record->stored_bytes,
+        record->stream_extents ? 0 : record->stored_crc, error);
     record->published = rc == LC_OK;
   }
   if (rc == LC_OK)
@@ -19472,6 +19550,8 @@ int lc_pouch_collection_record_metadata(
   if (rc == LC_OK)
     rc = lc_pouch_state_meta_set_index_seq(meta, length, generation, error);
   if (rc == LC_OK)
+    length = lc_pouch_state_remove_lifetime(meta, length, 0);
+  if (rc == LC_OK)
     rc = lc_pouch_record_io_tail(output, &start, error);
   if (rc == LC_OK) {
     out->record_offset = start;
@@ -19577,11 +19657,12 @@ int lc_pouch_collection_record_delete(lc_pouch *pouch,
         lc_pouch_state_put64(meta + trailer + 20U,
                              (uint64_t)current->collection_retention);
       length += binding_length;
-      out->metadata_length = length;
       rc = lc_pouch_state_meta_set_index_seq(meta, length, generation, error);
     }
   }
   if (rc == LC_OK) {
+    length = lc_pouch_state_remove_lifetime(meta, length, 0);
+    out->metadata_length = length;
     out->record_offset = start;
     out->updated_at_unix = now;
     started = 1;
@@ -19651,7 +19732,7 @@ static int lc_pouch_collection_record_read_internal(
     const char *container_leaf, lc_pouch_collection_record *out,
     void *body_prefix, size_t capacity, size_t *body_size, lc_error *error) {
   unsigned char prefix[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES];
+  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES + 8U];
   const unsigned char *meta;
   const unsigned char *cursor;
   lc_pouch_record_header header;
@@ -19662,6 +19743,7 @@ static int lc_pouch_collection_record_read_internal(
   size_t context_length;
   size_t used;
   size_t binding_length;
+  size_t raw_meta_length, meta_length;
   size_t i;
   size_t prefetched = 0;
   uint64_t metadata_end;
@@ -19741,7 +19823,7 @@ static int lc_pouch_collection_record_read_internal(
     return LC_OK;
   }
   if (header.flags != 0U || header.key_len == 0U || header.key_len > 128U ||
-      header.meta_len < 18U + LC_POUCH_STATE_INDEX_TRAILER_BYTES ||
+      header.meta_len < 18U + LC_POUCH_LEGACY_INDEX_TRAILER_BYTES ||
       header.meta_len > LC_POUCH_COLLECTION_META_BYTES ||
       (header.type != LC_POUCH_STATE_RECORD_STATE_PUT &&
        header.type != LC_POUCH_STATE_RECORD_STATE_META &&
@@ -19774,6 +19856,14 @@ static int lc_pouch_collection_record_read_internal(
   if (rc != LC_OK) {
     return rc;
   }
+  raw_meta_length = header.meta_len;
+  meta_length = raw_meta_length;
+  rc = lc_pouch_state_expand_legacy_trailer(bytes + header.key_len,
+                                            LC_POUCH_COLLECTION_META_BYTES + 8U,
+                                            &meta_length, error);
+  if (rc != LC_OK)
+    return rc;
+  header.meta_len = (unsigned long)meta_length;
   if (!lc_pouch_collection_record_text(out->append_id, sizeof(out->append_id),
                                        bytes, header.key_len) ||
       !lc_pouch_collection_id_valid(out->append_id)) {
@@ -19784,7 +19874,7 @@ static int lc_pouch_collection_record_read_internal(
   out->updated_at_unix =
       lc_pouch_state_decode_unix_seconds(lc_pouch_state_get64(meta + 8U));
   out->kind = header.type;
-  out->metadata_length = header.meta_len;
+  out->metadata_length = raw_meta_length;
   out->record_offset = offset;
   out->next_offset = metadata_end + header.payload_len;
   rc = lc_pouch_state_meta_index_seq(meta, header.meta_len, &out->generation,
@@ -20274,8 +20364,9 @@ static char *lc_ps_recode_binding(lc_pouch_recode *work,
 static int lc_ps_recode_meta(const lc_allocator *allocator,
                              const lc_pouch_state_entry *entry,
                              const lc_pouch_state_payload_span *span,
-                             const char *descriptor, unsigned char **meta,
-                             size_t *length, lc_error *error) {
+                             const char *descriptor, int omit_lifetime,
+                             unsigned char **meta, size_t *length,
+                             lc_error *error) {
   const unsigned char *metadata = entry->metadata;
   size_t metadata_length = entry->metadata_length;
   int rc;
@@ -20300,6 +20391,9 @@ static int lc_ps_recode_meta(const lc_allocator *allocator,
   if (rc == LC_OK)
     rc = lc_pouch_state_meta_set_lifetime(*meta, *length, entry->lifetime,
                                           error);
+  if (rc == LC_OK && omit_lifetime)
+    *length = lc_pouch_state_remove_lifetime(*meta, *length,
+                                             entry->has_query_index_seq);
   return rc;
 }
 
@@ -20319,10 +20413,11 @@ static int lc_ps_recode_body(lc_pouch_recode *work, lc_pouch_recode_file *file,
                                 strerror(errno), NULL, "pouch")
                  : LC_OK;
   if (rc == LC_OK)
-    rc = lc_pouch_state_record_recode(
+    rc = lc_pouch_state_record_recode_impl(
         &work->pouch->allocator, work->pouch->crypto,
         lc_pouch_record_file_io(input), lc_pouch_record_file_io(fd),
-        destination_leaf, entry, binding, &result, error);
+        destination_leaf, entry, binding, 0, work->pouch->legacy_state_format,
+        &result, error);
   if (input >= 0)
     (void)close(input);
   lc_pouch_state_entry_cleanup(&work->pouch->allocator, &result);
@@ -20376,9 +20471,9 @@ int lc_pouch_collection_record_recode(
   }
   /* Body integrity is verified by its decoder. Metadata references and STREAM
    * records have no inline body to scan during this bounded metadata read. */
-  rc = lc_pouch_state_record_read(input, &pouch->allocator, source_leaf, offset,
-                                  limit, 0, 0, NULL, &entry, &next, &found,
-                                  &truncated, error);
+  rc = lc_pouch_state_record_read_with_crc(
+      input, &pouch->allocator, source_leaf, offset, limit, 0, 0, NULL, NULL, 1,
+      &entry, &next, &found, &truncated, error);
   if (rc == LC_OK && (!found || truncated || next != current.next_offset))
     rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
                       "collection conversion record is incomplete", NULL,
@@ -20395,9 +20490,9 @@ int lc_pouch_collection_record_recode(
       goto done;
     }
     started = 1;
-    rc = lc_pouch_state_record_recode(&pouch->allocator, crypto, input, output,
-                                      destination_leaf, &entry, context,
-                                      &encoded, error);
+    rc = lc_pouch_state_record_recode_impl(&pouch->allocator, crypto, input,
+                                           output, destination_leaf, &entry,
+                                           context, 0, 1, &encoded, error);
     goto readback;
   }
   converted = current;
@@ -20489,7 +20584,7 @@ int lc_pouch_collection_record_recode(
       binding, &converted, current.published_at, converted.previous_segment,
       converted.previous_offset);
   rc = lc_ps_recode_meta(&pouch->allocator, &modified, &span,
-                         converted.descriptor, &meta, &length, error);
+                         converted.descriptor, 1, &meta, &length, error);
   if (rc == LC_OK && !current.metadata_only) {
     if (start > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) ||
         length > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) - start)
@@ -20551,8 +20646,8 @@ int lc_pouch_state_recode_file(lc_pouch_recode *work,
   while (rc == LC_OK) {
     before = (lc_u64)ftello(fp);
     rc = lc_pouch_state_read_next_record(
-        fp, &work->pouch->allocator, file->leaf, file->active, 1,
-        &work->state_scratch, limit, &entry, &found, &truncated, error);
+        fp, work->pouch, file->leaf, file->active, 1, &work->state_scratch,
+        limit, &entry, &found, &truncated, error);
     if (rc == LC_OK && !found && truncated && before < limit) {
       /* Preserve a checkpoint at the committed end before an incomplete
        * unpublished suffix, as well as the physical EOF boundary. */
@@ -20578,8 +20673,9 @@ int lc_pouch_state_recode_file(lc_pouch_recode *work,
        * to their already encoded bodies, including forward references. */
       file->has_refs = 1;
       rc = lc_ps_recode_meta(&work->pouch->allocator, &entry,
-                             &entry.payload_span, entry.descriptor, &meta,
-                             &length, error);
+                             &entry.payload_span, entry.descriptor,
+                             work->pouch->legacy_state_format, &meta, &length,
+                             error);
       if (rc == LC_OK)
         rc = lc_pouch_state_record_write_prefix(fd, entry.record_type,
                                                 entry.key, strlen(entry.key),
@@ -20654,9 +20750,9 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
   limit = rc == LC_OK ? (lc_u64)st.st_size : 0;
   while (rc == LC_OK) {
     start = (lc_u64)ftello(fp);
-    rc = lc_pouch_state_read_next_record(fp, &work->pouch->allocator,
-                                         file->leaf, 0, 0, NULL, limit, &entry,
-                                         &found, &truncated, error);
+    rc = lc_pouch_state_read_next_record(fp, work->pouch, file->leaf, 0, 0,
+                                         NULL, limit, &entry, &found,
+                                         &truncated, error);
     if (rc != LC_OK || !found)
       break;
     if ((entry.record_type == LC_POUCH_STATE_RECORD_STATE_LINK ||
@@ -20674,9 +20770,9 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
           rc = LC_ERR_TRANSPORT;
       }
       if (rc == LC_OK)
-        rc = lc_pouch_state_read_next_record(
-            body_fp, &work->pouch->allocator, owner->leaf, 0, 0, NULL,
-            (lc_u64)st.st_size, &body, &found, &truncated, error);
+        rc = lc_pouch_state_read_next_record(body_fp, work->pouch, owner->leaf,
+                                             0, 0, NULL, (lc_u64)st.st_size,
+                                             &body, &found, &truncated, error);
       if (body_fp) {
         (void)fclose(body_fp);
         body_fp = NULL;
@@ -20710,8 +20806,9 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
       if (rc == LC_OK) {
         span = body.payload_span;
         rc = lc_ps_recode_meta(&work->pouch->allocator, &entry, &span,
-                               descriptor ? descriptor : body.descriptor, &meta,
-                               &length, error);
+                               descriptor ? descriptor : body.descriptor,
+                               work->pouch->legacy_state_format, &meta, &length,
+                               error);
         if (rc == LC_OK && length != reserved)
           rc = LC_ERR_PROTOCOL;
         if (rc == LC_OK)

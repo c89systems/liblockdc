@@ -13795,7 +13795,7 @@ static void test_open_creates_segmented_root_layout(void **state) {
   assert_int_equal(rc, LC_OK);
   assert_string_equal(status.root_path, root);
   assert_string_equal(status.layout_name, "pouch-segmented");
-  assert_int_equal(status.layout_version, 1UL);
+  assert_int_equal(status.layout_version, 2UL);
   assert_int_equal(status.segment_target_bytes, 4096UL);
   assert_int_equal(status.compaction_min_segment_count, 2UL);
   assert_int_equal(status.compaction_min_reclaimable_bytes,
@@ -22761,7 +22761,7 @@ static void test_pouch_crypto_mode_is_root_invariant(void **state) {
 
   written = snprintf(manifest_path, sizeof(manifest_path), "%s/manifest", root);
   assert_true(written > 0 && (size_t)written < sizeof(manifest_path));
-  write_text_file(manifest_path, "layout=pouch-segmented\nversion=1\n");
+  write_text_file(manifest_path, "layout=pouch-segmented\nversion=2\n");
 
   rc = lc_pouch_open(root, NULL, NULL, &pouch, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
@@ -22785,7 +22785,7 @@ static void test_pouch_crypto_mode_is_root_invariant(void **state) {
   assert_int_equal(mkdir(root, 0700), 0);
   written = snprintf(manifest_path, sizeof(manifest_path), "%s/manifest", root);
   assert_true(written > 0 && (size_t)written < sizeof(manifest_path));
-  write_text_file(manifest_path, "layout=pouch-segmented\nversion=1\n");
+  write_text_file(manifest_path, "layout=pouch-segmented\nversion=2\n");
 
   rc = lc_pouch_open(root, NULL, &options, &pouch, &error);
   assert_int_equal(rc, LC_OK);

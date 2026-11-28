@@ -1292,7 +1292,7 @@ static void reopen_layout_rejection(void) {
   size_t offset = !memcmp(m.stable, "PSROOT1", 7) ? 0 : PS_PAGE;
   memcpy(root, m.stable + offset, sizeof(root));
   fixture_put(root + ROOT_LAYOUT_OFFSET,
-              PS_ROOT_LAYOUT & ~PS_ROOT_LAYOUT_INLINE_KEY_RECORD, 4);
+              PS_ROOT_LAYOUT & ~PS_ROOT_LAYOUT_VERSION_2, 4);
   fixture_put(root + ROOT_CHECKSUM, crc32(0, root, ROOT_CHECKSUM), 4);
   fd = open(path, O_RDWR);
   CHECK(fd >= 0 &&

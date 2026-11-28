@@ -428,6 +428,7 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
   source_options.background_compaction_enabled = 0;
   source_options.query_indexing_enabled = 0;
   source_options.crypto_generate_key_file = 0;
+  source_options.compression = NULL;
   if (rc == LC_OK && legacy)
     rc = lc_pouch_prepare_multifile(paths->root, a, &source_options, 0, &source,
                                     e);
@@ -449,12 +450,16 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
   if (rc == LC_OK) {
     candidate_owned = 1;
     private_options.logical = source_options;
-    if (source)
+    private_options.logical.compression = options->logical.compression;
+    if (source && (!private_options.logical.compression ||
+                   !*private_options.logical.compression))
       private_options.logical.compression = source->compression;
     rc = ps_pouch_state_open(stage, 1, a, &private_options, &target, e);
   }
   if (rc == LC_OK && source)
     rc = ps_pouch_import_legacy(source, target, e);
+  if (rc == LC_OK && source && source->legacy_state_format)
+    rc = lc_pouch_control_migration_import(source, target, e);
   if (rc == LC_OK) {
     space = ps_root_space(ps_pouch_state_root(target));
     rc = write_receipt(space, token, e);

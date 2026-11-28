@@ -204,6 +204,7 @@ struct lc_pouch {
   int background_compaction_enabled;
   int compaction_throttling_disabled;
   int single_writer;
+  int legacy_state_format;
   int aborted;
   int queue_watch_enabled;
   int filesystem_capabilities_known;
@@ -458,6 +459,8 @@ void lc_pouch_state_shared_mutation_leave(
  * Pouch handle is exposed. Runtime control decoders intentionally remain
  * current-layout-only. */
 int lc_pouch_control_migration_run(lc_pouch *pouch, lc_error *error);
+int lc_pouch_control_migration_import(lc_pouch *source, lc_pouch *target,
+                                      lc_error *error);
 /** Writes best-effort exclusive-root clean checkpoints after all append fsyncs.
  * Missing or invalid checkpoints only require a cold replay; they never alter
  * durable record ordering. */

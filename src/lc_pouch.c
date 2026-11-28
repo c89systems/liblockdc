@@ -2368,7 +2368,10 @@ static int lc_pouch_write_root_manifest(lc_pouch *pouch, lc_error *error) {
   snprintf(manifest, sizeof(manifest),
            "layout=%s\nversion=%lu\ncompression=%s\ncrypto=%s\n"
            "crypto_key_id=%s\ncollection_head_bytes=%u\n",
-           LC_POUCH_LAYOUT_NAME, LC_POUCH_LAYOUT_VERSION, pouch->compression,
+           LC_POUCH_LAYOUT_NAME,
+           pouch->legacy_state_format ? LC_POUCH_LEGACY_LAYOUT_VERSION
+                                      : LC_POUCH_LAYOUT_VERSION,
+           pouch->compression,
            lc_pouch_crypto_enabled(pouch->crypto) ? "encrypted" : "plaintext",
            crypto_key_id != NULL ? crypto_key_id : "",
            LC_COLLECTION_HEAD_BYTES);
@@ -2666,7 +2669,7 @@ static int lc_pouch_root_has_namespace_entries(lc_pouch *pouch, int *out,
   return LC_OK;
 }
 
-static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
+static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch, int allow_legacy,
                                               int *write_manifest,
                                               lc_error *error) {
   char stored_key_id[128];
@@ -2718,11 +2721,15 @@ static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
                         "pouch root manifest layout is unsupported", NULL, NULL,
                         "pouch");
   }
-  if (stored_version != LC_POUCH_LAYOUT_VERSION) {
+  if (stored_version != LC_POUCH_LAYOUT_VERSION &&
+      !(allow_legacy && stored_version == LC_POUCH_LEGACY_LAYOUT_VERSION)) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch root manifest version is unsupported", NULL,
                         NULL, "pouch");
   }
+  pouch->legacy_state_format = stored_version == LC_POUCH_LEGACY_LAYOUT_VERSION;
+  if (pouch->legacy_state_format)
+    *write_manifest = 0;
   if (!found_crypto_mode) {
     has_namespace_entries = 0;
     rc = lc_pouch_root_has_namespace_entries(pouch, &has_namespace_entries,
@@ -2771,34 +2778,31 @@ static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
         "pouch plaintext root manifest cannot contain crypto key id", NULL,
         NULL, "pouch");
   }
-  if (strcmp(stored_mode, "encrypted") != 0) {
+  if (strcmp(stored_mode, "encrypted") == 0) {
+    if (stored_key_id[0] == '\0') {
+      return lc_error_set(
+          error, LC_ERR_INVALID, 0L,
+          "pouch encrypted root manifest requires crypto key id", NULL, NULL,
+          "pouch");
+    }
+    rc = lc_pouch_crypto_key_id(pouch->crypto, &requested_key_id, error);
+    if (rc != LC_OK)
+      return rc;
+    rc = strcmp(stored_key_id, requested_key_id);
+    lc_free_with_allocator(NULL, requested_key_id);
+    if (rc != 0) {
+      return lc_error_set(
+          error, LC_ERR_INVALID, 0L,
+          "pouch root crypto key does not match initialized encrypted root",
+          NULL, NULL, "pouch");
+    }
+  }
+  if (!pouch->legacy_state_format) {
     rc = lc_pouch_prepare_collection_heads(pouch, collection_head_bytes, error);
     if (rc != LC_OK)
       return rc;
     *write_manifest = collection_head_bytes != LC_COLLECTION_HEAD_BYTES;
-    return lc_pouch_resolve_compression(pouch, stored_compression, error);
   }
-  if (stored_key_id[0] == '\0') {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch encrypted root manifest requires crypto key id",
-                        NULL, NULL, "pouch");
-  }
-  rc = lc_pouch_crypto_key_id(pouch->crypto, &requested_key_id, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (strcmp(stored_key_id, requested_key_id) != 0) {
-    lc_free_with_allocator(NULL, requested_key_id);
-    return lc_error_set(
-        error, LC_ERR_INVALID, 0L,
-        "pouch root crypto key does not match initialized encrypted root", NULL,
-        NULL, "pouch");
-  }
-  lc_free_with_allocator(NULL, requested_key_id);
-  rc = lc_pouch_prepare_collection_heads(pouch, collection_head_bytes, error);
-  if (rc != LC_OK)
-    return rc;
-  *write_manifest = collection_head_bytes != LC_COLLECTION_HEAD_BYTES;
   return lc_pouch_resolve_compression(pouch, stored_compression, error);
 }
 
@@ -2857,7 +2861,8 @@ static void lc_pouch_root_manifest_unlock(int fd) {
   close(fd);
 }
 
-static int lc_pouch_ensure_root(lc_pouch *pouch, lc_error *error) {
+static int lc_pouch_ensure_root(lc_pouch *pouch, int allow_legacy,
+                                lc_error *error) {
   char *namespaces_path;
   int manifest_mutex_locked;
   int write_manifest;
@@ -2891,7 +2896,8 @@ static int lc_pouch_ensure_root(lc_pouch *pouch, lc_error *error) {
   shared = pouch->writer_root_lock_mode == LC_POUCH_WRITER_ROOT_LOCK_SHARED;
   rc = lc_pouch_root_manifest_lock(pouch, &lock_fd, error);
   if (rc == LC_OK) {
-    rc = lc_pouch_validate_root_crypto_mode(pouch, &write_manifest, error);
+    rc = lc_pouch_validate_root_crypto_mode(pouch, allow_legacy,
+                                            &write_manifest, error);
   }
   if (rc == LC_OK)
     rc = lc_pouch_path_ensure_directory(
@@ -3707,7 +3713,7 @@ int lc_pouch_prepare_multifile(const char *root_path,
     lc_pouch_close(pouch);
     return rc;
   }
-  rc = lc_pouch_ensure_root(pouch, error);
+  rc = lc_pouch_ensure_root(pouch, !create, error);
   if (rc != LC_OK) {
     lc_pouch_close(pouch);
     return rc;
@@ -3734,7 +3740,8 @@ int lc_pouch_prepare_multifile(const char *root_path,
     lc_pouch_close(pouch);
     return rc;
   }
-  rc = lc_pouch_control_migration_run(pouch, error);
+  if (!pouch->legacy_state_format)
+    rc = lc_pouch_control_migration_run(pouch, error);
   if (rc != LC_OK) {
     lc_pouch_close(pouch);
     return rc;
