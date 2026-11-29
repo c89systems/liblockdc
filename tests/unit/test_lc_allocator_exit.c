@@ -406,6 +406,7 @@ static int exercise_pouch(void) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   for (index = 0U; index < 8U; ++index) {
+    lc_client_handle *generation;
     if (lc_client_open(&config, &first, &error) != LC_OK ||
         lc_client_open(&config, &second, &error) != LC_OK)
       return 1;
@@ -417,11 +418,14 @@ static int exercise_pouch(void) {
     if (lc_acquire(second, &request, &lease, &error) != LC_OK)
       return 1;
     /* Closing a sibling must preserve this handle's active root authority. */
-    if (lc_pouch_state_shared_mutation_enter(
-            ((lc_client_handle *)second)->pouch, &guard, &error) != LC_OK)
+    if (lc_client_pin_current((lc_client_handle *)second, &generation,
+                              &error) != LC_OK ||
+        lc_pouch_state_shared_mutation_enter(generation->pouch, &guard,
+                                             &error) != LC_OK)
       return 1;
     lc_client_close(first);
     lc_pouch_state_shared_mutation_leave(&guard);
+    lc_client_handle_release(generation);
     if (lc_lease_release(lease, NULL, &error) != LC_OK)
       return 1;
     lc_client_close(second);

@@ -76,6 +76,7 @@ typedef struct lc_message lc_message;
 typedef struct lc_consumer_service lc_consumer_service;
 /* Opaque durable Pouch history-retention consumer. */
 typedef struct lc_history_consumer lc_history_consumer;
+typedef struct lc_history_snapshot lc_history_snapshot;
 /* Ordered owner of immutable JSON state objects. */
 typedef struct lc_collection lc_collection;
 /* Owned incremental JSON append; commit/abort do not replace the required
@@ -1903,6 +1904,46 @@ typedef struct lc_history_consumer_position {
   /* Current durable namespace sequence observed by this operation. */
   lc_index_seq current_index_seq;
 } lc_history_consumer_position;
+
+/* One committed Pouch value in a history rescan. Fields and the one-pass body
+ * source are borrowed for the visitor call. Leave their cleanup to liblockdc.
+ */
+typedef struct lc_history_snapshot_entry {
+  const char *key;
+  const char *content_type;
+  const char *etag;
+  uint64_t version;
+  lc_index_seq index_seq;
+  uint64_t bytes;
+  const unsigned char *metadata;
+  size_t metadata_length;
+  int object_record;
+  lc_source *body;
+} lc_history_snapshot_entry;
+
+typedef int (*lc_history_snapshot_visit_fn)(void *,
+                                            const lc_history_snapshot_entry *,
+                                            lc_error *);
+
+struct lc_history_snapshot {
+  /* Visits the same committed snapshot each time. Visitors may read bodies
+   * in bounded chunks. The snapshot itself is borrowed for the rescan. */
+  int (*visit)(lc_history_snapshot *self, lc_history_snapshot_visit_fn visitor,
+               void *context, lc_error *error);
+  /* Private implementation pointer. */
+  void *impl;
+};
+
+int lc_history_snapshot_visit(lc_history_snapshot *,
+                              lc_history_snapshot_visit_fn, void *, lc_error *);
+
+/* Reconcile from this exact namespace position. Return LC_OK only after the
+ * rebuild has succeeded. A failed rescan leaves acknowledgement unchanged.
+ * Leave the consumer open and issue any operations on it after returning. */
+typedef int (*lc_history_rescan_fn)(void *context, const char *ns,
+                                    lc_index_seq snapshot_index,
+                                    lc_history_snapshot *snapshot,
+                                    lc_error *error);
 
 /* Generic owned string list used by several management responses. */
 typedef struct lc_string_list {
@@ -5222,12 +5263,20 @@ struct lc_client {
                       const lc_pouch_backup_options *options, lc_error *);
   /* Restore into this single-file Pouch root. Merge replaces matching keys
    * and whole matching collections and retains destination-only data.
-   * Successful cutover retires all old receivers. Close them and reopen.
+   * Clients opened on this pathname follow the cutover on their next root
+   * operation. Existing leases and other generation-bound receivers remain
+   * fenced. An operation racing the cutover can return pouch_root_replaced.
    * The optional output receives owned XA transaction IDs on both an XA
    * refusal and a forced cutover. Release it with lc_string_list_cleanup(). */
   int (*pouch_restore)(lc_client *self, const char *archive_path,
                        const lc_pouch_restore_options *options,
                        lc_string_list *affected_xa, lc_error *);
+  /* Opens a history consumer that rescans when its restored registration
+   * needs a new baseline. The consumer borrows context until close. */
+  int (*new_history_consumer_with_rescan)(lc_client *,
+                                          const lc_history_consumer_config *,
+                                          lc_history_rescan_fn, void *context,
+                                          lc_history_consumer **, lc_error *);
 };
 
 /* Free-function entry points for the corresponding client receiver methods. */
@@ -5236,6 +5285,9 @@ int lc_client_pouch_backup(lc_client *, const char *archive_path,
 int lc_client_pouch_restore(lc_client *, const char *archive_path,
                             const lc_pouch_restore_options *,
                             lc_string_list *affected_xa, lc_error *);
+int lc_client_new_history_consumer_with_rescan(
+    lc_client *, const lc_history_consumer_config *, lc_history_rescan_fn,
+    void *context, lc_history_consumer **, lc_error *);
 
 /*
  * Returns the semantic version string compiled into this build.

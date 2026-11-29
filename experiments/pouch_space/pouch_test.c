@@ -7988,6 +7988,7 @@ static void legacy_history_import(const char *directory) {
     lc_client_config config;
     ps_pouch_state_options o = options(codec, 0);
     lc_client *client = NULL;
+    lc_client_handle *generation;
     lc_pouch *source_pouch, *target = NULL;
     lc_history_consumer *consumer = NULL;
     lc_history_consumer_config history_config;
@@ -8055,7 +8056,8 @@ static void legacy_history_import(const char *directory) {
     if (rc != LC_OK && e.detail)
       fprintf(stderr, "%s\n", e.detail);
     ok(rc, &e);
-    target = ((lc_client_handle *)client)->pouch;
+    ok(lc_client_pin_current((lc_client_handle *)client, &generation, &e), &e);
+    target = generation->pouch;
     history_config.initial_acknowledged_index_seq = 0;
     ok(lc_client_new_history_consumer(client, &history_config, &consumer, &e),
        &e);
@@ -8088,6 +8090,7 @@ static void legacy_history_import(const char *directory) {
     read_value(target, ns, "versioned", 31, 2, 2, &e);
 
     lc_history_consumer_close(consumer);
+    lc_client_handle_release(generation);
     lc_client_close(client);
     client = NULL;
     config.pouch_compression = codec ? "none" : "zlib";
@@ -8096,7 +8099,8 @@ static void legacy_history_import(const char *directory) {
     clear(&e);
     config.pouch_compression = o.logical.compression;
     ok(lc_client_open(&config, &client, &e), &e);
-    target = ((lc_client_handle *)client)->pouch;
+    ok(lc_client_pin_current((lc_client_handle *)client, &generation, &e), &e);
+    target = generation->pouch;
     ok(lc_client_new_history_consumer(client, &history_config, &consumer, &e),
        &e);
     ok(lc_history_consumer_advance(consumer, position.current_index_seq,
@@ -8107,6 +8111,7 @@ static void legacy_history_import(const char *directory) {
     lc_pouch_maintenance_result_cleanup(&allocator, &pass);
     ok(lc_history_consumer_unregister(consumer, &e), &e);
     lc_history_consumer_close(consumer);
+    lc_client_handle_release(generation);
     lc_client_close(client);
     lc_pouch_endpoint_free(endpoint);
     REQUIRE(!live && unlink(legacy) == 0);
@@ -8124,6 +8129,7 @@ static void same_path_migration(const char *path, const char *directory) {
   lc_client_config config;
   lc_pouch_settings settings;
   lc_client *client = NULL;
+  lc_client_handle *generation;
   const lc_pouch_endpoint_option endpoint_option = {"disable_migration",
                                                     "true"};
   char *endpoint = NULL;
@@ -8187,13 +8193,15 @@ static void same_path_migration(const char *path, const char *directory) {
     fprintf(stderr, "%s\n", e.detail);
   ok(rc, &e);
   REQUIRE(stat(path, &info) == 0 && S_ISREG(info.st_mode));
-  REQUIRE(!lc_pouch_single_writer_enabled(((lc_client_handle *)client)->pouch));
-  read_value(((lc_client_handle *)client)->pouch, "default", "value", 65569, 9,
-             1, &e);
+  ok(lc_client_pin_current((lc_client_handle *)client, &generation, &e), &e);
+  REQUIRE(!lc_pouch_single_writer_enabled(generation->pouch));
+  read_value(generation->pouch, "default", "value", 65569, 9, 1, &e);
+  lc_client_handle_release(generation);
   lc_client *peer = NULL;
   ok(lc_client_open(&config, &peer, &e), &e);
-  read_value(((lc_client_handle *)peer)->pouch, "default", "value", 65569, 9, 1,
-             &e);
+  ok(lc_client_pin_current((lc_client_handle *)peer, &generation, &e), &e);
+  read_value(generation->pouch, "default", "value", 65569, 9, 1, &e);
+  lc_client_handle_release(generation);
   lc_client_close(peer);
   lc_client_close(client);
   lc_pouch_endpoint_free(endpoint);

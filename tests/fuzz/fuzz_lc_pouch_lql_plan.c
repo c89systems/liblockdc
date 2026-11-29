@@ -174,6 +174,7 @@ static int fuzz_install_snapshot(const char *root,
                                  const fuzz_storage_mode *mode,
                                  lc_error *error) {
   lc_client *client = NULL;
+  lc_client_handle *generation = NULL;
   lc_pouch_maintenance_options maintenance_options;
   lc_pouch_maintenance_result maintenance_result;
   int rc;
@@ -181,14 +182,16 @@ static int fuzz_install_snapshot(const char *root,
   memset(&maintenance_options, 0, sizeof(maintenance_options));
   memset(&maintenance_result, 0, sizeof(maintenance_result));
   rc = fuzz_open_client(root, 0, mode, &client, error);
+  if (rc == LC_OK)
+    rc = lc_client_pin_current((lc_client_handle *)client, &generation, error);
   if (rc == LC_OK) {
     maintenance_options.ns = "fuzz";
     maintenance_options.force = 1;
-    rc = lc_pouch_maintenance_run(((lc_client_handle *)client)->pouch,
-                                  &maintenance_options, &maintenance_result,
-                                  error);
+    rc = lc_pouch_maintenance_run(generation->pouch, &maintenance_options,
+                                  &maintenance_result, error);
   }
   lc_pouch_maintenance_result_cleanup(NULL, &maintenance_result);
+  lc_client_handle_release(generation);
   lc_client_close(client);
   return rc;
 }

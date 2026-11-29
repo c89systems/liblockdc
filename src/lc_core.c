@@ -2811,6 +2811,8 @@ int lc_client_open_with_pouch_factory(const lc_client_config *config,
   client->pub.new_outbox_with_dispatcher =
       lc_client_new_outbox_with_dispatcher_method;
   client->pub.new_history_consumer = lc_client_new_history_consumer_method;
+  client->pub.new_history_consumer_with_rescan =
+      lc_client_new_history_consumer_with_rescan_method;
   client->pub.watch_queue = lc_client_watch_queue_method;
   client->pub.close = lc_client_close_method;
   if (client->is_pouch) {
@@ -2884,7 +2886,10 @@ int lc_client_open_with_pouch_factory(const lc_client_config *config,
 
 int lc_client_open(const lc_client_config *config, lc_client **out,
                    lc_error *error) {
-  return lc_client_open_with_pouch_factory(config, NULL, NULL, out, error);
+  int rc = lc_client_open_with_pouch_factory(config, NULL, NULL, out, error);
+  if (rc == LC_OK)
+    rc = lc_client_follow_pouch(config, out, error);
+  return rc;
 }
 
 int lc_source_from_memory(const void *bytes, size_t length, lc_source **out,

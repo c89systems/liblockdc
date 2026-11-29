@@ -232,7 +232,21 @@ struct lc_client_handle {
   unsigned long refcount;
   int close_requested;
   int lifecycle_mutex_initialized;
+  struct lc_pouch_follow *pouch_follow;
+  lc_client_handle *pouch_parent;
+  uint64_t pouch_generation;
 };
+
+/* Pin one storage generation for a complete operation. Derived authority
+ * handles retain that generation, even when the root receiver follows a cut.
+ */
+int lc_client_pin_current(lc_client_handle *, lc_client_handle **, lc_error *);
+/* Pin for an operation that stops when the public client is closed. */
+int lc_client_pin_open(lc_client_handle *, lc_client_handle **, lc_error *);
+lc_client_handle *lc_client_pouch_parent(lc_client_handle *);
+int lc_client_follow_pouch(const lc_client_config *, lc_client **, lc_error *);
+void lc_client_follow_release(lc_client_handle *);
+void lc_client_follow_stop_streams(lc_client_handle *);
 
 struct lc_lease_handle {
   lc_lease pub;
@@ -746,6 +760,9 @@ int lc_client_new_outbox_with_dispatcher_method(
 int lc_client_new_history_consumer_method(
     lc_client *self, const lc_history_consumer_config *config,
     lc_history_consumer **out, lc_error *error);
+int lc_client_new_history_consumer_with_rescan_method(
+    lc_client *, const lc_history_consumer_config *, lc_history_rescan_fn,
+    void *, lc_history_consumer **, lc_error *);
 int lc_pouch_client_new_history_consumer_method(
     lc_client *self, const lc_history_consumer_config *config,
     lc_history_consumer **out, lc_error *error);

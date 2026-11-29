@@ -292,6 +292,7 @@ static void test_queries(void) {
   lc_client_config config;
   lc_pouch_settings settings;
   lc_client *client;
+  lc_client_handle *generation;
   lc_source *source;
   lc_query_req request;
   lc_query_res result;
@@ -324,16 +325,19 @@ static void test_queries(void) {
   /* A full hook set leaves scratch sizes visible to this test. */
   config.allocator.realloc_fn = probe_realloc;
   CHECK(lc_client_open(&config, &client, &error) == LC_OK);
+  CHECK(lc_client_pin_current((lc_client_handle *)client, &generation,
+                              &error) == LC_OK);
   for (i = 0; i < 3U; ++i) {
     snprintf(key, sizeof(key), "doc/%u", (unsigned)i);
     memset(&written, 0, sizeof(written));
     CHECK(lc_source_from_memory("{\"n\":1,\"flag\":true}", 19U, &source,
                                 &error) == LC_OK);
-    CHECK(lc_pouch_state_write(((lc_client_handle *)client)->pouch, "docs", key,
-                               source, NULL, &written, &error) == LC_OK);
+    CHECK(lc_pouch_state_write(generation->pouch, "docs", key, source, NULL,
+                               &written, &error) == LC_OK);
     lc_source_close(source);
     lc_pouch_state_write_result_cleanup(&config.allocator, &written);
   }
+  lc_client_handle_release(generation);
   memset(&request, 0, sizeof(request));
   request.ns = "docs";
   request.engine = "scan";

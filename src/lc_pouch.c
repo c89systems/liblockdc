@@ -3789,7 +3789,10 @@ int lc_client_pouch_backup(lc_client *client, const char *path,
                            const lc_pouch_backup_options *options,
                            lc_error *error) {
   lc_pouch *pouch;
-  int rc = lc_pouch_archive_client(client, &pouch, error);
+  int rc;
+  if (client && ((lc_client_handle *)client)->pouch_follow)
+    return client->pouch_backup(client, path, options, error);
+  rc = lc_pouch_archive_client(client, &pouch, error);
   if (rc != LC_OK)
     return rc;
 #ifdef LOCKDC_POUCH_CONTAINER
@@ -3814,6 +3817,8 @@ int lc_client_pouch_restore(lc_client *client, const char *path,
   int rc;
   if (affected_xa)
     memset(affected_xa, 0, sizeof(*affected_xa));
+  if (client && ((lc_client_handle *)client)->pouch_follow)
+    return client->pouch_restore(client, path, options, affected_xa, error);
   rc = lc_pouch_archive_client(client, &pouch, error);
   if (rc != LC_OK)
     return rc;

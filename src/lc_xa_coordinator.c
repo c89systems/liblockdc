@@ -326,6 +326,8 @@ int lc_xa_coordinator_open(lc_client *client,
                        ? config->completed_retention_seconds
                        : 30L * 24L * 60L * 60L;
   int rc;
+  if (client && ((lc_client_handle *)client)->pouch_follow)
+    return client->open_xa_coordinator(client, config, out, error);
   if (out != NULL)
     *out = NULL;
   if (out == NULL || ttl <= 0L || (uint64_t)ttl > (~(uint64_t)0U >> 1) / 1000U)

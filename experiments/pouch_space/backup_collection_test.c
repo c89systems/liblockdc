@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define REQUIRE(condition)                                                     \
@@ -33,13 +34,19 @@ static lc_client *open_client(const char *path, const char *key, lc_error *e) {
   char endpoint[4200];
   const char *endpoints[1] = {endpoint};
   lc_client_config config;
+  lc_pouch_settings settings;
   lc_client *client = NULL;
   int n = snprintf(endpoint, sizeof(endpoint), "pouch://%s", path);
   REQUIRE(n > 0 && (size_t)n < sizeof(endpoint));
   lc_client_config_init(&config);
+  lc_pouch_settings_init(&settings);
+  settings.set_mask = LC_POUCH_SETTING_SINGLE_WRITER;
+  settings.single_writer = 0;
   config.endpoints = endpoints;
   config.endpoint_count = 1;
   config.pouch_crypto_key = key;
+  config.pouch_compression = "zlib";
+  config.pouch_settings = &settings;
   check(lc_client_open(&config, &client, e), e);
   return client;
 }
@@ -124,15 +131,17 @@ static void verify_document(lc_collection *collection, uint64_t after,
 
 static void state_write(lc_client *client, const char *key, const char *value,
                         lc_error *e) {
-  lc_client_handle *handle = (lc_client_handle *)client;
+  lc_client_handle *handle = NULL;
   lc_source *source = NULL;
   lc_pouch_state_write_result result = {0};
+  check(lc_client_pin_current((lc_client_handle *)client, &handle, e), e);
   check(lc_source_from_memory(value, strlen(value), &source, e), e);
   check(lc_pouch_state_write(handle->pouch, "history", key, source, NULL,
                              &result, e),
         e);
   lc_pouch_state_write_result_cleanup(&handle->allocator, &result);
   lc_source_close(source);
+  lc_client_handle_release(handle);
 }
 
 static int consumer(lc_client *client, const char *id, lc_index_seq ack,
@@ -145,12 +154,49 @@ static int consumer(lc_client *client, const char *id, lc_index_seq ack,
   return lc_client_new_history_consumer(client, &config, out, e);
 }
 
+typedef struct rescan_fixture {
+  lc_client *client;
+  unsigned int calls, seen;
+  lc_index_seq baseline;
+} rescan_fixture;
+
+static int visit_rescan(void *arg, const lc_history_snapshot_entry *value,
+                        lc_error *e) {
+  rescan_fixture *fixture = arg;
+  char bytes[20];
+  size_t got = lc_source_read(value->body, bytes, sizeof(bytes), e);
+  if (!strcmp(value->key, "source")) {
+    REQUIRE(got == 2 && !memcmp(bytes, "v2", got));
+    fixture->seen |= 1;
+  } else {
+    REQUIRE(!strcmp(value->key, "local"));
+    REQUIRE(got == 10 && !memcmp(bytes, "local-only", got));
+    fixture->seen |= 2;
+  }
+  REQUIRE(lc_source_read(value->body, bytes, sizeof(bytes), e) == 0);
+  return e->code;
+}
+
+static int rescan(void *arg, const char *ns, lc_index_seq index,
+                  lc_history_snapshot *snapshot, lc_error *e) {
+  rescan_fixture *fixture = arg;
+  REQUIRE(!strcmp(ns, "history"));
+  fixture->seen = 0;
+  fixture->baseline = index;
+  if (++fixture->calls == 1)
+    return LC_ERR_PENDING;
+  state_write(fixture->client, "during-rescan", "newer", e);
+  return lc_history_snapshot_visit(snapshot, visit_rescan, fixture, e);
+}
+
 static ps_namespace *history_namespace(lc_client *client, lc_error *e) {
   ps_namespace *ns = NULL;
-  lc_pouch *pouch = ((lc_client_handle *)client)->pouch;
-  check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), "history", 0, &ns,
-                                  e),
+  lc_client_handle *handle = NULL;
+  check(lc_client_pin_current((lc_client_handle *)client, &handle, e), e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(handle->pouch), "history",
+                                  0, &ns, e),
         e);
+  lc_client_handle_release(handle);
   return ns;
 }
 
@@ -176,13 +222,259 @@ static lc_lease *claim(lc_client *client, const char *owner, lc_error *e) {
   return lease;
 }
 
+typedef struct restore_workers {
+  lc_client *client;
+  lc_outbox_dispatcher *dispatcher;
+  lc_outbox_job *job;
+  lc_error error;
+  int pull_rc;
+  pthread_mutex_t mutex;
+  pthread_cond_t changed;
+  int started;
+  int delivered;
+  int watch_ready;
+  int watch_available;
+} restore_workers;
+
+static void *pull(void *arg) {
+  restore_workers *workers = arg;
+  workers->pull_rc = workers->dispatcher->next(workers->dispatcher, 10000L,
+                                               &workers->job, &workers->error);
+  return NULL;
+}
+
+static void consumer_started(void *arg, const lc_consumer_lifecycle_event *e) {
+  restore_workers *workers = arg;
+  (void)e;
+  pthread_mutex_lock(&workers->mutex);
+  workers->started = 1;
+  pthread_cond_signal(&workers->changed);
+  pthread_mutex_unlock(&workers->mutex);
+}
+
+static int receive(void *arg, lc_consumer_message *message, lc_error *e) {
+  restore_workers *workers = arg;
+  (void)e;
+  REQUIRE(!strcmp(message->queue, "restored"));
+  pthread_mutex_lock(&workers->mutex);
+  workers->delivered++;
+  pthread_cond_signal(&workers->changed);
+  pthread_mutex_unlock(&workers->mutex);
+  return LC_OK;
+}
+
+static int watch_event(void *arg, const lc_watch_event *event, lc_error *e) {
+  restore_workers *workers = arg;
+  (void)e;
+  pthread_mutex_lock(&workers->mutex);
+  workers->watch_ready = 1;
+  workers->watch_available = event->available;
+  pthread_cond_signal(&workers->changed);
+  pthread_mutex_unlock(&workers->mutex);
+  return !event->available;
+}
+
+static void *watch_queue(void *arg) {
+  restore_workers *workers = arg;
+  lc_watch_queue_req request;
+  lc_watch_handler handler = {watch_event, arg};
+  lc_error e = {0};
+  lc_watch_queue_req_init(&request);
+  request.ns = "workers";
+  request.queue = "watched";
+  (void)workers->client->watch_queue(workers->client, &request, &handler, &e);
+  lc_error_cleanup(&e);
+  return NULL;
+}
+
+static void await_worker(restore_workers *workers, const int *ready) {
+  struct timespec deadline;
+  REQUIRE(clock_gettime(CLOCK_REALTIME, &deadline) == 0);
+  deadline.tv_sec += 10;
+  pthread_mutex_lock(&workers->mutex);
+  while (!*ready)
+    REQUIRE(pthread_cond_timedwait(&workers->changed, &workers->mutex,
+                                   &deadline) == 0);
+  pthread_mutex_unlock(&workers->mutex);
+}
+
+static void seed_queue(lc_client *client, const char *queue, lc_error *e) {
+  lc_enqueue_req enqueue;
+  lc_enqueue_res queued = {0};
+  lc_source *body;
+  lc_enqueue_req_init(&enqueue);
+  enqueue.ns = "workers";
+  enqueue.queue = queue;
+  check(lc_source_from_memory("message", 7, &body, e), e);
+  check(lc_enqueue(client, &enqueue, body, &queued, e), e);
+  lc_source_close(body);
+  lc_enqueue_res_cleanup(&queued);
+}
+
+static void seed_workers(lc_client *client, lc_error *e) {
+  lc_outbox_config config;
+  lc_outbox *outbox;
+  lc_outbox_entry entry;
+  lc_outbox_receipt receipt = {0};
+  lc_outbox_transaction *transaction;
+  lc_outbox_commit_result result = {0};
+  lc_source *body;
+  lc_outbox_config_init(&config);
+  config.ns = "workers";
+  check(lc_client_new_outbox(client, &config, &outbox, e), e);
+  lc_outbox_entry_init(&entry);
+  entry.operation_id = "restore-operation";
+  entry.effect_id = "restore-effect";
+  entry.effect_key = "restore-key";
+  entry.payload_digest = "sha256:restore-payload";
+  entry.kind = "test";
+  entry.destination = "restored";
+  entry.content_type = "text/plain";
+  check(lc_source_from_memory("payload", 7, &body, e), e);
+  check(outbox->append(outbox, &entry, body, &transaction, &receipt, e), e);
+  lc_source_close(body);
+  check(transaction->commit(transaction, &result, e), e);
+  transaction->close(transaction);
+  lc_outbox_commit_result_cleanup(&result);
+  lc_outbox_receipt_cleanup(&receipt);
+  outbox->close(outbox);
+
+  seed_queue(client, "restored", e);
+  seed_queue(client, "watched", e);
+}
+
+static void restore_with_workers(lc_client *target, lc_client *peer,
+                                 lc_client *service_client, const char *archive,
+                                 lc_pouch_restore_options *options,
+                                 lc_error *e) {
+  restore_workers workers = {0};
+  lc_outbox_config outbox_config;
+  lc_outbox *outbox, *attached;
+  lc_outbox_dispatcher *same;
+  lc_consumer_config consumer_config;
+  lc_consumer_service_config service_config;
+  lc_consumer_service *service;
+  pthread_t thread, watcher;
+  unsigned int attempt;
+  lc_lease *old = claim(peer, "old-owner", e);
+  lc_message *old_message = NULL;
+  lc_dequeue_req dequeue;
+  lc_keepalive_req keepalive;
+  seed_queue(peer, "old-claim", e);
+  lc_dequeue_req_init(&dequeue);
+  dequeue.ns = "workers";
+  dequeue.queue = "old-claim";
+  dequeue.owner = "old-owner";
+  check(lc_dequeue(peer, &dequeue, &old_message, e), e);
+  REQUIRE(old_message);
+  REQUIRE(pthread_mutex_init(&workers.mutex, NULL) == 0);
+  REQUIRE(pthread_cond_init(&workers.changed, NULL) == 0);
+  workers.client = peer;
+  REQUIRE(pthread_create(&watcher, NULL, watch_queue, &workers) == 0);
+  await_worker(&workers, &workers.watch_ready);
+  lc_outbox_config_init(&outbox_config);
+  outbox_config.ns = "workers";
+  check(peer->new_outbox(peer, &outbox_config, &outbox, e), e);
+  check(outbox->get_or_start_dispatcher(outbox, &workers.dispatcher, e), e);
+  REQUIRE(pthread_create(&thread, NULL, pull, &workers) == 0);
+  for (attempt = 0; attempt < 3000; ++attempt) {
+    lc_outbox_stats stats = {0};
+    int waiting;
+    check(workers.dispatcher->get_stats(workers.dispatcher, &stats, e), e);
+    waiting = stats.waiting_consumers != 0;
+    lc_outbox_stats_cleanup(&stats);
+    if (waiting)
+      break;
+    usleep(1000);
+  }
+  REQUIRE(attempt < 3000);
+
+  lc_consumer_config_init(&consumer_config);
+  consumer_config.request.ns = "workers";
+  consumer_config.request.queue = "restored";
+  consumer_config.request.wait_seconds = 1;
+  consumer_config.handle = receive;
+  consumer_config.on_start = consumer_started;
+  consumer_config.context = &workers;
+  lc_consumer_service_config_init(&service_config);
+  service_config.consumers = &consumer_config;
+  service_config.consumer_count = 1;
+  check(service_client->new_consumer_service(service_client, &service_config,
+                                             &service, e),
+        e);
+  lc_client_close(service_client);
+  check(lc_consumer_service_start(service, e), e);
+  await_worker(&workers, &workers.started);
+  check(lc_client_pouch_restore(target, archive, options, NULL, e), e);
+  await_worker(&workers, &workers.watch_available);
+  REQUIRE(pthread_join(watcher, NULL) == 0);
+
+  lc_keepalive_req_init(&keepalive);
+  keepalive.ttl_seconds = 60;
+  REQUIRE(lc_lease_keepalive(old, &keepalive, e) != LC_OK);
+  REQUIRE(e->server_code && !strcmp(e->server_code, "pouch_root_replaced"));
+  lc_error_cleanup(e);
+  lc_lease_close(old);
+  REQUIRE(lc_message_ack(old_message, e) != LC_OK);
+  REQUIRE(e->server_code && !strcmp(e->server_code, "pouch_root_replaced"));
+  lc_error_cleanup(e);
+  lc_message_close(old_message);
+
+  REQUIRE(pthread_join(thread, NULL) == 0);
+  check(workers.pull_rc, &workers.error);
+  REQUIRE(workers.job && !strcmp(workers.job->effect_key, "restore-key"));
+  workers.job->close(workers.job);
+  lc_error_cleanup(&workers.error);
+  await_worker(&workers, &workers.delivered);
+  check(lc_consumer_service_stop(service), e);
+  check(lc_consumer_service_wait(service, e), e);
+  lc_consumer_service_close(service);
+  REQUIRE(workers.delivered == 1);
+  check(peer->new_outbox_with_dispatcher(peer, &outbox_config,
+                                         workers.dispatcher, &attached, e),
+        e);
+  check(attached->get_or_start_dispatcher(attached, &same, e), e);
+  REQUIRE(same == workers.dispatcher);
+  same->close(same);
+  attached->close(attached);
+  outbox->close(outbox);
+  check(workers.dispatcher->stop(workers.dispatcher, -1L, e), e);
+  workers.dispatcher->close(workers.dispatcher);
+  REQUIRE(pthread_cond_destroy(&workers.changed) == 0);
+  REQUIRE(pthread_mutex_destroy(&workers.mutex) == 0);
+}
+
+static void follow_in_child(const char *root, const char *key, int wake,
+                            int ready) {
+  lc_error e = {0};
+  lc_client *client;
+  lc_collection *collection;
+  char signal;
+  REQUIRE(read(wake, &signal, 1) == 1);
+  client = open_client(root, key, &e);
+  collection = get(client, "events", 0, &e);
+  verify_document(collection, 0, 24, 'o', &e);
+  lc_collection_close(collection);
+  REQUIRE(write(ready, "r", 1) == 1);
+  REQUIRE(read(wake, &signal, 1) == 1);
+  collection = get(client, "events", 0, &e);
+  verify_document(collection, 0, 40, 'a', &e);
+  lc_collection_close(collection);
+  lc_client_close(client);
+  lc_error_cleanup(&e);
+}
+
 int main(int argc, char **argv) {
   char directory[4096], from[4096], to[4096], fresh[4096], archive[4096];
   char *from_key = NULL, *to_key = NULL, *archive_key = NULL;
-  lc_client *source, *target;
+  lc_client *source, *target, *peer;
   lc_collection *col;
   lc_lease *held;
   lc_history_consumer *origin_reader = NULL, *target_reader = NULL;
+  lc_history_consumer *auto_reader = NULL;
+  lc_history_consumer *probe = NULL;
+  lc_history_consumer_config auto_config;
+  rescan_fixture scan = {0};
   lc_history_consumer_position position;
   ps_namespace_view *history = NULL;
   ps_namespace *ns;
@@ -191,6 +483,9 @@ int main(int argc, char **argv) {
   lc_pouch_backup_options backup_options = {0};
   lc_pouch_restore_options restore_options = {0};
   lc_error e;
+  char signal;
+  int wake[2], ready[2], status;
+  pid_t child;
   REQUIRE(argc == 2);
   join(directory, sizeof(directory), argv[1], "backup-collection.XXXXXX");
   REQUIRE(mkdtemp(directory));
@@ -202,8 +497,20 @@ int main(int argc, char **argv) {
   check(lc_pouch_crypto_generate_key_string(&from_key, &e), &e);
   check(lc_pouch_crypto_generate_key_string(&to_key, &e), &e);
   check(lc_pouch_crypto_generate_key_string(&archive_key, &e), &e);
+  REQUIRE(pipe(wake) == 0 && pipe(ready) == 0);
+  child = fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    close(wake[1]);
+    close(ready[0]);
+    follow_in_child(to, to_key, wake[0], ready[1]);
+    _exit(0);
+  }
+  close(wake[0]);
+  close(ready[1]);
   source = open_client(from, from_key, &e);
   target = open_client(to, to_key, &e);
+  peer = open_client(to, to_key, &e);
   col = get(source, "events", 1, &e);
   first = append(col, "first", 40, 'a', &e);
   second = append(col, "second", 455401, 'b', &e);
@@ -211,6 +518,8 @@ int main(int argc, char **argv) {
   col = get(target, "events", 1, &e);
   (void)append(col, "old-events", 24, 'o', &e);
   lc_collection_close(col);
+  REQUIRE(write(wake[1], "r", 1) == 1 && read(ready[0], &signal, 1) == 1);
+  close(ready[0]);
   col = get(target, "survivor", 1, &e);
   (void)append(col, "keep", 41, 'p', &e);
   lc_collection_close(col);
@@ -221,25 +530,52 @@ int main(int argc, char **argv) {
   check(ps_namespace_checkpoint_flush(ns, &e), &e);
   ps_namespace_release(ns);
   check(consumer(target, "target-reader", 0, &target_reader, &e), &e);
+  lc_history_consumer_config_init(&auto_config);
+  auto_config.ns = "history";
+  auto_config.consumer_id = "automatic-reader";
+  scan.client = target;
+  check(target->new_history_consumer_with_rescan(target, &auto_config, rescan,
+                                                 &scan, &auto_reader, &e),
+        &e);
   state_write(target, "local", "local-only", &e);
   held = claim(source, "source-owner", &e);
+  seed_workers(source, &e);
   backup_options.archive_key = archive_key;
   check(source->pouch_backup(source, archive, &backup_options, &e), &e);
   lc_lease_close(held);
   restore_options.archive_key = archive_key;
-  check(lc_client_pouch_restore(target, archive, &restore_options, NULL, &e),
-        &e);
+  restore_with_workers(target, peer, open_client(to, to_key, &e), archive,
+                       &restore_options, &e);
+  REQUIRE(write(wake[1], "r", 1) == 1);
+  close(wake[1]);
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0);
   REQUIRE(lc_history_consumer_get_position(target_reader, &position, &e) !=
           LC_OK);
   lc_error_cleanup(&e);
+  REQUIRE(lc_history_consumer_get_position(auto_reader, &position, &e) ==
+          LC_ERR_PENDING);
+  REQUIRE(scan.calls == 1);
+  lc_error_cleanup(&e);
+  REQUIRE(consumer(target, "automatic-reader", 0, &probe, &e) ==
+          LC_ERR_INVALID);
+  lc_error_cleanup(&e);
+  check(lc_history_consumer_get_position(auto_reader, &position, &e), &e);
+  REQUIRE(scan.calls == 2 && scan.seen == 3 &&
+          position.acknowledged_index_seq == scan.baseline &&
+          position.current_index_seq > scan.baseline);
+  check(lc_history_consumer_get_position(auto_reader, &position, &e), &e);
+  REQUIRE(scan.calls == 2);
+  lc_history_consumer_close(auto_reader);
   lc_history_consumer_close(target_reader);
   target_reader = NULL;
   lc_history_consumer_close(origin_reader);
   origin_reader = NULL;
   lc_client_close(source);
-  lc_client_close(target);
-
-  target = open_client(to, to_key, &e);
+  col = get(peer, "events", 0, &e);
+  verify_document(col, first.position, 455401, 'b', &e);
+  lc_collection_close(col);
+  lc_client_close(peer);
   held = claim(target, "restored-owner", &e);
   lc_lease_close(held);
   col = get(target, "events", 0, &e);
@@ -268,21 +604,23 @@ int main(int argc, char **argv) {
   lc_client_close(target);
 
   target = open_client(fresh, to_key, &e);
+  auto_config.consumer_id = "origin-reader";
+  scan.client = target;
+  check(lc_client_new_history_consumer_with_rescan(target, &auto_config, rescan,
+                                                   &scan, &auto_reader, &e),
+        &e);
   restore_options.replace_existing = 1;
   check(target->pouch_restore(target, archive, &restore_options, NULL, &e), &e);
-  lc_client_close(target);
-  target = open_client(fresh, to_key, &e);
-  check(consumer(target, "origin-reader", 0, &origin_reader, &e), &e);
-  check(lc_history_consumer_get_position(origin_reader, &position, &e), &e);
+  check(lc_history_consumer_advance(auto_reader, 1, &position, &e), &e);
   REQUIRE(position.acknowledged_index_seq == 0 &&
-          position.current_index_seq == 2);
+          position.current_index_seq == 2 && scan.calls == 2);
   ns = history_namespace(target, &e);
   check(ps_namespace_history_view_open(ns, &history, &e), &e);
   check(ps_namespace_view_visit(history, 1, count_versions, &versions, &e), &e);
   REQUIRE(versions == ((1U << 1) | (1U << 2)));
   ps_namespace_view_close(history);
   ps_namespace_release(ns);
-  lc_history_consumer_close(origin_reader);
+  lc_history_consumer_close(auto_reader);
   lc_client_close(target);
 
   lc_pouch_crypto_key_string_free(archive_key);

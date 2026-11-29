@@ -8930,7 +8930,7 @@ static size_t lc_pouch_state_recode_plain(lc_source *source, void *bytes,
                                           size_t length, lc_error *error) {
   lc_pouch_state_recode_input *input = source->impl;
   size_t got = input->decoded->read(input->decoded, bytes, length, error);
-  if (!got && error->code == LC_OK &&
+  if (!got && (!error || error->code == LC_OK) &&
       (input->span.offset - input->span.start != input->span.length ||
        input->crc != input->expected))
     lc_error_set(error, LC_ERR_PROTOCOL, 0,
@@ -9123,6 +9123,32 @@ static char *lc_pouch_state_backup_binding(const lc_allocator *allocator,
   return lc_pouch_state_crypto_context(
       allocator, ns, entry->key, entry->version,
       lc_pouch_state_payload_class(entry->record_type, entry->object_link));
+}
+
+int lc_pouch_state_record_visit_body(const lc_allocator *allocator,
+                                     lc_pouch_crypto *crypto, const char *ns,
+                                     lc_pouch_record_io io,
+                                     const lc_pouch_state_entry *entry,
+                                     lc_pouch_state_body_visit_fn visit,
+                                     void *arg, lc_error *error) {
+  lc_pouch_state_recode_input input;
+  lc_pouch_crypto_reader *reader = NULL;
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate history snapshot body binding", NULL,
+                        NULL, "pouch");
+  rc = lc_pouch_state_recode_input_open(&input, &reader, crypto, io, entry,
+                                        binding, error);
+  if (rc == LC_OK)
+    rc = visit(arg, &input.plain, error);
+  lc_pouch_crypto_reader_close(reader);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
 }
 
 int lc_pouch_state_record_copy_body(const lc_allocator *allocator,

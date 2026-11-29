@@ -408,12 +408,15 @@ static int bench_outbox_fixture_compact(bench_outbox_fixture *fixture,
   if (fixture == NULL || fixture->client == NULL || stats == NULL) {
     return LC_ERR_INVALID;
   }
-  client = (lc_client_handle *)fixture->client;
-  if (!fixture->is_pouch || !client->is_pouch || client->pouch == NULL) {
+  if (!fixture->is_pouch || !((lc_client_handle *)fixture->client)->is_pouch) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "outbox compaction benchmark requires Pouch", NULL,
                         NULL, NULL);
   }
+  rc = lc_client_pin_current((lc_client_handle *)fixture->client, &client,
+                             error);
+  if (rc != LC_OK)
+    return rc;
   memset(stats, 0, sizeof(*stats));
   memset(&options, 0, sizeof(options));
   memset(&result, 0, sizeof(result));
@@ -421,6 +424,7 @@ static int bench_outbox_fixture_compact(bench_outbox_fixture *fixture,
   options.force = 1;
   started = bench_now_seconds();
   rc = lc_pouch_maintenance_run(client->pouch, &options, &result, error);
+  lc_client_handle_release(client);
   stats->seconds = bench_now_seconds() - started;
   stats->candidate_segments = result.candidate_segment_count;
   stats->candidate_bytes = result.candidate_bytes;

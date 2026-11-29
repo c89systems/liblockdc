@@ -3,6 +3,9 @@
 #include "lc_pouch_namespace.h"
 #include "lc_pouch_outbox_store.h"
 #include "lc_pouch_path.h"
+#ifdef LOCKDC_POUCH_CONTAINER
+#include "history_snapshot.h"
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -20,6 +23,10 @@ struct lc_history_consumer_handle {
   lc_client_handle *client;
   char *ns;
   char *consumer_id;
+  lc_history_rescan_fn rescan;
+  void *rescan_context;
+  pthread_mutex_t mutex;
+  uint64_t generation;
   int registered;
 };
 
@@ -27,11 +34,14 @@ typedef enum lc_pouch_history_operation {
   LC_POUCH_HISTORY_REGISTER = 1,
   LC_POUCH_HISTORY_POSITION = 2,
   LC_POUCH_HISTORY_ADVANCE = 3,
-  LC_POUCH_HISTORY_UNREGISTER = 4
+  LC_POUCH_HISTORY_UNREGISTER = 4,
+  LC_POUCH_HISTORY_RESCAN_COMPLETE = 5
 } lc_pouch_history_operation;
 
 typedef struct lc_pouch_history_operation_context {
   lc_history_consumer_handle *consumer;
+  lc_pouch *pouch;
+  int replaced;
   lc_pouch_history_operation operation;
   lc_index_seq requested_acknowledged_index_seq;
   lc_history_consumer_position *out;
@@ -638,15 +648,13 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
   int rc;
 
   context = (lc_pouch_history_operation_context *)opaque;
-  if (context == NULL || context->consumer == NULL ||
-      context->consumer->client == NULL ||
-      context->consumer->client->pouch == NULL) {
+  if (context == NULL || context->consumer == NULL || context->pouch == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch history consumer is unavailable", NULL, NULL,
                         "pouch");
   }
   consumer = context->consumer;
-  pouch = consumer->client->pouch;
+  pouch = context->pouch;
   directory = NULL;
   path = NULL;
   current_index_seq = 0U;
@@ -656,7 +664,9 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
                                        error);
   if (rc == LC_OK && pouch->storage.ops) {
     rc = history_store_open(pouch, consumer->ns,
-                            context->operation == LC_POUCH_HISTORY_REGISTER,
+                            context->operation == LC_POUCH_HISTORY_REGISTER ||
+                                context->operation ==
+                                    LC_POUCH_HISTORY_RESCAN_COMPLETE,
                             &store, error);
     if (rc == LC_OK)
       rc = history_store_read(pouch, &store, consumer->consumer_id, &found,
@@ -677,8 +687,16 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
                       "pouch");
 #endif
   }
-  if (rc == LC_OK && context->operation == LC_POUCH_HISTORY_REGISTER &&
-      !found) {
+  if (rc == LC_OK && !found && context->replaced &&
+      context->operation == LC_POUCH_HISTORY_POSITION)
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "restored Pouch history requires a rescan", NULL,
+                      "pouch_history_rescan_required", "pouch");
+  if (rc == LC_OK &&
+      ((context->operation == LC_POUCH_HISTORY_REGISTER && !found) ||
+       (context->operation == LC_POUCH_HISTORY_RESCAN_COMPLETE &&
+        (!found || context->requested_acknowledged_index_seq >
+                       acknowledged_index_seq)))) {
     acknowledged_index_seq = context->requested_acknowledged_index_seq ==
                                      LC_HISTORY_CONSUMER_START_AT_CURRENT
                                  ? current_index_seq
@@ -722,8 +740,8 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
                         NULL, NULL, "pouch");
     } else if (context->requested_acknowledged_index_seq >
                acknowledged_index_seq) {
-      rc = lc_pouch_compaction_note_history_advanced(consumer->client->pouch,
-                                                     consumer->ns, error);
+      rc =
+          lc_pouch_compaction_note_history_advanced(pouch, consumer->ns, error);
       if (rc == LC_OK) {
         acknowledged_index_seq = context->requested_acknowledged_index_seq;
         rc = history_position_write(pouch, directory, path, &store,
@@ -740,8 +758,8 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
   }
   if (rc == LC_OK && context->operation == LC_POUCH_HISTORY_UNREGISTER) {
     if (found) {
-      rc = lc_pouch_compaction_note_history_advanced(consumer->client->pouch,
-                                                     consumer->ns, error);
+      rc =
+          lc_pouch_compaction_note_history_advanced(pouch, consumer->ns, error);
       if (rc == LC_OK)
         rc = history_position_remove(directory, path, &store,
                                      consumer->consumer_id, error);
@@ -760,15 +778,57 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
   return lc_pouch_outbox_store_close(&store, rc, error);
 }
 
+int lc_history_snapshot_visit(lc_history_snapshot *snapshot,
+                              lc_history_snapshot_visit_fn visit, void *arg,
+                              lc_error *error) {
+  if (!snapshot || !snapshot->visit || !visit)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "history snapshot and visitor are required", NULL, NULL,
+                        "pouch");
+  return snapshot->visit(snapshot, visit, arg, error);
+}
+
+#ifdef LOCKDC_POUCH_CONTAINER
+static int run_rescan(lc_pouch_history_operation_context *context,
+                      lc_error *error) {
+  lc_history_consumer_handle *consumer = context->consumer;
+  lc_history_snapshot *snapshot = NULL;
+  lc_index_seq seq = 0;
+  int rc;
+  lc_error_cleanup(error);
+  rc = ps_history_snapshot_open(context->pouch, consumer->ns, &snapshot, &seq,
+                                error);
+  if (rc == LC_OK)
+    rc = consumer->rescan(consumer->rescan_context, consumer->ns, seq, snapshot,
+                          error);
+  if (rc == LC_OK && error->code != LC_OK)
+    rc = error->code;
+  if (rc != LC_OK && error->code == LC_OK)
+    lc_error_set(error, rc, 0, "Pouch history rescan failed", NULL, NULL,
+                 "pouch");
+  if (rc == LC_OK) {
+    context->operation = LC_POUCH_HISTORY_RESCAN_COMPLETE;
+    context->requested_acknowledged_index_seq = seq;
+    rc = lc_pouch_state_with_namespace_lock(context->pouch, consumer->ns,
+                                            lc_pouch_history_operation_locked,
+                                            context, error);
+  }
+  ps_history_snapshot_close(snapshot);
+  return rc;
+}
+#endif
+
 static int lc_history_consumer_run(lc_history_consumer_handle *consumer,
                                    lc_pouch_history_operation operation,
                                    lc_index_seq acknowledged_index_seq,
                                    lc_history_consumer_position *out,
                                    lc_error *error) {
   lc_pouch_history_operation_context context;
+  lc_client_handle *generation = NULL;
+  lc_error local = {0};
+  int rc;
 
-  if (consumer == NULL || consumer->client == NULL ||
-      consumer->client->pouch == NULL || !consumer->registered) {
+  if (consumer == NULL || consumer->client == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "history consumer is closed or unregistered", NULL,
                         NULL, "pouch");
@@ -776,14 +836,42 @@ static int lc_history_consumer_run(lc_history_consumer_handle *consumer,
   if (out != NULL) {
     memset(out, 0, sizeof(*out));
   }
+  if (pthread_mutex_trylock(&consumer->mutex) != 0)
+    return lc_error_set(error, LC_ERR_PENDING, 0, "history consumer is busy",
+                        NULL, NULL, "pouch");
+  if (!error)
+    error = &local;
   memset(&context, 0, sizeof(context));
   context.consumer = consumer;
   context.operation = operation;
   context.requested_acknowledged_index_seq = acknowledged_index_seq;
   context.out = out;
-  return lc_pouch_state_with_namespace_lock(
-      consumer->client->pouch, consumer->ns, lc_pouch_history_operation_locked,
-      &context, error);
+  if (!consumer->registered)
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "history consumer is unregistered", NULL, NULL, "pouch");
+  else
+    rc = lc_client_pin_current(consumer->client, &generation, error);
+  if (rc == LC_OK) {
+    context.pouch = generation->pouch;
+    context.replaced = consumer->generation &&
+                       consumer->generation != generation->pouch_generation;
+    if (context.replaced && operation == LC_POUCH_HISTORY_ADVANCE)
+      context.operation = LC_POUCH_HISTORY_POSITION;
+    rc = lc_pouch_state_with_namespace_lock(context.pouch, consumer->ns,
+                                            lc_pouch_history_operation_locked,
+                                            &context, error);
+#ifdef LOCKDC_POUCH_CONTAINER
+    if (rc != LC_OK && consumer->rescan && error->server_code &&
+        !strcmp(error->server_code, "pouch_history_rescan_required"))
+      rc = run_rescan(&context, error);
+#endif
+    if (rc == LC_OK)
+      consumer->generation = generation->pouch_generation;
+  }
+  lc_client_handle_release(generation);
+  pthread_mutex_unlock(&consumer->mutex);
+  lc_error_cleanup(&local);
+  return rc;
 }
 
 static int
@@ -834,6 +922,7 @@ static void lc_history_consumer_close_method(lc_history_consumer *self) {
   }
   lc_free_with_allocator(&allocator, consumer->ns);
   lc_free_with_allocator(&allocator, consumer->consumer_id);
+  pthread_mutex_destroy(&consumer->mutex);
   lc_free_with_allocator(&allocator, consumer);
   if (client != NULL) {
     lc_client_handle_release(client);
@@ -863,8 +952,9 @@ int lc_client_new_history_consumer_method(
                       NULL, NULL, NULL);
 }
 
-int lc_pouch_client_new_history_consumer_method(
+int lc_client_new_history_consumer_with_rescan_method(
     lc_client *self, const lc_history_consumer_config *config,
+    lc_history_rescan_fn rescan, void *rescan_context,
     lc_history_consumer **out, lc_error *error) {
   lc_client_handle *client;
   lc_history_consumer_handle *consumer;
@@ -881,7 +971,7 @@ int lc_pouch_client_new_history_consumer_method(
   }
   *out = NULL;
   client = (lc_client_handle *)self;
-  if (!client->is_pouch || client->pouch == NULL) {
+  if (!client->is_pouch || (!client->pouch && !client->pouch_follow)) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "history consumer requires an open Pouch client", NULL,
                         NULL, "pouch");
@@ -894,6 +984,8 @@ int lc_pouch_client_new_history_consumer_method(
                         NULL);
   }
   consumer->client = client;
+  consumer->rescan = rescan;
+  consumer->rescan_context = rescan_context;
   consumer->ns = lc_client_strdup(client, config->ns);
   consumer->consumer_id = lc_client_strdup(client, config->consumer_id);
   if (consumer->ns == NULL || consumer->consumer_id == NULL) {
@@ -903,6 +995,14 @@ int lc_pouch_client_new_history_consumer_method(
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to copy history consumer identity", NULL, NULL,
                         NULL);
+  }
+  if (pthread_mutex_init(&consumer->mutex, NULL) != 0) {
+    lc_client_free(client, consumer->ns);
+    lc_client_free(client, consumer->consumer_id);
+    lc_client_free(client, consumer);
+    return lc_error_set(error, LC_ERR_TRANSPORT, 0,
+                        "cannot initialize history consumer", NULL, NULL,
+                        "pouch");
   }
   consumer->registered = 1;
   consumer->pub.position = lc_history_consumer_position_method;
@@ -921,4 +1021,11 @@ int lc_pouch_client_new_history_consumer_method(
   }
   *out = &consumer->pub;
   return LC_OK;
+}
+
+int lc_pouch_client_new_history_consumer_method(
+    lc_client *self, const lc_history_consumer_config *config,
+    lc_history_consumer **out, lc_error *error) {
+  return lc_client_new_history_consumer_with_rescan_method(self, config, NULL,
+                                                           NULL, out, error);
 }

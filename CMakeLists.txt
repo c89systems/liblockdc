@@ -566,6 +566,7 @@ set(lc_sources
     src/lc_attachment_api.c
     src/lc_client_api.c
     src/lc_client_management_api.c
+    src/lc_pouch_follow.c
     src/lc_collection_order.c
     src/lc_collection_scratch.c
     src/lc_collection_json.c
@@ -661,6 +662,7 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
         coordination.c readiness.c crc.c migration_state.c migration_collection.c
         migration.c migration_inventory.c backup_archive.c backup_cut.c
         backup_state.c backup_view.c backup_root.c backup_collection.c backup.c
+        history_snapshot.c
     )
     list(TRANSFORM lc_pouch_container_sources PREPEND "${lc_pouch_container_dir}/")
     list(APPEND lc_sources ${lc_pouch_container_sources})

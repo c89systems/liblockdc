@@ -29,6 +29,8 @@ int lc_xa_store_open(lc_client *client, lc_xa_store **out, lc_error *error) {
   lc_xa_store *store;
   if (out != NULL)
     *out = NULL;
+  if (handle && handle->pouch_follow)
+    return client->open_xa_store(client, out, error);
   if (handle == NULL || out == NULL || !handle->is_pouch)
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "XA journal requires a local Pouch client and output",

@@ -1823,8 +1823,9 @@ static int lc_consumer_worker_run_pouch(lc_consumer_worker_state *worker,
     if (rc == LC_OK && message != NULL) {
       lc_error_cleanup(&delivery_error);
       lc_error_init(&delivery_error);
-      rc = lc_consumer_process_pouch_message(worker, (lc_client_handle *)client,
-                                             message, &delivery_error);
+      rc = lc_consumer_process_pouch_message(
+          worker, ((lc_message_handle *)message)->client, message,
+          &delivery_error);
       if (rc == LC_OK && delivery_error.code == LC_OK) {
         lc_consumer_log_subscribe_event(service, &worker->config,
                                         "queue.subscribe.complete");
@@ -1835,6 +1836,9 @@ static int lc_consumer_worker_run_pouch(lc_consumer_worker_state *worker,
       lc_consumer_log_subscribe_error(service, &worker->config,
                                       &delivery_error);
       lc_consumer_invoke_stop(&worker->config, attempt, &delivery_error);
+      if (delivery_error.server_code &&
+          !strcmp(delivery_error.server_code, "pouch_root_replaced"))
+        continue;
       if (lc_consumer_report_delivery_failure(
               service, &worker->config, &delivery_error, error) != LC_OK) {
         lc_consumer_set_fatal_error(service, error->code, error,
@@ -1845,6 +1849,9 @@ static int lc_consumer_worker_run_pouch(lc_consumer_worker_state *worker,
     }
     lc_consumer_log_subscribe_error(service, &worker->config, error);
     lc_consumer_invoke_stop(&worker->config, attempt, error);
+    if (error->server_code &&
+        !strcmp(error->server_code, "pouch_root_replaced"))
+      continue;
     if (lc_consumer_handle_failure(service, &worker->config, &failures, error,
                                    error) != LC_OK) {
       lc_consumer_set_fatal_error(service, error->code, error,

@@ -484,6 +484,7 @@ int bench_collections(long entries) {
           (uint64_t)((read_entries - 1L) / 64L + 1L), body_bytes, &error);
   }
   if (rc == LC_OK && limit != 0UL) {
+    lc_client_handle *generation = NULL;
     lc_pouch_maintenance_options options = {0};
     lc_pouch_maintenance_result maintained = {0};
     lc_collection_info info;
@@ -492,8 +493,11 @@ int bench_collections(long entries) {
     options.ns = "bench";
     cpu = collection_cpu();
     start = collection_now();
-    rc = lc_pouch_maintenance_run(((lc_client_handle *)client)->pouch, &options,
-                                  &maintained, &error);
+    rc = lc_client_pin_current((lc_client_handle *)client, &generation, &error);
+    if (rc == LC_OK)
+      rc = lc_pouch_maintenance_run(generation->pouch, &options, &maintained,
+                                    &error);
+    lc_client_handle_release(generation);
     seconds = collection_now() - start;
     cpu = collection_cpu() - cpu;
     if (rc == LC_OK)

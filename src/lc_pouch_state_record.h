@@ -196,6 +196,12 @@ int lc_pouch_state_record_backup_body(const lc_allocator *, lc_pouch_crypto *,
                                       const char *ns, lc_pouch_record_io,
                                       const lc_pouch_state_entry *, lc_sink *,
                                       lc_error *);
+typedef int (*lc_pouch_state_body_visit_fn)(void *, lc_source *, lc_error *);
+int lc_pouch_state_record_visit_body(const lc_allocator *, lc_pouch_crypto *,
+                                     const char *ns, lc_pouch_record_io,
+                                     const lc_pouch_state_entry *,
+                                     lc_pouch_state_body_visit_fn, void *,
+                                     lc_error *);
 int lc_pouch_state_record_copy_body(const lc_allocator *,
                                     lc_pouch_crypto *source,
                                     lc_pouch_crypto *target, const char *ns,

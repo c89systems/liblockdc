@@ -317,6 +317,20 @@ int lc_client_new_history_consumer(lc_client *client,
   return client->new_history_consumer(client, config, out, error);
 }
 
+int lc_client_new_history_consumer_with_rescan(
+    lc_client *client, const lc_history_consumer_config *config,
+    lc_history_rescan_fn rescan, void *context, lc_history_consumer **out,
+    lc_error *error) {
+  if (out)
+    *out = NULL;
+  if (!client || !client->new_history_consumer_with_rescan)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "history rescan requires a supporting client", NULL,
+                        NULL, NULL);
+  return client->new_history_consumer_with_rescan(client, config, rescan,
+                                                  context, out, error);
+}
+
 int lc_outbox_append(lc_outbox *outbox, const lc_outbox_entry *entry,
                      lc_source *payload, lc_outbox_transaction **out_txn,
                      lc_outbox_receipt *receipt, lc_error *error) {

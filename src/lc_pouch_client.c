@@ -16749,15 +16749,24 @@ static int lc_pouch_client_subscribe_common(lc_client *self,
     lc_message_handle *handle;
     lc_nack_req nack_req;
     lc_error nack_error;
+    lc_error detail = {0};
+    lc_error *pull_error = error ? error : &detail;
     int terminal;
     int handler_rc;
 
     message = NULL;
     terminal = 0;
-    rc = with_state
-             ? lc_pouch_client_dequeue_with_state_method(self, &page_req,
-                                                         &message, error)
-             : lc_pouch_client_dequeue_method(self, &page_req, &message, error);
+    for (;;) {
+      rc = with_state
+               ? self->dequeue_with_state(self, &page_req, &message, pull_error)
+               : self->dequeue(self, &page_req, &message, pull_error);
+      if (rc == LC_OK || !((lc_client_handle *)self)->pouch_follow ||
+          !pull_error->server_code ||
+          strcmp(pull_error->server_code, "pouch_root_replaced") != 0)
+        break;
+      lc_error_cleanup(pull_error);
+    }
+    lc_error_cleanup(&detail);
     if (rc != LC_OK || message == NULL) {
       break;
     }
@@ -16911,9 +16920,16 @@ static int lc_pouch_client_watch_queue_method_impl(
   rc = LC_OK;
   while (rc == LC_OK) {
     int changed;
+    int closing;
     lc_client_handle *client = (lc_client_handle *)self;
-    uint32_t observed = lc_pouch_queue_watch_observe(client->pouch);
+    uint32_t observed;
 
+    pthread_mutex_lock(&client->lifecycle_mutex);
+    closing = client->close_requested;
+    pthread_mutex_unlock(&client->lifecycle_mutex);
+    if (closing)
+      break;
+    observed = lc_pouch_queue_watch_observe(client->pouch);
     memset(&stats, 0, sizeof(stats));
     rc = lc_pouch_client_queue_stats_method(self, &stats_req, &stats, error);
     if (rc == LC_ERR_PENDING &&

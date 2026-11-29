@@ -261,8 +261,10 @@ See [storage and recovery](docs/pouch-storage.md),
 The C client exposes `pouch_backup()` and `pouch_restore()`. Backup captures
 one consistent root checkpoint and streams a compact archive while writers can
 continue. Restore builds a private candidate, verifies it, and switches the
-root pathname atomically. Close old receivers and reopen at the same endpoint
-after a successful restore.
+root pathname atomically. Connected C clients follow the restored root through
+their existing `lc_client` handles. Managed consumers and outbox dispatchers
+resume on the restored data. Leases and delivery claims acquired before the
+cutover remain fenced.
 
 ```sh
 cmake --build --preset debug --target lc_example_pouch_archive

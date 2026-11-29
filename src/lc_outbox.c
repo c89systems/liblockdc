@@ -385,6 +385,7 @@ LONEJSON_MAP_DEFINE(lc_outbox_command_record_map, lc_outbox_command_record,
 struct lc_outbox_handle {
   lc_outbox pub;
   lc_client_handle *client;
+  lc_client_handle *session;
   lc_client_handle *dispatcher_client;
   char *ns;
   char *owner;
@@ -449,6 +450,7 @@ struct lc_outbox_handle {
   int startup_dead_letter_replay_pending;
   int startup_dead_letter_replay_flushed;
   int closed;
+  int retired;
   int close_requested;
   size_t ref_count;
   lc_outbox_dispatcher_handle *dispatcher;
@@ -491,6 +493,12 @@ static int lc_outbox_dispatcher_wait_impl(lc_outbox_dispatcher *self,
                                           int include_worker);
 static void
 lc_outbox_dispatcher_destroy(lc_outbox_dispatcher_handle *dispatcher);
+static lc_outbox_handle *lc_outbox_dispatcher_follow(lc_outbox_handle *outbox);
+static void lc_outbox_request_close(lc_outbox_handle *outbox);
+
+static lc_client_handle *lc_outbox_registry(lc_outbox_handle *outbox) {
+  return outbox->session ? outbox->session : outbox->client;
+}
 
 static void
 lc_outbox_replace_attached_dispatcher(lc_outbox_handle *outbox,
@@ -550,7 +558,7 @@ static void lc_outbox_publish_committed_outbox(lc_outbox_handle *outbox,
   /* Attachment replacement can release the old shell's last reference. Take
    * a shell reference while the client lifecycle mutex still protects the
    * attachment pointer, then inspect its state under its own mutex. */
-  pthread_mutex_lock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_lock(&lc_outbox_registry(outbox)->lifecycle_mutex);
   dispatcher = outbox->attached_dispatcher;
   if (dispatcher != NULL) {
     pthread_mutex_lock(&dispatcher->lifecycle_mutex);
@@ -561,7 +569,7 @@ static void lc_outbox_publish_committed_outbox(lc_outbox_handle *outbox,
     }
     pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
   }
-  pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_unlock(&lc_outbox_registry(outbox)->lifecycle_mutex);
   if (core != NULL) {
     (void)lc_outbox_notify(core, key, 1);
     lc_outbox_release(core);
@@ -571,11 +579,15 @@ static void lc_outbox_publish_committed_outbox(lc_outbox_handle *outbox,
 }
 void lc_outbox_pouch_notify(lc_client *self, const char *ns, const char *key) {
   lc_client_handle *client = (lc_client_handle *)self;
+  lc_client_handle *parent;
   lc_outbox_dispatcher_handle *dispatcher;
   lc_outbox_handle *core = NULL;
   if (client == NULL || ns == NULL || key == NULL ||
       !lc_outbox_is_outbox_key(key))
     return;
+  parent = lc_client_pouch_parent(client);
+  if (parent)
+    client = parent;
   /* A root-client recovery uses the same compatible dispatcher and bounded
    * notification path as a producer. Never create a dispatcher from replay. */
   pthread_mutex_lock(&client->lifecycle_mutex);
@@ -596,6 +608,7 @@ void lc_outbox_pouch_notify(lc_client *self, const char *ns, const char *key) {
     (void)lc_outbox_notify(core, key, 1);
     lc_outbox_release(core);
   }
+  lc_client_handle_release(parent);
 }
 
 static int lc_outbox_dispatcher_cancel_check(void *context) {
@@ -5368,10 +5381,18 @@ static void *lc_outbox_dispatcher_main(void *context) {
           lc_outbox_retention_is_due_locked(outbox, now))
         break;
       due = lc_outbox_next_dispatch_deadline_locked(outbox);
-      if (due > 0) {
+      if (outbox->session || due > 0) {
         struct timespec deadline;
         deadline.tv_sec = due;
         deadline.tv_nsec = 0L;
+        if (outbox->session) {
+          (void)clock_gettime(CLOCK_REALTIME, &deadline);
+          lc_outbox_timespec_add_milliseconds_saturating(&deadline, 250L);
+          if (due > 0 && due <= deadline.tv_sec) {
+            deadline.tv_sec = due;
+            deadline.tv_nsec = 0L;
+          }
+        }
         if (pthread_cond_timedwait(&outbox->dispatcher_cond,
                                    &outbox->notification_mutex,
                                    &deadline) == ETIMEDOUT) {
@@ -5379,6 +5400,8 @@ static void *lc_outbox_dispatcher_main(void *context) {
           if (now > 0)
             lc_outbox_promote_due_retries_locked(outbox, now);
         }
+        if (outbox->session)
+          break;
       } else {
 #ifdef LOCKDC_TEST_BUILD
         if (lc_outbox_test_before_dispatcher_wait_hook != NULL) {
@@ -5393,6 +5416,20 @@ static void *lc_outbox_dispatcher_main(void *context) {
     if (outbox->closed) {
       pthread_mutex_unlock(&outbox->notification_mutex);
       break;
+    }
+    if (outbox->session) {
+      lc_outbox_handle *next;
+      pthread_mutex_unlock(&outbox->notification_mutex);
+      next = lc_outbox_dispatcher_follow(outbox);
+      if (next != outbox) {
+        outbox = next;
+        continue;
+      }
+      pthread_mutex_lock(&outbox->notification_mutex);
+      if (outbox->closed) {
+        pthread_mutex_unlock(&outbox->notification_mutex);
+        break;
+      }
     }
     selected_now = (lc_unix_seconds)time(NULL);
     reconcile = lc_outbox_recovery_is_due_locked(outbox, selected_now);
@@ -5701,9 +5738,11 @@ static int lc_outbox_wait_for_ready(lc_outbox_handle *outbox, long timeout_ms,
       }
     }
     if (outbox->closed) {
+      const char *reason = outbox->retired ? "pouch_outbox_rotated" : NULL;
       pthread_mutex_unlock(&outbox->notification_mutex);
       return lc_error_set(error, LC_ERR_INVALID, 0L,
-                          "outbox dispatcher is stopped", NULL, NULL, NULL);
+                          "outbox dispatcher stopped waiting", NULL, reason,
+                          NULL);
     }
     if (outbox->notification_count > 0U) {
       key = outbox->notifications[0];
@@ -8889,6 +8928,7 @@ static int lc_outbox_export_dead_letters_method(
 }
 static void lc_outbox_destroy(lc_outbox_handle *outbox) {
   lc_client_handle *client;
+  lc_client_handle *session = outbox->session;
   size_t i;
   client = outbox->client;
   for (i = 0U; i < outbox->notification_count; ++i)
@@ -8919,8 +8959,11 @@ static void lc_outbox_destroy(lc_outbox_handle *outbox) {
   if (outbox->dispatcher_client != NULL) {
     lc_client_handle_release(outbox->dispatcher_client);
   }
+  if (session && outbox->dispatcher)
+    lc_outbox_dispatcher_close_method(&outbox->dispatcher->pub);
   lc_client_free(client, outbox);
   lc_client_handle_release(client);
+  lc_client_handle_release(session);
 }
 
 static void lc_outbox_retain(lc_outbox_handle *outbox) {
@@ -8981,10 +9024,10 @@ static void lc_outbox_close_method(lc_outbox *self) {
 
   if (outbox == NULL)
     return;
-  pthread_mutex_lock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_lock(&lc_outbox_registry(outbox)->lifecycle_mutex);
   attached_dispatcher = outbox->attached_dispatcher;
   outbox->attached_dispatcher = NULL;
-  pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_unlock(&lc_outbox_registry(outbox)->lifecycle_mutex);
   if (attached_dispatcher != NULL)
     lc_outbox_dispatcher_close_method(&attached_dispatcher->pub);
   if (!outbox->notification_mutex_initialized) {
@@ -9007,16 +9050,14 @@ static void lc_outbox_close_method(lc_outbox *self) {
   lc_outbox_release(outbox);
 }
 
-static int lc_outbox_new(lc_client *self, const lc_outbox_config *config,
-                         int start_dispatcher, lc_outbox **out,
-                         lc_error *error) {
+static int lc_outbox_new(lc_client *self, lc_client_handle *session,
+                         const lc_outbox_config *config, int prepare_dispatcher,
+                         lc_outbox **out, lc_error *error) {
   lc_client_handle *client;
   lc_outbox_handle *outbox;
   lc_unix_seconds configured_claim_deadline;
   lc_unix_seconds periodic_deadline;
-  pthread_attr_t dispatcher_attributes;
   time_t now;
-  int attribute_rc;
   int rc;
   if (out != NULL)
     *out = NULL;
@@ -9042,6 +9083,8 @@ static int lc_outbox_new(lc_client *self, const lc_outbox_config *config,
                         NULL, NULL, NULL);
   }
   outbox->client = client;
+  outbox->session = session;
+  lc_client_handle_retain(session);
   outbox->ns = lc_client_strdup(client, config->ns);
   outbox->owner =
       lc_client_strdup(client, config->owner != NULL && config->owner[0] != '\0'
@@ -9227,7 +9270,7 @@ static int lc_outbox_new(lc_client *self, const lc_outbox_config *config,
   outbox->pub.get_or_start_dispatcher =
       lc_outbox_get_or_start_dispatcher_method;
   outbox->pub.close = lc_outbox_close_method;
-  if (!start_dispatcher) {
+  if (!prepare_dispatcher) {
     *out = &outbox->pub;
     return LC_OK;
   }
@@ -9284,6 +9327,13 @@ static int lc_outbox_new(lc_client *self, const lc_outbox_config *config,
    * or explicit reconcile() starts it after the dispatcher is fully attached
    * to the host's client lifecycle. */
   outbox->recovery_claims_pending = 1;
+  *out = &outbox->pub;
+  return LC_OK;
+}
+
+static int lc_outbox_start_thread(lc_outbox_handle *outbox, lc_error *error) {
+  pthread_attr_t dispatcher_attributes;
+  int attribute_rc;
   attribute_rc = pthread_attr_init(&dispatcher_attributes);
   if (attribute_rc == 0) {
     attribute_rc = pthread_attr_setdetachstate(&dispatcher_attributes,
@@ -9292,30 +9342,43 @@ static int lc_outbox_new(lc_client *self, const lc_outbox_config *config,
       (void)pthread_attr_destroy(&dispatcher_attributes);
   }
   if (attribute_rc != 0) {
-    lc_outbox_close_method(&outbox->pub);
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to configure outbox dispatcher thread", NULL,
                         NULL, NULL);
   }
   /* The detached thread retains the core through its last instruction. */
   lc_outbox_retain(outbox);
+  pthread_mutex_lock(&outbox->notification_mutex);
   if (pthread_create(&outbox->dispatcher_thread, &dispatcher_attributes,
                      lc_outbox_dispatcher_main, outbox) != 0) {
+    pthread_mutex_unlock(&outbox->notification_mutex);
     (void)pthread_attr_destroy(&dispatcher_attributes);
     lc_outbox_release(outbox);
-    lc_outbox_close_method(&outbox->pub);
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to start outbox dispatcher", NULL, NULL, NULL);
   }
   (void)pthread_attr_destroy(&dispatcher_attributes);
   outbox->dispatcher_started = 1;
-  *out = &outbox->pub;
+  pthread_mutex_unlock(&outbox->notification_mutex);
   return LC_OK;
 }
 
 int lc_client_new_outbox_method(lc_client *self, const lc_outbox_config *config,
                                 lc_outbox **out, lc_error *error) {
-  return lc_outbox_new(self, config, 0, out, error);
+  lc_client_handle *client = (lc_client_handle *)self;
+  lc_client_handle *current = NULL;
+  int rc;
+  if (out)
+    *out = NULL;
+  if (!client || !client->pouch_follow)
+    return lc_outbox_new(self, NULL, config, 0, out, error);
+  lc_client_handle_retain(client);
+  rc = lc_client_pin_open(client, &current, error);
+  if (rc == LC_OK)
+    rc = lc_outbox_new(&current->pub, client, config, 0, out, error);
+  lc_client_handle_release(current);
+  lc_client_handle_release(client);
+  return rc;
 }
 
 /* Receiver calls must retain the core while they run: stop/wait can detach the
@@ -9358,35 +9421,72 @@ lc_outbox_dispatcher_acquire_core(lc_outbox_dispatcher_handle *dispatcher,
   return LC_OK;
 }
 
+static int lc_outbox_dispatcher_pull(lc_outbox_dispatcher *self,
+                                     long timeout_ms, int with_state,
+                                     lc_outbox_job **out, lc_error *error) {
+  lc_outbox_dispatcher_handle *dispatcher = (lc_outbox_dispatcher_handle *)self;
+  lc_outbox_handle *core;
+  lc_error detail = {0};
+  struct timespec deadline;
+  struct timespec now;
+  long wait_ms = timeout_ms;
+  int rc;
+
+  if (out)
+    *out = NULL;
+  if (timeout_ms > 0L) {
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+      return lc_error_set(error, LC_ERR_PROTOCOL, errno,
+                          "failed to construct dispatcher deadline", NULL, NULL,
+                          NULL);
+    lc_outbox_timespec_add_milliseconds_saturating(&deadline, timeout_ms);
+  }
+  if (!error)
+    error = &detail;
+  lc_outbox_dispatcher_retain(dispatcher);
+  for (;;) {
+    rc = lc_outbox_dispatcher_acquire_core(dispatcher, 1, &core, error);
+    if (rc != LC_OK)
+      break;
+    rc = lc_outbox_next_method(&core->pub, wait_ms, with_state, out, error);
+    lc_outbox_release(core);
+    if (rc == LC_OK || !error->server_code ||
+        strcmp(error->server_code, "pouch_outbox_rotated") != 0)
+      break;
+    lc_error_cleanup(error);
+    if (timeout_ms > 0L) {
+      double remaining;
+      if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        rc = lc_error_set(error, LC_ERR_PROTOCOL, errno,
+                          "failed to read dispatcher deadline clock", NULL,
+                          NULL, NULL);
+        break;
+      }
+      remaining = difftime(deadline.tv_sec, now.tv_sec) * 1000.0 +
+                  (double)(deadline.tv_nsec - now.tv_nsec) / 1000000.0;
+      if (remaining <= 0.0) {
+        rc = LC_OK;
+        break;
+      }
+      wait_ms = remaining >= (double)timeout_ms ? timeout_ms : (long)remaining;
+    }
+  }
+  lc_outbox_dispatcher_close_method(self);
+  lc_error_cleanup(&detail);
+  return rc;
+}
+
 static int lc_outbox_dispatcher_next_method(lc_outbox_dispatcher *self,
                                             long timeout_ms,
                                             lc_outbox_job **out,
                                             lc_error *error) {
-  lc_outbox_dispatcher_handle *dispatcher = (lc_outbox_dispatcher_handle *)self;
-  lc_outbox_handle *core;
-  int rc;
-
-  rc = lc_outbox_dispatcher_acquire_core(dispatcher, 1, &core, error);
-  if (rc != LC_OK)
-    return rc;
-  rc = lc_outbox_next_method(&core->pub, timeout_ms, 0, out, error);
-  lc_outbox_release(core);
-  return rc;
+  return lc_outbox_dispatcher_pull(self, timeout_ms, 0, out, error);
 }
 
 static int lc_outbox_dispatcher_next_with_state_method(
     lc_outbox_dispatcher *self, long timeout_ms, lc_outbox_job **out,
     lc_error *error) {
-  lc_outbox_dispatcher_handle *dispatcher = (lc_outbox_dispatcher_handle *)self;
-  lc_outbox_handle *core;
-  int rc;
-
-  rc = lc_outbox_dispatcher_acquire_core(dispatcher, 1, &core, error);
-  if (rc != LC_OK)
-    return rc;
-  rc = lc_outbox_next_method(&core->pub, timeout_ms, 1, out, error);
-  lc_outbox_release(core);
-  return rc;
+  return lc_outbox_dispatcher_pull(self, timeout_ms, 1, out, error);
 }
 
 static int lc_outbox_dispatcher_notify_outbox_key_method(
@@ -9735,6 +9835,7 @@ void lc_outbox_dispatchers_stop_for_client(lc_client_handle *client) {
   lc_outbox_dispatcher_handle *dispatcher;
   lc_outbox_handle *core;
   int worker_finished;
+  int can_wait;
 
   if (client == NULL || !client->lifecycle_mutex_initialized)
     return;
@@ -9762,6 +9863,10 @@ void lc_outbox_dispatchers_stop_for_client(lc_client_handle *client) {
     pthread_mutex_unlock(&client->lifecycle_mutex);
     if (dispatcher == NULL)
       return;
+    can_wait = worker_finished || core == NULL ||
+               (!pthread_equal(core->dispatcher_thread, pthread_self()) &&
+                !lc_pouch_state_namespace_lock_held_by_current_thread(
+                    core->client->pouch));
     if (core != NULL) {
       lc_outbox_request_close(core);
       lc_outbox_release(core);
@@ -9771,18 +9876,119 @@ void lc_outbox_dispatchers_stop_for_client(lc_client_handle *client) {
      * embedding runtime. A Pouch source/visitor callback can hold a namespace
      * lock that recovery is waiting for; joining from that callback would form
      * a cycle. The exiting worker completes that deferred close instead. */
-    if (worker_finished || client->pouch == NULL ||
-        !lc_pouch_state_namespace_lock_held_by_current_thread(client->pouch)) {
+    if (can_wait) {
       (void)lc_outbox_dispatcher_wait_method(&dispatcher->pub, -1L, NULL);
     }
     lc_outbox_dispatcher_close_method(&dispatcher->pub);
   }
 }
 
+static void lc_outbox_copy_config(lc_outbox_handle *outbox,
+                                  lc_outbox_config *config) {
+  lc_outbox_config_init(config);
+  config->ns = outbox->ns;
+  config->owner = outbox->owner;
+  config->transaction_ttl_seconds = outbox->transaction_ttl_seconds;
+  config->claim_ttl_seconds = outbox->claim_ttl_seconds;
+  config->max_attempts = outbox->max_attempts;
+  config->notification_capacity = outbox->notification_capacity;
+  config->retry_initial_delay_seconds = outbox->retry_initial_delay_seconds;
+  config->retry_max_delay_seconds = outbox->retry_max_delay_seconds;
+  config->host_retry_delay_max_seconds = outbox->host_retry_delay_max_seconds;
+  config->recovery_interval_seconds = outbox->recovery_interval_seconds;
+  config->shutdown_timeout_ms = outbox->shutdown_timeout_ms;
+  config->replay_dead_letters_on_startup =
+      outbox->replay_dead_letters_on_startup;
+  /* Retention is a local Pouch policy. Zero retains the documented implicit
+   * defaults while allowing a remote dispatcher to start normally. */
+  if (outbox->client->is_pouch) {
+    config->dead_letter_retention_seconds =
+        outbox->dead_letter_retention_seconds;
+    config->dead_letter_max_count = outbox->dead_letter_max_count;
+    config->dead_letter_max_bytes = outbox->dead_letter_max_bytes;
+    config->completed_retention_seconds =
+        outbox->retention_seconds[LC_POUCH_RETENTION_COMPLETED];
+    config->completed_max_count =
+        outbox->retention_max_count[LC_POUCH_RETENTION_COMPLETED];
+    config->inbox_retention_seconds =
+        outbox->retention_seconds[LC_POUCH_RETENTION_INBOX];
+    config->inbox_max_count =
+        outbox->retention_max_count[LC_POUCH_RETENTION_INBOX];
+    config->command_retention_seconds =
+        outbox->retention_seconds[LC_POUCH_RETENTION_COMMAND];
+    config->command_max_count =
+        outbox->retention_max_count[LC_POUCH_RETENTION_COMMAND];
+  }
+}
+
+/* The worker switches cores between maintenance passes. A claim or operation
+ * that already retained the old core keeps its original storage authority. */
+static lc_outbox_handle *lc_outbox_dispatcher_follow(lc_outbox_handle *outbox) {
+  lc_outbox_dispatcher_handle *dispatcher = outbox->dispatcher;
+  lc_client_handle *current = NULL;
+  lc_outbox_config config;
+  lc_outbox *prepared = NULL;
+  lc_outbox_handle *next;
+  lc_error error = {0};
+  int rc;
+
+  rc = lc_client_pin_open(outbox->session, &current, &error);
+  if (rc == LC_OK && current != outbox->client) {
+    lc_outbox_copy_config(outbox, &config);
+    rc = lc_outbox_new(&current->pub, outbox->session, &config, 1, &prepared,
+                       &error);
+  }
+  lc_client_handle_release(current);
+  if (rc != LC_OK)
+    lc_outbox_record_error(outbox, &error);
+  lc_error_cleanup(&error);
+  if (!prepared)
+    return outbox;
+
+  next = (lc_outbox_handle *)prepared;
+  pthread_mutex_lock(&dispatcher->lifecycle_mutex);
+  if (dispatcher->stopping) {
+    pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
+    lc_outbox_close(prepared);
+    return outbox;
+  }
+  next->dispatcher = dispatcher;
+  next->dispatcher_started = 1;
+  next->dispatcher_thread = pthread_self();
+  lc_outbox_dispatcher_retain_locked(dispatcher);
+  lc_outbox_retain(next);
+  next->recovery_needed = 1;
+  next->recovery_immediate = 1;
+  pthread_mutex_lock(&outbox->notification_mutex);
+  next->direct_notifications = outbox->direct_notifications;
+  next->notification_overflows = outbox->notification_overflows;
+  next->recovery_queries = outbox->recovery_queries;
+  next->recovered_claims = outbox->recovered_claims;
+  next->claim_losses = outbox->claim_losses;
+  next->payload_open_failures = outbox->payload_open_failures;
+  next->dead_letter_reclaims = outbox->dead_letter_reclaims;
+  next->dead_letter_reclaim_failures = outbox->dead_letter_reclaim_failures;
+  next->terminal_reclaims = outbox->terminal_reclaims;
+  next->terminal_reclaim_failures = outbox->terminal_reclaim_failures;
+  next->startup_dead_letter_replay_pending =
+      outbox->startup_dead_letter_replay_pending;
+  outbox->retired = 1;
+  pthread_mutex_unlock(&outbox->notification_mutex);
+  dispatcher->core = next;
+  pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
+
+  lc_outbox_request_close(outbox);
+  lc_outbox_release(outbox); /* Former dispatcher-owner reference. */
+  lc_outbox_release(outbox); /* Transferred worker reference. */
+  return next;
+}
+
 static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
                                                     lc_outbox_dispatcher **out,
                                                     lc_error *error) {
   lc_outbox_handle *outbox = (lc_outbox_handle *)self;
+  lc_client_handle *registry;
+  lc_client_handle *current = NULL;
   lc_outbox_dispatcher_handle *dispatcher;
   lc_outbox_config config;
   lc_outbox *core;
@@ -9795,9 +10001,10 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
                         "outbox and dispatcher output are required", NULL, NULL,
                         NULL);
   *out = NULL;
-  pthread_mutex_lock(&outbox->client->lifecycle_mutex);
-  if (outbox->client->close_requested) {
-    pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  registry = lc_outbox_registry(outbox);
+  pthread_mutex_lock(&registry->lifecycle_mutex);
+  if (registry->close_requested) {
+    pthread_mutex_unlock(&registry->lifecycle_mutex);
     return lc_error_set(error, LC_ERR_INVALID, 0L, "client is closed", NULL,
                         NULL, NULL);
   }
@@ -9807,19 +10014,19 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
     if (!dispatcher->stopping && dispatcher->core != NULL) {
       lc_outbox_dispatcher_retain_locked(dispatcher);
       pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
-      pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+      pthread_mutex_unlock(&registry->lifecycle_mutex);
       *out = &dispatcher->pub;
       return LC_OK;
     }
     pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
   }
-  dispatcher = outbox->client->outbox_dispatchers;
+  dispatcher = registry->outbox_dispatchers;
   while (dispatcher != NULL) {
     pthread_mutex_lock(&dispatcher->lifecycle_mutex);
     if (lc_outbox_dispatcher_configuration_matches(outbox, dispatcher)) {
       if (dispatcher->stopping) {
         pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
-        pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+        pthread_mutex_unlock(&registry->lifecycle_mutex);
         return lc_error_set(error, LC_ERR_INVALID, 0L,
                             "outbox dispatcher is stopping", NULL, NULL, NULL);
       }
@@ -9828,50 +10035,21 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
         lc_outbox_dispatcher_retain_locked(dispatcher);
       lc_outbox_replace_attached_dispatcher(outbox, dispatcher);
       pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
-      pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+      pthread_mutex_unlock(&registry->lifecycle_mutex);
       *out = &dispatcher->pub;
       return LC_OK;
     }
     pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
     dispatcher = dispatcher->registry_next;
   }
-  pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
-  lc_outbox_config_init(&config);
-  config.ns = outbox->ns;
-  config.owner = outbox->owner;
-  config.transaction_ttl_seconds = outbox->transaction_ttl_seconds;
-  config.claim_ttl_seconds = outbox->claim_ttl_seconds;
-  config.max_attempts = outbox->max_attempts;
-  config.notification_capacity = outbox->notification_capacity;
-  config.retry_initial_delay_seconds = outbox->retry_initial_delay_seconds;
-  config.retry_max_delay_seconds = outbox->retry_max_delay_seconds;
-  config.host_retry_delay_max_seconds = outbox->host_retry_delay_max_seconds;
-  config.recovery_interval_seconds = outbox->recovery_interval_seconds;
-  config.shutdown_timeout_ms = outbox->shutdown_timeout_ms;
-  config.replay_dead_letters_on_startup =
-      outbox->replay_dead_letters_on_startup;
-  /* Retention is a local Pouch policy. Zero retains the documented implicit
-   * defaults while allowing a remote dispatcher to start normally. */
-  if (outbox->client->is_pouch) {
-    config.dead_letter_retention_seconds =
-        outbox->dead_letter_retention_seconds;
-    config.dead_letter_max_count = outbox->dead_letter_max_count;
-    config.dead_letter_max_bytes = outbox->dead_letter_max_bytes;
-    config.completed_retention_seconds =
-        outbox->retention_seconds[LC_POUCH_RETENTION_COMPLETED];
-    config.completed_max_count =
-        outbox->retention_max_count[LC_POUCH_RETENTION_COMPLETED];
-    config.inbox_retention_seconds =
-        outbox->retention_seconds[LC_POUCH_RETENTION_INBOX];
-    config.inbox_max_count =
-        outbox->retention_max_count[LC_POUCH_RETENTION_INBOX];
-    config.command_retention_seconds =
-        outbox->retention_seconds[LC_POUCH_RETENTION_COMMAND];
-    config.command_max_count =
-        outbox->retention_max_count[LC_POUCH_RETENTION_COMMAND];
-  }
+  pthread_mutex_unlock(&registry->lifecycle_mutex);
+  lc_outbox_copy_config(outbox, &config);
   core = NULL;
-  rc = lc_outbox_new(&outbox->client->pub, &config, 1, &core, error);
+  rc = lc_client_pin_open(registry, &current, error);
+  if (rc == LC_OK)
+    rc =
+        lc_outbox_new(&current->pub, outbox->session, &config, 1, &core, error);
+  lc_client_handle_release(current);
   if (rc != LC_OK)
     return rc;
   dispatcher = (lc_outbox_dispatcher_handle *)lc_client_calloc(
@@ -9883,7 +10061,7 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
                         NULL);
   }
   dispatcher->core = (lc_outbox_handle *)core;
-  dispatcher->client = outbox->client;
+  dispatcher->client = registry;
   dispatcher->allocator = outbox->client->allocator;
   mutex_rc = pthread_mutex_init(&dispatcher->lifecycle_mutex, NULL);
   cond_rc = mutex_rc == 0 ? pthread_cond_init(&dispatcher->lifecycle_cond, NULL)
@@ -9917,9 +10095,17 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
   dispatcher->pub.stop = lc_outbox_dispatcher_stop_method;
   dispatcher->pub.wait = lc_outbox_dispatcher_wait_method;
   dispatcher->pub.close = lc_outbox_dispatcher_close_method;
-  pthread_mutex_lock(&outbox->client->lifecycle_mutex);
-  if (outbox->client->close_requested) {
-    pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  if (outbox->session)
+    lc_outbox_dispatcher_retain(dispatcher);
+  rc = lc_outbox_start_thread((lc_outbox_handle *)core, error);
+  if (rc != LC_OK) {
+    lc_outbox_close(core);
+    lc_outbox_dispatcher_destroy(dispatcher);
+    return rc;
+  }
+  pthread_mutex_lock(&registry->lifecycle_mutex);
+  if (registry->close_requested) {
+    pthread_mutex_unlock(&registry->lifecycle_mutex);
     lc_outbox_dispatcher_retain(dispatcher);
     (void)lc_outbox_dispatcher_stop_method(&dispatcher->pub, -1L, NULL);
     lc_outbox_dispatcher_close_method(&dispatcher->pub);
@@ -9929,13 +10115,13 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
   /* A concurrent creator may have completed while this dispatcher allocated
    * its private client. Keep one canonical live core per client/config. */
   {
-    lc_outbox_dispatcher_handle *existing = outbox->client->outbox_dispatchers;
+    lc_outbox_dispatcher_handle *existing = registry->outbox_dispatchers;
     while (existing != NULL) {
       pthread_mutex_lock(&existing->lifecycle_mutex);
       if (lc_outbox_dispatcher_configuration_matches(outbox, existing)) {
         if (existing->stopping) {
           pthread_mutex_unlock(&existing->lifecycle_mutex);
-          pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+          pthread_mutex_unlock(&registry->lifecycle_mutex);
           lc_outbox_dispatcher_retain(dispatcher);
           (void)lc_outbox_dispatcher_stop_method(&dispatcher->pub, -1L, NULL);
           lc_outbox_dispatcher_close_method(&dispatcher->pub);
@@ -9952,7 +10138,7 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
           lc_outbox_dispatcher_retain_locked(existing);
         lc_outbox_replace_attached_dispatcher(outbox, existing);
         pthread_mutex_unlock(&existing->lifecycle_mutex);
-        pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+        pthread_mutex_unlock(&registry->lifecycle_mutex);
         lc_outbox_dispatcher_retain(dispatcher);
         (void)lc_outbox_dispatcher_stop_method(&dispatcher->pub, -1L, NULL);
         lc_outbox_dispatcher_close_method(&dispatcher->pub);
@@ -9963,14 +10149,14 @@ static int lc_outbox_get_or_start_dispatcher_method(lc_outbox *self,
       existing = existing->registry_next;
     }
   }
-  dispatcher->registry_next = outbox->client->outbox_dispatchers;
-  outbox->client->outbox_dispatchers = dispatcher;
+  dispatcher->registry_next = registry->outbox_dispatchers;
+  registry->outbox_dispatchers = dispatcher;
   pthread_mutex_lock(&dispatcher->lifecycle_mutex);
   lc_outbox_dispatcher_retain_locked(dispatcher);
   lc_outbox_dispatcher_retain_locked(dispatcher);
   pthread_mutex_unlock(&dispatcher->lifecycle_mutex);
   lc_outbox_replace_attached_dispatcher(outbox, dispatcher);
-  pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_unlock(&registry->lifecycle_mutex);
   *out = &dispatcher->pub;
   return LC_OK;
 }
@@ -9990,15 +10176,15 @@ int lc_client_new_outbox_with_dispatcher_method(
                         "outbox dispatcher is not compatible with client", NULL,
                         NULL, NULL);
   }
-  rc = lc_outbox_new(self, config, 0, out, error);
+  rc = lc_client_new_outbox_method(self, config, out, error);
   if (rc != LC_OK)
     return rc;
   outbox = (lc_outbox_handle *)*out;
   /* Configuration comparison and attachment are one lifecycle transition, so
    * a racing stop cannot leave a producer holding a stopped dispatcher. */
-  pthread_mutex_lock(&outbox->client->lifecycle_mutex);
-  if (outbox->client->close_requested) {
-    pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_lock(&handle->client->lifecycle_mutex);
+  if (handle->client->close_requested) {
+    pthread_mutex_unlock(&handle->client->lifecycle_mutex);
     lc_outbox_close(*out);
     *out = NULL;
     return lc_error_set(error, LC_ERR_INVALID, 0L, "client is closed", NULL,
@@ -10008,7 +10194,7 @@ int lc_client_new_outbox_with_dispatcher_method(
   if (handle->stopping ||
       !lc_outbox_dispatcher_configuration_matches(outbox, handle)) {
     pthread_mutex_unlock(&handle->lifecycle_mutex);
-    pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+    pthread_mutex_unlock(&handle->client->lifecycle_mutex);
     lc_outbox_close(*out);
     *out = NULL;
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -10018,6 +10204,6 @@ int lc_client_new_outbox_with_dispatcher_method(
   lc_outbox_dispatcher_retain_locked(handle);
   pthread_mutex_unlock(&handle->lifecycle_mutex);
   lc_outbox_replace_attached_dispatcher(outbox, handle);
-  pthread_mutex_unlock(&outbox->client->lifecycle_mutex);
+  pthread_mutex_unlock(&handle->client->lifecycle_mutex);
   return LC_OK;
 }

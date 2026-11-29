@@ -9,6 +9,7 @@ int main(int argc, char **argv) {
   lc_pouch_settings settings;
   lc_pouch_backup_options backup = {0};
   lc_pouch_restore_options restore = {0};
+  lc_collection_capabilities capabilities;
   lc_string_list affected = {0};
   lc_client *client = NULL;
   lc_error error;
@@ -57,15 +58,12 @@ int main(int argc, char **argv) {
     else
       rc = client->pouch_backup(client, argv[3], &backup, &error);
   }
-  lc_client_close(client);
-  client = NULL;
   for (id = 0; id < affected.count; ++id)
     fprintf(stderr, "affected XA transaction %s\n", affected.items[id]);
   lc_string_list_cleanup(&affected);
-  if (rc == LC_OK && restoring) {
-    rc = lc_client_open(&config, &client, &error);
-    lc_client_close(client);
-  }
+  if (rc == LC_OK && restoring)
+    rc = client->collection_capabilities(client, &capabilities, &error);
+  lc_client_close(client);
   if (rc != LC_OK)
     fprintf(stderr, "%s\n", error.message ? error.message : "archive failed");
   lc_error_cleanup(&error);

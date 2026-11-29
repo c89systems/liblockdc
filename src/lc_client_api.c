@@ -3138,6 +3138,7 @@ void lc_client_handle_release(lc_client_handle *client) {
   }
   client->refcount = 0UL;
   pthread_mutex_unlock(&client->lifecycle_mutex);
+  lc_client_follow_release(client);
   if (client->pouch != NULL) {
     lc_pouch_close(client->pouch);
   }
@@ -3185,6 +3186,7 @@ void lc_client_close_method(lc_client *self) {
    * one-way boundary: no replacement dispatcher may be registered after it. */
   client->close_requested = 1;
   pthread_mutex_unlock(&client->lifecycle_mutex);
+  lc_client_follow_stop_streams(client);
   /* Public close is a lifecycle boundary, not merely an internal reference
    * release: no registered dispatcher may continue consuming after it. */
   lc_outbox_dispatchers_stop_for_client(client);
