@@ -4773,8 +4773,9 @@ struct lc_outbox {
    * Waits for a command receipt to become terminal without claiming work or
    * invoking host code. `timeout_ms` is zero for a one-shot read, `-1` to wait
    * without a deadline, or positive for a monotonic deadline that also bounds
-   * each remote receipt read. A timeout returns `LC_ERR_TIMEOUT` and the
-   * latest pending receipt in `out`.
+   * each remote receipt read. Blocking Pouch waits retry transient namespace
+   * contention within that budget. A timeout returns `LC_ERR_TIMEOUT` and
+   * the latest pending receipt in `out` if one was observed.
    */
   int (*wait_command)(lc_outbox *self, const char *command_id, long timeout_ms,
                       lc_command_receipt *out, lc_error *error);

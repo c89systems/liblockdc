@@ -843,10 +843,11 @@ does not start a dispatcher, claim an effect, invoke a host callback, or change
 durable state. It returns `LC_OK` only after the receipt is `completed` or
 `failed`. A timeout of `0` performs one read, `-1` waits without a deadline,
 and a positive timeout uses a monotonic deadline that also bounds each remote
-receipt read. On an elapsed deadline it returns `LC_ERR_TIMEOUT` with the latest
-owned `pending` receipt, which an HTTP host normally maps to `202 Accepted`
-and its own authenticated status URL. A terminal failure is a terminal receipt
-rather than a fabricated transport error.
+receipt read. A blocking Pouch wait retries `pouch_namespace_state_busy` within
+the same deadline. On an elapsed deadline it returns `LC_ERR_TIMEOUT` with the
+latest owned `pending` receipt if it observed one. An HTTP host normally maps
+that receipt to `202 Accepted` and its own authenticated status URL. A terminal
+failure is reported in the receipt.
 
 The supervisor receives `job->command_id` for effects appended through an
 accepted command, even when the application supplies a separate

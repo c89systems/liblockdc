@@ -4802,6 +4802,29 @@ test_pouch_command_receipt_commits_with_outbox_and_result(void **state) {
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
 }
 
+static int (*command_wait_load)(lc_client *, const char *, const char *,
+                                const lonejson_map *, void *,
+                                const lc_get_opts *, lc_get_res *, lc_error *);
+static const char *command_wait_pending_code;
+static unsigned int command_wait_pending_reads;
+
+static int command_wait_load_pending(lc_client *client, const char *ns,
+                                     const char *key, const lonejson_map *map,
+                                     void *dst, const lc_get_opts *options,
+                                     lc_get_res *result, lc_error *error) {
+  if (command_wait_pending_reads > 0U) {
+    --command_wait_pending_reads;
+    return lc_error_set(error, LC_ERR_PENDING, 0L, "receipt read is busy", NULL,
+                        command_wait_pending_code, "pouch");
+  }
+  return command_wait_load(client, ns, key, map, dst, options, result, error);
+}
+
+static void command_wait_hold_after_pending(void *context) {
+  (void)context;
+  command_wait_pending_reads = 1000U;
+}
+
 static void test_pouch_generated_command_key_waits_by_id(void **state) {
   char root[256], template_path[256], endpoint[320], command_id[48],
       unknown_command_id[48];
@@ -4866,6 +4889,25 @@ static void test_pouch_generated_command_key_waits_by_id(void **state) {
       LC_ERR_TIMEOUT);
   assert_int_equal(receipt.state, LC_COMMAND_PENDING);
   lc_error_cleanup(&error);
+  command_wait_load = client->load_in_namespace;
+  client->load_in_namespace = command_wait_load_pending;
+  command_wait_pending_code = "pouch_namespace_state_busy";
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 0L, &receipt, &error),
+      LC_ERR_PENDING);
+  assert_string_equal(error.server_code, command_wait_pending_code);
+  lc_error_cleanup(&error);
+  lc_outbox_test_after_command_wait_pending_read_hook =
+      command_wait_hold_after_pending;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 100L, &receipt, &error),
+      LC_ERR_TIMEOUT);
+  assert_int_equal(receipt.state, LC_COMMAND_PENDING);
+  lc_outbox_test_after_command_wait_pending_read_hook = NULL;
+  command_wait_pending_reads = 0U;
+  lc_error_cleanup(&error);
+  client->load_in_namespace = command_wait_load;
   lc_error_init(&error);
   assert_int_equal(lc_outbox_resume_command_by_id(
                        outbox, command_id, &transaction, &receipt, &error),
@@ -4882,6 +4924,24 @@ static void test_pouch_generated_command_key_waits_by_id(void **state) {
   assert_int_equal(
       lc_outbox_wait_command(outbox, command_id, 0L, &receipt, &error), LC_OK);
   assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  client->load_in_namespace = command_wait_load_pending;
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, -1L, &receipt, &error), LC_OK);
+  assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  assert_null(error.server_code);
+  command_wait_pending_reads = 2U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 1000L, &receipt, NULL), LC_OK);
+  assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  command_wait_pending_code = "another_pending_condition";
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 1000L, &receipt, &error),
+      LC_ERR_PENDING);
+  assert_string_equal(error.server_code, command_wait_pending_code);
+  lc_error_cleanup(&error);
+  client->load_in_namespace = command_wait_load;
   assert_int_equal(lc_outbox_get_command_receipt_by_id(outbox, "cmd_invalid",
                                                        &receipt, &error),
                    LC_ERR_INVALID);

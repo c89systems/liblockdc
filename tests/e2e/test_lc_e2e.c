@@ -5317,6 +5317,18 @@ static int pouch_e2e_retry_namespace_busy(int rc, unsigned int attempt,
   return 1;
 }
 
+static int pouch_e2e_read_shared_checkpoint(lc_lease *lease, lc_sink *sink,
+                                            const lc_get_opts *options,
+                                            lc_get_res *result,
+                                            lc_error *error) {
+  for (unsigned int attempt = 0U;; ++attempt) {
+    int rc = lease->get(lease, sink, options, result, error);
+    /* Admission failed before the read could write to this sink. */
+    if (!pouch_e2e_retry_namespace_busy(rc, attempt, error))
+      return rc;
+  }
+}
+
 static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
                                                 int expect_checkpoint,
                                                 lc_error *error) {
@@ -5350,7 +5362,8 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
     rc = lc_sink_to_memory(&sink, error);
     if (rc != LC_OK)
       goto done;
-    rc = lease->get(lease, sink, &get_opts, &get_res, error);
+    rc = pouch_e2e_read_shared_checkpoint(lease, sink, &get_opts, &get_res,
+                                          error);
     if (rc != LC_OK)
       goto done;
     rc = lc_sink_memory_bytes(sink, &bytes, &length, error);
@@ -5401,7 +5414,8 @@ static int pouch_e2e_update_shared_outbox_state(lc_lease *lease,
     goto done;
   memset(&get_res, 0, sizeof(get_res));
   operation = "read new checkpoint";
-  rc = lease->get(lease, sink, &get_opts, &get_res, error);
+  rc =
+      pouch_e2e_read_shared_checkpoint(lease, sink, &get_opts, &get_res, error);
   if (rc != LC_OK)
     goto done;
   rc = lc_sink_memory_bytes(sink, &bytes, &length, error);
@@ -6298,7 +6312,9 @@ pouch_e2e_collect_command_waiter(pouch_e2e_command_waiter *waiter) {
   assert_int_equal(waitpid(waiter->pid, &status, 0), waiter->pid);
   waiter->pid = -1;
   assert_true(WIFEXITED(status));
-  assert_int_equal(result.rc, LC_OK);
+  if (result.rc != LC_OK)
+    fail_msg("shared command waiter failed: rc=%d message=%s", result.rc,
+             result.error_message);
   assert_int_equal(WEXITSTATUS(status), 0);
   return result;
 }

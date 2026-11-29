@@ -7591,6 +7591,9 @@ static int lc_outbox_wait_command_method(lc_outbox *self,
   lc_command_receipt_cleanup(receipt);
   for (;;) {
     lc_command_receipt observed;
+    lc_error discarded_error = {0};
+    lc_error *read_error = error ? error : &discarded_error;
+    int namespace_busy;
 
     lc_command_receipt_init(&observed);
     wait_client_public = NULL;
@@ -7618,11 +7621,22 @@ static int lc_outbox_wait_command_method(lc_outbox *self,
       }
     }
     rc = lc_outbox_get_command_receipt_by_id_from_client(
-        outbox, wait_client, command_id_copy, &observed, error);
+        outbox, wait_client, command_id_copy, &observed, read_error);
+    namespace_busy =
+        rc == LC_ERR_PENDING && timeout_ms != 0L && outbox->client->is_pouch &&
+        read_error->server_code &&
+        !strcmp(read_error->server_code, "pouch_namespace_state_busy");
+    lc_error_cleanup(&discarded_error);
     if (wait_client_public != NULL)
       lc_client_close(wait_client_public);
     if (rc != LC_OK) {
       lc_command_receipt_cleanup(&observed);
+      if (namespace_busy) {
+        /* The read never obtained namespace authority. Retain the last
+         * observed receipt and retry within this wait's original deadline. */
+        lc_error_cleanup(error);
+        goto wait_for_next_read;
+      }
       if (timeout_ms > 0L && clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
           ((now.tv_sec > deadline.tv_sec) ||
            (now.tv_sec == deadline.tv_sec &&
@@ -7660,6 +7674,7 @@ static int lc_outbox_wait_command_method(lc_outbox *self,
     if (timeout_ms == 0L)
       return lc_error_set(error, LC_ERR_TIMEOUT, 0L, "command remains pending",
                           NULL, NULL, NULL);
+  wait_for_next_read:
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
       return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                           "failed to read command wait clock", NULL, NULL,
