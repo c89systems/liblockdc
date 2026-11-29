@@ -153,6 +153,23 @@ static int io_healthy(const int *poisoned, lc_error *e) {
 static int healthy(ps_space *s, lc_error *e) {
   return io_healthy(&s->poisoned, e);
 }
+static int root_linked(ps_space *s, lc_error *e) {
+  struct stat info;
+  if (!s->managed_root)
+    return LC_OK;
+  if (!__atomic_load_n(&s->detached, __ATOMIC_RELAXED)) {
+    if (fstat(s->fd, &info) < 0)
+      return lc_error_set(e, LC_ERR_TRANSPORT, (long)errno,
+                          "cannot check pouch root identity", NULL, NULL,
+                          "pouch-space");
+    if (info.st_nlink != 0)
+      return LC_OK;
+    __atomic_store_n(&s->detached, 1, __ATOMIC_RELAXED);
+  }
+  return lc_error_set(e, LC_ERR_INVALID, 0,
+                      "pouch root was replaced; close and reopen", NULL,
+                      "pouch_root_replaced", "pouch-space");
+}
 static ssize_t native_read(void *c, int fd, void *p, size_t n, off_t o) {
   (void)c;
   return pread(fd, p, n, o);
@@ -1117,10 +1134,19 @@ static int allocation_lock(ps_space *s, ps_coordination_guard **guard, int wait,
                            lc_error *error) {
   int rc;
   *guard = NULL;
-  if (!ps_coordination_shared(s->coordination) || s->allocation_guard)
+  if (s->allocation_guard)
     return LC_OK;
+  if (!ps_coordination_shared(s->coordination))
+    return root_linked(s, error);
   rc = ps_coordination_lock(s->coordination, PS_COORDINATION_ALLOCATION, 0,
                             wait, guard, error);
+  if (rc == LC_OK) {
+    rc = root_linked(s, error);
+    if (rc != LC_OK) {
+      ps_coordination_unlock(*guard);
+      *guard = NULL;
+    }
+  }
   if (rc == LC_OK) {
     s->allocation_guard = *guard;
     s->allocation_ranges_checked = 0;
@@ -7636,6 +7662,7 @@ int ps_internal_open(const char *path, int create, const ps_options *options,
     }
   }
   s->durable = options->durable_sync;
+  s->managed_root = hold_initialization != 0;
   s->grow_on_write = options->grow_on_write;
   s->maximum = options->maximum_capacity;
   s->capacity = options->initial_capacity ? options->initial_capacity
@@ -9820,9 +9847,11 @@ int ps_grow(ps_space *s, uint64_t bytes, lc_error *error) {
   return rc;
 }
 int ps_check(ps_space *s, lc_error *error) {
+  int rc;
   if (!s)
     return err(error, LC_ERR_INVALID, "container admission requires space");
-  return healthy(s, error);
+  rc = root_linked(s, error);
+  return rc == LC_OK ? healthy(s, error) : rc;
 }
 int ps_maintenance_pressure_requested(ps_space *s) {
   return ps_readiness_pressure(s);

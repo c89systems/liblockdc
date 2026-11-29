@@ -1912,6 +1912,28 @@ typedef struct lc_string_list {
   size_t count;
 } lc_string_list;
 
+/* Archive encryption inherits the open Pouch root key. Set one of the
+ * borrowed fields to choose a different encryption key for this archive. */
+typedef struct lc_pouch_backup_options {
+  const char *archive_key;
+  const char *archive_key_file;
+} lc_pouch_backup_options;
+
+/* Zero initialization selects merge restore and the destination's open key
+ * for reading the archive. The destination always retains its own key. */
+typedef struct lc_pouch_restore_options {
+  const char *archive_key;
+  const char *archive_key_file;
+  /* Read a plaintext archive into an encrypted destination. Mutually
+   * exclusive with the archive key fields. */
+  int plaintext_archive;
+  /* Make the archive authoritative for the whole destination root. */
+  int replace_existing;
+  /* Permit replacement of unresolved prepared XA work. The restore report
+   * still identifies affected transaction IDs. */
+  int force;
+} lc_pouch_restore_options;
+
 /* Request used to read or update namespace configuration. */
 typedef struct lc_namespace_config_req {
   /* Target namespace, or `NULL` to use `client->default_namespace`. */
@@ -5193,7 +5215,27 @@ struct lc_client {
   int (*open_xa_coordinator)(lc_client *self,
                              const lc_xa_coordinator_config *config,
                              lc_xa_coordinator **out, lc_error *error);
+  /* Write a compact checkpoint archive of this single-file Pouch root.
+   * The archive path must be absent. NULL options inherit the root key.
+   * LC_ERR_PENDING means capture raced with root changes and can be retried. */
+  int (*pouch_backup)(lc_client *self, const char *archive_path,
+                      const lc_pouch_backup_options *options, lc_error *);
+  /* Restore into this single-file Pouch root. Merge replaces matching keys
+   * and whole matching collections and retains destination-only data.
+   * Successful cutover retires all old receivers. Close them and reopen.
+   * The optional output receives owned XA transaction IDs on both an XA
+   * refusal and a forced cutover. Release it with lc_string_list_cleanup(). */
+  int (*pouch_restore)(lc_client *self, const char *archive_path,
+                       const lc_pouch_restore_options *options,
+                       lc_string_list *affected_xa, lc_error *);
 };
+
+/* Free-function entry points for the corresponding client receiver methods. */
+int lc_client_pouch_backup(lc_client *, const char *archive_path,
+                           const lc_pouch_backup_options *, lc_error *);
+int lc_client_pouch_restore(lc_client *, const char *archive_path,
+                            const lc_pouch_restore_options *,
+                            lc_string_list *affected_xa, lc_error *);
 
 /*
  * Returns the semantic version string compiled into this build.

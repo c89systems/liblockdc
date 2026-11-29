@@ -11869,6 +11869,40 @@ static int lc_pouch_txn_metadata_has_lease_record(const unsigned char *bytes,
                 strlen(LC_POUCH_LEASE_RECORD_MAGIC)) == 0;
 }
 
+int lc_pouch_restore_lease_metadata(const char *ns, const char *key,
+                                    const unsigned char *bytes, size_t length,
+                                    unsigned char **out, size_t *out_length,
+                                    lc_error *error) {
+  lc_pouch_lease_record lease;
+  lc_pouch_txn_buffer buffer = {0};
+  lc_error parse = {0};
+  int rc;
+  *out = NULL;
+  *out_length = 0;
+  if (!lc_pouch_txn_metadata_has_lease_record(bytes, length))
+    return LC_OK;
+  rc = lc_pouch_lease_record_parse(bytes, length, 0, &lease, &parse);
+  lc_error_cleanup(&parse);
+  if (rc == LC_ERR_NOMEM)
+    return lc_error_set(error, rc, 0, "cannot decode Pouch lease metadata",
+                        NULL, NULL, "pouch");
+  if (rc != LC_OK)
+    return LC_OK;
+  if (lease.expires_at_unix && !lease.txn_explicit && !strcmp(lease.ns, ns) &&
+      !strcmp(lease.key, key) && !strncmp(lease.lease_id, "pouch-lease-", 12))
+    rc = lc_pouch_lease_record_build(&buffer, lease.ns, lease.key, lease.owner,
+                                     "", "", lease.fencing_token, 0,
+                                     lease.state_version, 0, error);
+  if (rc == LC_OK) {
+    *out = (unsigned char *)buffer.bytes;
+    *out_length = buffer.length;
+    buffer.bytes = NULL;
+  }
+  lc_pouch_txn_buffer_cleanup(&buffer);
+  lc_pouch_lease_record_cleanup(&lease);
+  return rc;
+}
+
 static int lc_pouch_txn_clear_lease_locked(
     lc_pouch *pouch, const char *ns, const char *key,
     const lc_pouch_lease_record *lease_record, lc_error *error) {

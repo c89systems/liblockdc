@@ -8,6 +8,7 @@ typedef struct ps_pouch_state_options {
   uint64_t initial_capacity, maximum_capacity;
   const ps_io *io;
   const struct ps_coordination_io *coordination_io;
+  const struct lc_pouch_crypto *crypto_source;
   int grow_on_write;
   int defer_workers;
 } ps_pouch_state_options;

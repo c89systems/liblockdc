@@ -224,6 +224,7 @@ These complete programs include configuration, logging, errors and cleanup:
 | [Acquire for update](../examples/acquire_for_update.c) | Callback-scoped snapshot and commit/rollback |
 | [State stream roundtrip](../examples/state_stream_roundtrip.c) | Explicit byte sources and sinks |
 | [Collection journal](../examples/collection_journal.c) | Ordered entries, selection and journal operations |
+| [Pouch archive](../examples/pouch_archive.c) | Backup, merge or replacement restore, and XA reports |
 | [Outbox producer](../examples/outbox_producer.c) | Transactional messaging with an independent dispatcher |
 
 The [Lua examples](../examples/lua/README.md) use the shipped `lockdc` facade.

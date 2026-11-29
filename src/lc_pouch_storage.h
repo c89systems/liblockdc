@@ -97,6 +97,11 @@ typedef int (*lc_pouch_state_snapshot_visit_fn)(void *,
 int lc_pouch_state_snapshot_capture(lc_pouch *, lc_pouch_storage_replay_fn,
                                     void *replay_context,
                                     lc_pouch_state_snapshot **, lc_error *);
+/* Archive capture carries live staged keys. Decisions are emitted separately
+ * by the archival owner from the same replay view. */
+int lc_pouch_state_backup_capture(lc_pouch *, lc_pouch_storage_replay_fn,
+                                  void *replay_context,
+                                  lc_pouch_state_snapshot **, lc_error *);
 /* Visits HIGH_WATER first, then one resolved entry per key in byte order,
  * including tombstones and metadata-only placeholders. Fields are borrowed
  * for each call. A failed visit leaves the immutable capture reusable; a new
@@ -327,6 +332,9 @@ typedef struct lc_pouch_storage_ops {
   int (*namespace_query_sequence)(void *, lc_pouch_generation *);
   /* Durable acknowledgement records, serialized by namespace authority. */
   int (*history_markers_open)(void *, const char *, int,
+                              struct lc_pouch_outbox_store *, lc_error *);
+  /* Separate marker domain, inaccessible as a consumer ID. */
+  int (*history_restore_open)(void *, const char *, int,
                               struct lc_pouch_outbox_store *, lc_error *);
 } lc_pouch_storage_ops;
 typedef struct lc_pouch_storage {

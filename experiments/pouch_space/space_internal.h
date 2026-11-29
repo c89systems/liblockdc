@@ -189,6 +189,7 @@ typedef struct ps_space_buckets {
 struct ps_space {
   /* fd is borrowed from coordination after successful lifetime admission. */
   int fd, poisoned, durable, root;
+  int managed_root, detached;
   int range_pins;
   ps_coordination *coordination;
   /* Protected by the local allocator mutex, or sole-owner open recovery.

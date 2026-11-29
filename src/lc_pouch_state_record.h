@@ -183,6 +183,34 @@ int lc_pouch_state_record_import_history(
     lc_pouch_record_io output, const char *output_leaf,
     const lc_pouch_state_entry *, const char *binding_context,
     lc_pouch_state_entry *result, lc_error *);
+/* Import with independent source and destination keys. */
+int lc_pouch_state_record_transfer_history(
+    const lc_allocator *, lc_pouch_crypto *source, lc_pouch_crypto *target,
+    lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *, const char *binding,
+    lc_pouch_state_entry *result, lc_error *);
+
+/* Export one canonical state body to the backup's enclosing codec, verifying
+ * its storage CRC and plaintext hash. The sink and input are borrowed. */
+int lc_pouch_state_record_backup_body(const lc_allocator *, lc_pouch_crypto *,
+                                      const char *ns, lc_pouch_record_io,
+                                      const lc_pouch_state_entry *, lc_sink *,
+                                      lc_error *);
+int lc_pouch_state_record_copy_body(const lc_allocator *,
+                                    lc_pouch_crypto *source,
+                                    lc_pouch_crypto *target, const char *ns,
+                                    lc_pouch_record_io input,
+                                    lc_pouch_record_io output, const char *leaf,
+                                    const lc_pouch_state_entry *,
+                                    lc_pouch_state_entry *, lc_error *);
+/* Read a bounded plaintext body from an archive and encode under the target
+ * key. Preserve the recorded identity, original replay operation and etag. */
+int lc_pouch_state_record_restore_body(const lc_allocator *, lc_pouch_crypto *,
+                                       const char *ns, lc_pouch_record_io,
+                                       const char *leaf,
+                                       const lc_pouch_state_entry *,
+                                       lc_source *, lc_pouch_state_entry *,
+                                       lc_error *);
 
 /* Canonical checkpoint bytes, including HIGH_WATER and retained decisions.
  * Control records require NULL encoded input. Preserve resolved versions,

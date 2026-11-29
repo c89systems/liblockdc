@@ -1691,18 +1691,25 @@ void ps_namespace_read_close(ps_namespace_window *window) {
   ps_namespace_release(window->ns);
   lc_free_with_allocator(NULL, window);
 }
+static int history_segment(const ps_ns_resource *segment, uint64_t active) {
+  /* Repacked spans contain retained bodies, but earlier compaction removed
+   * their replay prefix before the current history registration. */
+  return segment->kind == PS_CATALOG_SEGMENT && segment->id <= active &&
+         !segment->unselected && !segment->sparse;
+}
+
 static int view_open(ps_namespace *ns,
                      const lc_pouch_storage_namespace_info *expected,
                      uint64_t resume_segment, uint64_t start,
                      enum ps_checkpoint_capture_mode capture,
-                     const lc_pouch_storage_state_refresh *refresh,
+                     const lc_pouch_storage_state_refresh *refresh, int history,
                      ps_namespace_view **out, lc_error *e) {
   struct ps_namespace_data *d;
   ps_namespace_view *view;
   namespace_observation observed = {0};
   ps_coordination *coordination;
   ps_stream_info info;
-  size_t i;
+  size_t i, part = 0;
   uint64_t first, count;
   int rc, entered;
   if (out)
@@ -1718,12 +1725,13 @@ static int view_open(ps_namespace *ns,
   view->ns = ns;
   view->capture = capture;
   view->refresh = refresh;
-  view->suffix = expected != NULL;
+  view->suffix = expected != NULL || history;
   ps_namespace_retain(ns);
   observed.view = view;
   observed.expected = expected;
   observed.start = start;
-  rc = lock_current_scope(d, &entered, resume_segment ? NULL : &observed, e);
+  rc = lock_current_scope(d, &entered,
+                          resume_segment || history ? NULL : &observed, e);
   if (rc != LC_OK) {
     ps_namespace_view_close(view);
     return rc;
@@ -1739,7 +1747,7 @@ static int view_open(ps_namespace *ns,
     rc = ps_coordination_lock(coordination, PS_COORDINATION_NAMESPACE_VIEW,
                               ns->hash, 0, &view->witness, e);
   if (rc == LC_OK) {
-    if (expected)
+    if (expected || history)
       ps_key_checkpoint_info(d->checkpoint, &view->coverage);
     else
       rc = ps_key_checkpoint_capture(d->checkpoint, capture, &view->metadata,
@@ -1747,7 +1755,13 @@ static int view_open(ps_namespace *ns,
   }
   if (rc == LC_OK)
     rc = projection(d, &view->coverage, &view->projection, e);
-  if (expected) {
+  if (history) {
+    first = 0;
+    count = 0;
+    for (i = 0; i < d->count; ++i)
+      if (history_segment(d->items[i], d->active))
+        ++count;
+  } else if (expected) {
     if (rc == LC_OK && !same_projection(expected, &view->projection))
       rc = failure(e, LC_ERR_PENDING, "namespace replay boundary changed");
     if (rc == LC_OK && (!d->active || start >= d->tail ||
@@ -1780,15 +1794,23 @@ static int view_open(ps_namespace *ns,
   for (i = 0; rc == LC_OK && i < view->count; ++i) {
     captured *c = &view->items[i];
     segment *s;
-    s = ps_ns_find(d, PS_CATALOG_SEGMENT, first + i);
+    if (history) {
+      /* The history view follows retained bindings in numeric order. Older
+       * fully reclaimed segments can leave gaps before the checkpoint. */
+      do {
+        s = d->items[part++];
+      } while (!history_segment(s, d->active));
+    } else
+      s = ps_ns_find(d, PS_CATALOG_SEGMENT, first + i);
     if (!s) {
       rc = failure(e, LC_ERR_PROTOCOL, "namespace capture has a canonical gap");
       break;
     }
     c->id = s->id;
-    c->start = expected || s->id == resume_segment ? start
-               : s->id == view->coverage.segment   ? view->coverage.offset
-                                                   : 0;
+    c->start = history                               ? 0
+               : expected || s->id == resume_segment ? start
+               : s->id == view->coverage.segment     ? view->coverage.offset
+                                                     : 0;
     strcpy(c->leaf, s->leaf);
     rc = ps_stream_status(s->stream, &info, e);
     if (rc == LC_OK) {
@@ -1811,11 +1833,16 @@ static int view_open(ps_namespace *ns,
 }
 int ps_namespace_view_open(ps_namespace *ns, ps_namespace_view **out,
                            lc_error *e) {
-  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, out, e);
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, 0, out, e);
+}
+int ps_namespace_history_view_open(ps_namespace *ns, ps_namespace_view **out,
+                                   lc_error *e) {
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, 1, out, e);
 }
 int ps_namespace_state_view_open(ps_namespace *ns, ps_namespace_view **out,
                                  lc_error *e) {
-  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, NULL, out, e);
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, NULL, 0, out,
+                   e);
 }
 int ps_namespace_view_suffix_open(ps_namespace *ns,
                                   const lc_pouch_storage_namespace_info *info,
@@ -1826,7 +1853,7 @@ int ps_namespace_view_suffix_open(ps_namespace *ns,
       *out = NULL;
     return failure(e, LC_ERR_INVALID, "namespace suffix requires a boundary");
   }
-  return view_open(ns, info, 0, start, PS_CHECKPOINT_CAPTURE_FULL, NULL, out,
+  return view_open(ns, info, 0, start, PS_CHECKPOINT_CAPTURE_FULL, NULL, 0, out,
                    e);
 }
 void ps_namespace_view_projection(const ps_namespace_view *view,
@@ -1994,8 +2021,8 @@ int ps_namespace_refresh_state(ps_namespace *ns,
   ps_namespace_view *view = NULL;
   lc_pouch_storage_state_slot *slots = NULL;
   size_t i, count, retained = 0;
-  int rc =
-      view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, refresh, &view, e);
+  int rc = view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, refresh, 0,
+                     &view, e);
   if (rc == LC_OK && view->incremental &&
       view->matched_slots != refresh->previous_count)
     rc = failure(e, LC_ERR_PENDING, "checkpoint no longer has prior slots");
@@ -2087,7 +2114,7 @@ static int checkpoint_ready(struct ps_namespace_data *d, lc_error *e) {
     return rc;
   for (attempt = 0;; ++attempt) {
     rc = view_open(d->ns, NULL, d->replay_segment, d->replay_offset,
-                   PS_CHECKPOINT_CAPTURE_SEED, NULL, &view, e);
+                   PS_CHECKPOINT_CAPTURE_SEED, NULL, 0, &view, e);
     if (rc != LC_OK)
       break;
     rc = ps_key_checkpoint_confirm_seed(d->checkpoint, view->metadata,

@@ -50,6 +50,11 @@ int lc_pouch_collection_record_recode(
     lc_pouch_record_io, const char *source_leaf, lc_u64 offset, lc_u64 limit,
     const lc_collection_recode_links *, lc_pouch_record_io,
     const char *destination_leaf, lc_pouch_collection_record *, lc_error *);
+int lc_pouch_collection_record_rekey(
+    lc_pouch *, lc_pouch_crypto *, const char *collection_id,
+    lc_pouch_record_io, const char *source_leaf, lc_u64 offset, lc_u64 limit,
+    const lc_collection_recode_links *, lc_pouch_record_io,
+    const char *destination_leaf, lc_pouch_collection_record *, lc_error *);
 
 typedef struct lc_collection_stream_recode lc_collection_stream_recode;
 /* Output placement/funding belongs to the storage owner. index==0 requests a

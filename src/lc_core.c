@@ -2755,6 +2755,8 @@ int lc_client_open_with_pouch_factory(const lc_client_config *config,
   client->pub.list_collections = lc_client_list_collections_method;
   client->pub.open_xa_store = lc_xa_store_open;
   client->pub.open_xa_coordinator = lc_xa_coordinator_open;
+  client->pub.pouch_backup = lc_client_pouch_backup;
+  client->pub.pouch_restore = lc_client_pouch_restore;
   client->pub.collection_capabilities =
       lc_client_collection_capabilities_method;
   client->pub.acquire_for_update = lc_client_acquire_for_update_method;

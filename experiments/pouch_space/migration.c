@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "migration.h"
+#include "backup_stage.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
 #include "lc_pouch_path.h"
@@ -589,13 +590,14 @@ static int publish_new_root(const char *stage, const char *root, int *competed,
 
 /* The same parent inode and final leaf identify one creation directory, even
  * when callers use different spellings of the parent path. */
-static char *creation_directory(const migration_path *paths, lc_error *error) {
-  static const char prefix[] = ".pouch-create-";
+static char *creation_directory(const migration_path *paths, const char *prefix,
+                                lc_error *error) {
   static const char hex[] = "0123456789abcdef";
   unsigned char digest[32];
-  char name[sizeof(prefix) + 2 * sizeof(digest)], *directory;
+  char name[32 + 2 * sizeof(digest)], *directory;
   const char *leaf = strrchr(paths->root, '/');
   unsigned int bytes, i;
+  size_t length = strlen(prefix);
   leaf = leaf ? leaf + 1 : paths->root;
   if (!EVP_Digest(leaf, strlen(leaf), digest, &bytes, EVP_sha256(), NULL) ||
       bytes != sizeof(digest)) {
@@ -603,12 +605,12 @@ static char *creation_directory(const migration_path *paths, lc_error *error) {
             "cannot identify pouch creation path", paths->root);
     return NULL;
   }
-  memcpy(name, prefix, sizeof(prefix) - 1);
+  memcpy(name, prefix, length);
   for (i = 0; i < bytes; ++i) {
-    name[sizeof(prefix) - 1 + 2 * i] = hex[digest[i] >> 4];
-    name[sizeof(prefix) + 2 * i] = hex[digest[i] & 15U];
+    name[length + 2 * i] = hex[digest[i] >> 4];
+    name[length + 2 * i + 1] = hex[digest[i] & 15U];
   }
-  name[sizeof(name) - 1] = 0;
+  name[length + 2 * bytes] = 0;
   directory = lc_pouch_path_join(paths->allocator, paths->parent, name);
   if (!directory)
     failure(error, LC_ERR_NOMEM, NULL, "cannot allocate pouch creation path",
@@ -667,8 +669,26 @@ static int lock_creation_directory(const char *directory, int create,
 
 static const char creation_marker[] = ".pouch-creation-v1";
 
-static int clear_creation_store(int fd, const char *directory, int *marked,
-                                lc_error *error) {
+static int ensure_creation_marker(int fd, const char *directory, int *marked,
+                                  lc_error *e) {
+  int marker;
+  if (*marked)
+    return LC_OK;
+  marker = openat(fd, creation_marker,
+                  O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (marker < 0)
+    return failure(e, LC_ERR_TRANSPORT, NULL,
+                   "cannot mark pouch staging ownership", directory);
+  *marked = 1;
+  close(marker);
+  if (fsync(fd) != 0)
+    return failure(e, LC_ERR_TRANSPORT, NULL,
+                   "cannot sync pouch staging ownership", directory);
+  return LC_OK;
+}
+
+static int clear_creation_store(int fd, const char *directory, const char *leaf,
+                                int *marked, lc_error *error) {
   struct stat info;
   *marked = fstatat(fd, creation_marker, &info, AT_SYMLINK_NOFOLLOW) == 0;
   if ((!*marked && errno != ENOENT) ||
@@ -677,7 +697,7 @@ static int clear_creation_store(int fd, const char *directory, int *marked,
     return failure(error, LC_ERR_INVALID, "pouch_creation_layout",
                    "pouch staging directory has an invalid creation marker",
                    directory);
-  if (fstatat(fd, "store", &info, AT_SYMLINK_NOFOLLOW) != 0)
+  if (fstatat(fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0)
     return errno == ENOENT
                ? LC_OK
                : failure(error, LC_ERR_TRANSPORT, NULL,
@@ -686,7 +706,7 @@ static int clear_creation_store(int fd, const char *directory, int *marked,
       info.st_nlink != 1 || (info.st_mode & 0077))
     return failure(error, LC_ERR_INVALID, "pouch_creation_layout",
                    "cannot prove ownership of staged pouch store", directory);
-  return unlinkat(fd, "store", 0) == 0
+  return unlinkat(fd, leaf, 0) == 0
              ? LC_OK
              : failure(error, LC_ERR_TRANSPORT, NULL,
                        "cannot reclaim staged pouch store", directory);
@@ -718,19 +738,9 @@ static int create_root(const migration_path *paths, const char *directory,
   if (errno != ENOENT)
     return failure(error, LC_ERR_TRANSPORT, NULL, "cannot inspect pouch root",
                    paths->root);
-  if (!*marked) {
-    int marker =
-        openat(fd, creation_marker,
-               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (marker < 0)
-      return failure(error, LC_ERR_TRANSPORT, NULL,
-                     "cannot mark pouch staging ownership", directory);
-    *marked = 1;
-    close(marker);
-    if (fsync(fd) != 0)
-      return failure(error, LC_ERR_TRANSPORT, NULL,
-                     "cannot sync pouch staging ownership", directory);
-  }
+  rc = ensure_creation_marker(fd, directory, marked, error);
+  if (rc != LC_OK)
+    return rc;
   stage = lc_pouch_path_join(a, directory, "store");
   if (!stage)
     return failure(error, LC_ERR_NOMEM, NULL, "cannot allocate new pouch path",
@@ -765,13 +775,13 @@ static int create_root(const migration_path *paths, const char *directory,
 static int prepare_creation(const migration_path *paths,
                             const ps_pouch_state_options *options, int create,
                             int *competed, lc_pouch **out, lc_error *error) {
-  char *directory = creation_directory(paths, error);
+  char *directory = creation_directory(paths, ".pouch-create-", error);
   int fd, marked, rc;
   if (!directory)
     return error->code;
   rc = lock_creation_directory(directory, create, &fd, error);
   if (rc == LC_OK && fd >= 0) {
-    rc = clear_creation_store(fd, directory, &marked, error);
+    rc = clear_creation_store(fd, directory, "store", &marked, error);
     if (rc == LC_OK) {
       lc_error *cleanup_error;
       int cleaned;
@@ -783,9 +793,9 @@ static int prepare_creation(const migration_path *paths,
         rc = LC_OK;
       }
       cleanup_error = rc == LC_OK ? error : NULL;
-      cleaned =
-          create ? clear_creation_store(fd, directory, &marked, cleanup_error)
-                 : LC_OK;
+      cleaned = create ? clear_creation_store(fd, directory, "store", &marked,
+                                              cleanup_error)
+                       : LC_OK;
       if (cleaned == LC_OK)
         cleaned =
             remove_creation_directory(fd, directory, marked, cleanup_error);
@@ -803,6 +813,147 @@ static int prepare_creation(const migration_path *paths,
     close(fd);
   }
   lc_free_with_allocator(paths->allocator, directory);
+  return rc;
+}
+
+struct ps_backup_stage {
+  migration_path paths;
+  char *directory, *candidate, *workspace;
+  int fd, marked, owned;
+};
+
+int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
+                         ps_backup_stage **out, lc_error *e) {
+  ps_backup_stage *stage;
+  int rc;
+  *out = NULL;
+  stage = lc_calloc_with_allocator(allocator, 1, sizeof(*stage));
+  if (!stage)
+    return failure(e, LC_ERR_NOMEM, NULL, "cannot allocate Pouch backup stage",
+                   path);
+  stage->fd = -1;
+  rc = paths_open(&stage->paths, allocator, path, e);
+  if (rc == LC_OK) {
+    stage->directory = creation_directory(&stage->paths, ".pouch-backup-", e);
+    if (!stage->directory)
+      rc = e && e->code != LC_OK ? e->code : LC_ERR_NOMEM;
+  }
+  if (rc == LC_OK)
+    rc = lock_creation_directory(stage->directory, 1, &stage->fd, e);
+  if (rc == LC_OK) {
+    rc = clear_creation_store(stage->fd, stage->directory, "store",
+                              &stage->marked, e);
+    if (rc == LC_OK)
+      rc = clear_creation_store(stage->fd, stage->directory, "work",
+                                &stage->marked, e);
+    stage->owned = rc == LC_OK;
+  }
+  if (rc == LC_OK)
+    rc = ensure_creation_marker(stage->fd, stage->directory, &stage->marked, e);
+  if (rc == LC_OK) {
+    stage->candidate = lc_pouch_path_join(allocator, stage->directory, "store");
+    stage->workspace = lc_pouch_path_join(allocator, stage->directory, "work");
+    if (!stage->candidate || !stage->workspace)
+      rc = failure(e, LC_ERR_NOMEM, NULL, "cannot allocate backup candidate",
+                   path);
+  }
+  if (rc == LC_OK)
+    *out = stage;
+  else
+    (void)ps_backup_stage_close(stage, NULL);
+  return rc;
+}
+
+const char *ps_backup_stage_candidate(const ps_backup_stage *stage) {
+  return stage->candidate;
+}
+
+const char *ps_backup_stage_workspace(const ps_backup_stage *stage) {
+  return stage->workspace;
+}
+
+static int sync_backup_publication(const ps_backup_stage *stage, lc_error *e) {
+  int rc = lc_pouch_path_fsync_directory(
+      stage->paths.parent, "cannot sync Pouch publication directory", e);
+#ifdef __APPLE__
+  /* Flush the parent entry to media after its directory barrier. */
+  if (rc == LC_OK) {
+    int fd = open(stage->paths.root, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int synced;
+    if (fd < 0)
+      return failure(e, LC_ERR_TRANSPORT, NULL,
+                     "cannot open published Pouch file for sync",
+                     strerror(errno));
+    do {
+      synced = fcntl(fd, F_FULLFSYNC);
+    } while (synced != 0 && errno == EINTR);
+    if (synced != 0)
+      rc = failure(e, LC_ERR_TRANSPORT, NULL,
+                   "cannot sync published Pouch file", strerror(errno));
+    close(fd);
+  }
+#endif
+  return rc;
+}
+
+int ps_backup_stage_publish(ps_backup_stage *stage, lc_error *e) {
+  int competed = 0;
+  int rc = publish_new_root(stage->candidate, stage->paths.root, &competed, e);
+  if (competed) {
+    lc_error_cleanup(e);
+    return failure(e, LC_ERR_INVALID, "pouch_backup_exists",
+                   "Pouch backup path already exists", stage->paths.root);
+  }
+  return rc == LC_OK ? sync_backup_publication(stage, e) : rc;
+}
+
+static int install_candidate(int fd, void *arg, lc_error *e) {
+  ps_backup_stage *stage = arg;
+  struct stat original, current;
+  const char *path = stage->paths.root;
+  if (fstat(fd, &original) != 0 || lstat(path, &current) != 0 ||
+      original.st_ino != current.st_ino || original.st_dev != current.st_dev)
+    return failure(e, LC_ERR_PENDING, "pouch_restore_target_changed",
+                   "Pouch restore target pathname changed", path);
+  if (original.st_nlink != 1)
+    return failure(e, LC_ERR_INVALID, "pouch_restore_target_links",
+                   "Pouch restore requires a destination with one link", path);
+  if (rename(stage->candidate, path) != 0)
+    return failure(e, LC_ERR_TRANSPORT, NULL,
+                   "cannot install restored Pouch root", strerror(errno));
+  return LC_OK;
+}
+
+int ps_backup_stage_replace(ps_backup_stage *stage, ps_space *space,
+                            const ps_backup_cut *cut, lc_error *e) {
+  int rc = ps_backup_cut_apply(space, cut, install_candidate, stage, e);
+  return rc == LC_OK ? sync_backup_publication(stage, e) : rc;
+}
+
+int ps_backup_stage_close(ps_backup_stage *stage, lc_error *e) {
+  const lc_allocator *a;
+  int rc = LC_OK;
+  if (!stage)
+    return LC_OK;
+  a = stage->paths.allocator;
+  if (stage->owned) {
+    rc = clear_creation_store(stage->fd, stage->directory, "store",
+                              &stage->marked, e);
+    if (rc == LC_OK)
+      rc = clear_creation_store(stage->fd, stage->directory, "work",
+                                &stage->marked, e);
+    if (rc == LC_OK)
+      rc = remove_creation_directory(stage->fd, stage->directory, stage->marked,
+                                     e);
+  }
+  if (stage->fd >= 0)
+    close(stage->fd);
+  lc_free_with_allocator(a, stage->candidate);
+  lc_free_with_allocator(a, stage->workspace);
+  lc_free_with_allocator(a, stage->directory);
+  lc_free_with_allocator(a, stage->paths.parent);
+  lc_free_with_allocator(a, stage->paths.root);
+  lc_free_with_allocator(a, stage);
   return rc;
 }
 

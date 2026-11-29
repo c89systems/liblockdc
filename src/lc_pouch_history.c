@@ -411,6 +411,43 @@ static int history_store_write(lc_pouch_outbox_store *store, const char *id,
   return rc;
 }
 
+static int history_restore_floor(lc_pouch *pouch, const char *ns,
+                                 lc_index_seq *floor, lc_error *e) {
+  lc_pouch_outbox_store store = {0};
+  int rc, found;
+  *floor = 0;
+  if (!pouch->storage.ops || !pouch->storage.ops->history_restore_open)
+    return LC_OK;
+  rc = pouch->storage.ops->history_restore_open(pouch->storage.context, ns, 0,
+                                                &store, e);
+  if (rc == LC_OK)
+    rc = history_store_read(pouch, &store, "floor", &found, floor, e);
+  return lc_pouch_outbox_store_close(&store, rc, e);
+}
+
+int lc_pouch_history_mark_restored(lc_pouch *pouch, const char *ns,
+                                   lc_error *e) {
+  lc_pouch_outbox_store store = {0}, floor = {0};
+  lc_index_seq current;
+  const char *name;
+  int rc = lc_pouch_history_current_locked(pouch, ns, &current, e);
+  if (rc == LC_OK)
+    rc = history_store_open(pouch, ns, 0, &store, e);
+  while (rc == LC_OK) {
+    rc = store.ops->next(store.context, &name, e);
+    if (rc != LC_OK || !name)
+      break;
+    rc = store.ops->remove(store.context, name, e);
+  }
+  rc = lc_pouch_outbox_store_close(&store, rc, e);
+  if (rc == LC_OK)
+    rc = pouch->storage.ops->history_restore_open(pouch->storage.context, ns, 1,
+                                                  &floor, e);
+  if (rc == LC_OK)
+    rc = history_store_write(&floor, "floor", current, e);
+  return lc_pouch_outbox_store_close(&floor, rc, e);
+}
+
 static int history_visit_legacy(lc_pouch *pouch, const char *ns,
                                 lc_pouch_history_visit_fn visit, void *context,
                                 lc_error *error) {
@@ -596,6 +633,7 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
   char *path;
   lc_index_seq current_index_seq;
   lc_index_seq acknowledged_index_seq;
+  lc_index_seq restore_floor;
   int found;
   int rc;
 
@@ -645,7 +683,15 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
                                      LC_HISTORY_CONSUMER_START_AT_CURRENT
                                  ? current_index_seq
                                  : context->requested_acknowledged_index_seq;
-    if (acknowledged_index_seq > current_index_seq) {
+    rc = history_restore_floor(pouch, consumer->ns, &restore_floor, error);
+    if (rc != LC_OK) {
+      /* A failed floor read cannot establish a new retention promise. */
+    } else if (acknowledged_index_seq < restore_floor) {
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "Pouch history changed during restore; rescan "
+                        "before registering a new acknowledgement",
+                        NULL, "pouch_history_rescan_required", "pouch");
+    } else if (acknowledged_index_seq > current_index_seq) {
       rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                         "history consumer acknowledgement exceeds current "
                         "namespace sequence",

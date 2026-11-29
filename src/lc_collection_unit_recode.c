@@ -82,10 +82,10 @@ void lc_collection_unit_recode_close(lc_collection_unit_recode *work) {
   lc_free_with_allocator(&work->allocator, work->buffer);
   lc_free_with_allocator(&work->allocator, work);
 }
-int lc_collection_unit_recode_open(const lc_allocator *allocator,
-                                   lc_pouch_crypto *crypto,
-                                   lc_collection_unit_recode **out,
-                                   lc_error *e) {
+int lc_collection_unit_rekey_open(const lc_allocator *allocator,
+                                  lc_pouch_crypto *from, lc_pouch_crypto *to,
+                                  lc_collection_unit_recode **out,
+                                  lc_error *e) {
   lc_collection_unit_recode *work;
   int rc;
   if (out)
@@ -97,14 +97,14 @@ int lc_collection_unit_recode_open(const lc_allocator *allocator,
     return failure(e, LC_ERR_NOMEM, "cannot allocate unit converter");
   if (allocator)
     work->allocator = *allocator;
-  work->crypto = crypto;
+  work->crypto = to;
   work->encoded.impl = work;
   work->encoded.read = read_encoded;
   work->encoded.reset = reset_encoded;
   work->destination.impl = work;
   work->destination.write = write_encoded;
   work->buffer = lc_alloc_with_allocator(allocator, LC_CUR_CHUNK);
-  rc = work->buffer ? lc_pouch_crypto_reader_open(crypto, &work->reader, e)
+  rc = work->buffer ? lc_pouch_crypto_reader_open(from, &work->reader, e)
                     : failure(e, LC_ERR_NOMEM, "cannot allocate unit scratch");
   if (rc == LC_OK)
     *out = work;
@@ -112,6 +112,13 @@ int lc_collection_unit_recode_open(const lc_allocator *allocator,
     lc_collection_unit_recode_close(work);
   return rc;
 }
+int lc_collection_unit_recode_open(const lc_allocator *allocator,
+                                   lc_pouch_crypto *crypto,
+                                   lc_collection_unit_recode **out,
+                                   lc_error *e) {
+  return lc_collection_unit_rekey_open(allocator, crypto, crypto, out, e);
+}
+
 int lc_collection_unit_recode_run(lc_collection_unit_recode *work,
                                   lc_pouch_record_io input, lc_u64 at,
                                   lc_u64 stored, lc_pouch_record_io output,

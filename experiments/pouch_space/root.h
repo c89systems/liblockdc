@@ -11,6 +11,8 @@ typedef struct ps_root_options {
   lc_pouch_crypto_open_options crypto;
   /* Codec outputs share the logical Pouch owner's allocation domain. */
   const lc_allocator *crypto_allocator;
+  /* Private candidate uses the already resolved destination key. */
+  const lc_pouch_crypto *crypto_source;
   /* Creation uses crypto.compression_enabled. Reopen inherits the stored
    * policy unless explicit. A different explicit policy converts the complete
    * root before exclusive admission. An exclusive reopen finishes interrupted

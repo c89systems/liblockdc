@@ -14,6 +14,9 @@ int lc_collection_unit_recode_bound(lc_pouch_crypto *, lc_u64, lc_u64 *,
  * retains both byte owners until run returns. */
 int lc_collection_unit_recode_open(const lc_allocator *, lc_pouch_crypto *,
                                    lc_collection_unit_recode **, lc_error *);
+int lc_collection_unit_rekey_open(const lc_allocator *, lc_pouch_crypto *from,
+                                  lc_pouch_crypto *to,
+                                  lc_collection_unit_recode **, lc_error *);
 /* Appends a private unit to a distinct output owner, streaming decoded input
  * directly into its encoder. Verify encoded CRC, authentication and decoded
  * length before finalizing metadata and clearing PENDING. Preserve context,

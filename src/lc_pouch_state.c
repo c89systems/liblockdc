@@ -8956,6 +8956,34 @@ static int lc_pouch_state_recode_valid(const lc_pouch_state_entry *entry,
                         NULL, "pouch");
   return LC_OK;
 }
+
+static int lc_pouch_state_recode_input_open(
+    lc_pouch_state_recode_input *input, lc_pouch_crypto_reader **reader,
+    lc_pouch_crypto *crypto, lc_pouch_record_io io,
+    const lc_pouch_state_entry *entry, const char *binding, lc_error *error) {
+  const char *context = entry->payload_context && *entry->payload_context
+                            ? entry->payload_context
+                            : binding;
+  int rc;
+  memset(input, 0, sizeof(*input));
+  input->source.impl = input;
+  input->source.read = lc_pouch_state_recode_read;
+  input->source.reset = lc_pouch_state_recode_reset;
+  input->plain.impl = input;
+  input->plain.read = lc_pouch_state_recode_plain;
+  input->crc = (unsigned long)crc32(0L, Z_NULL, 0);
+  input->expected = entry->payload_span.payload_crc;
+  rc = lc_pouch_record_span_bind(
+      &input->span, io, entry->payload_span.payload_offset,
+      entry->payload_span.payload_length, NULL, 0, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_reader_open(crypto, reader, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_reader_bind_source(
+        *reader, context, binding, &input->source, entry->cipher_bytes,
+        entry->descriptor, &input->decoded, error);
+  return rc;
+}
 int lc_pouch_state_record_recode_bound(const lc_allocator *allocator,
                                        lc_pouch_crypto *crypto,
                                        const char *leaf,
@@ -9015,16 +9043,15 @@ int lc_pouch_state_record_recode_bound(const lc_allocator *allocator,
   return rc;
 }
 static int lc_pouch_state_record_recode_impl(
-    const lc_allocator *allocator, lc_pouch_crypto *crypto,
-    lc_pouch_record_io input_io, lc_pouch_record_io output, const char *leaf,
+    const lc_allocator *allocator, lc_pouch_crypto *source_crypto,
+    lc_pouch_crypto *target_crypto, lc_pouch_record_io input_io,
+    lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding, int preserve_type,
     int short_index_trailer, lc_pouch_state_entry *result, lc_error *error) {
   lc_pouch_state_recode_input input;
   lc_pouch_crypto_reader *reader = NULL;
-  lc_source *decoded = NULL;
   lc_pouch_state_entry request;
   lc_error local;
-  const char *context;
   int rc;
   lc_error_init(&local);
   if (!error)
@@ -9038,27 +9065,8 @@ static int lc_pouch_state_record_recode_impl(
                       NULL, "pouch");
     goto done;
   }
-  memset(&input, 0, sizeof(input));
-  input.source.impl = &input;
-  input.source.read = lc_pouch_state_recode_read;
-  input.source.reset = lc_pouch_state_recode_reset;
-  input.plain.impl = &input;
-  input.plain.read = lc_pouch_state_recode_plain;
-  input.crc = (unsigned long)crc32(0L, Z_NULL, 0);
-  input.expected = entry->payload_span.payload_crc;
-  context = entry->payload_context && *entry->payload_context
-                ? entry->payload_context
-                : binding;
-  rc = lc_pouch_record_span_bind(
-      &input.span, input_io, entry->payload_span.payload_offset,
-      entry->payload_span.payload_length, NULL, 0, error);
-  if (rc == LC_OK)
-    rc = lc_pouch_crypto_reader_open(crypto, &reader, error);
-  if (rc == LC_OK)
-    rc = lc_pouch_crypto_reader_bind_source(reader, context, binding,
-                                            &input.source, entry->cipher_bytes,
-                                            entry->descriptor, &decoded, error);
-  input.decoded = decoded;
+  rc = lc_pouch_state_recode_input_open(&input, &reader, source_crypto,
+                                        input_io, entry, binding, error);
   request = *entry;
   request.record_type =
       preserve_type || entry->record_type == LC_POUCH_COLLECTION_EDIT_BODY ||
@@ -9070,7 +9078,7 @@ static int lc_pouch_state_record_recode_impl(
           : LC_POUCH_STATE_RECORD_STATE_PUT;
   if (rc == LC_OK)
     rc = lc_pouch_state_record_append_inner(
-        allocator, crypto, output, leaf, &request, &input.plain, 0,
+        allocator, target_crypto, output, leaf, &request, &input.plain, 0,
         short_index_trailer, result, entry, binding, error);
 done:
   lc_pouch_crypto_reader_close(reader);
@@ -9083,9 +9091,20 @@ int lc_pouch_state_record_recode(
     lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding,
     lc_pouch_state_entry *result, lc_error *error) {
-  return lc_pouch_state_record_recode_impl(allocator, crypto, input, output,
-                                           leaf, entry, binding, 0, 0, result,
-                                           error);
+  return lc_pouch_state_record_recode_impl(allocator, crypto, crypto, input,
+                                           output, leaf, entry, binding, 0, 0,
+                                           result, error);
+}
+
+int lc_pouch_state_record_transfer_history(
+    const lc_allocator *allocator, lc_pouch_crypto *source_crypto,
+    lc_pouch_crypto *target_crypto, lc_pouch_record_io input,
+    lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *entry, const char *binding,
+    lc_pouch_state_entry *result, lc_error *error) {
+  return lc_pouch_state_record_recode_impl(allocator, source_crypto,
+                                           target_crypto, input, output, leaf,
+                                           entry, binding, 1, 0, result, error);
 }
 
 int lc_pouch_state_record_import_history(
@@ -9093,9 +9112,138 @@ int lc_pouch_state_record_import_history(
     lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
     const lc_pouch_state_entry *entry, const char *binding,
     lc_pouch_state_entry *result, lc_error *error) {
-  return lc_pouch_state_record_recode_impl(allocator, crypto, input, output,
-                                           leaf, entry, binding, 1, 0, result,
-                                           error);
+  return lc_pouch_state_record_transfer_history(allocator, crypto, crypto,
+                                                input, output, leaf, entry,
+                                                binding, result, error);
+}
+
+static char *lc_pouch_state_backup_binding(const lc_allocator *allocator,
+                                           const char *ns,
+                                           const lc_pouch_state_entry *entry) {
+  return lc_pouch_state_crypto_context(
+      allocator, ns, entry->key, entry->version,
+      lc_pouch_state_payload_class(entry->record_type, entry->object_link));
+}
+
+int lc_pouch_state_record_copy_body(const lc_allocator *allocator,
+                                    lc_pouch_crypto *source_crypto,
+                                    lc_pouch_crypto *target_crypto,
+                                    const char *ns, lc_pouch_record_io input,
+                                    lc_pouch_record_io output, const char *leaf,
+                                    const lc_pouch_state_entry *entry,
+                                    lc_pouch_state_entry *result,
+                                    lc_error *error) {
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate backup payload binding", NULL, NULL,
+                        "pouch");
+  rc = lc_pouch_state_record_transfer_history(
+      allocator, source_crypto, target_crypto, input, output, leaf, entry,
+      binding, result, error);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
+}
+
+int lc_pouch_state_record_backup_body(const lc_allocator *allocator,
+                                      lc_pouch_crypto *crypto, const char *ns,
+                                      lc_pouch_record_io io,
+                                      const lc_pouch_state_entry *entry,
+                                      lc_sink *sink, lc_error *error) {
+  lc_pouch_state_recode_input input;
+  lc_pouch_crypto_reader *reader = NULL;
+  EVP_MD_CTX *hash = NULL;
+  lc_pouch_state_hash_source hashed;
+  lc_error local;
+  char *binding = NULL, *etag = NULL;
+  unsigned char bytes[8192];
+  uint64_t remaining;
+  size_t got, count;
+  int rc;
+  lc_error_init(&local);
+  if (!error)
+    error = &local;
+  rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    goto done;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding) {
+    rc = lc_error_set(error, LC_ERR_NOMEM, 0,
+                      "cannot allocate backup payload binding", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  rc = lc_pouch_state_recode_input_open(&input, &reader, crypto, io, entry,
+                                        binding, error);
+  if (rc != LC_OK)
+    goto done;
+  hash = EVP_MD_CTX_new();
+  if (!hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1) {
+    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0,
+                      "cannot initialize backup payload hash", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  rc = lc_pouch_state_hash_source_init(&hashed, &input.plain, hash, error);
+  remaining = entry->bytes;
+  while (rc == LC_OK) {
+    count = remaining < sizeof(bytes) ? (size_t)remaining + 1 : sizeof(bytes);
+    got = lc_source_read(&hashed.pub, bytes, count, error);
+    rc = error->code;
+    if (rc != LC_OK)
+      break;
+    if (got > remaining || (!got && remaining)) {
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "backup payload length differs from canonical record",
+                        entry->key, NULL, "pouch");
+      break;
+    }
+    if (!got)
+      break;
+    remaining -= got;
+    if (!lc_sink_write(sink, bytes, got, error))
+      rc = error->code ? error->code : LC_ERR_TRANSPORT;
+  }
+  if (rc == LC_OK) {
+    etag = lc_pouch_state_hash_final(allocator, hash, error);
+    if (!etag)
+      rc = error->code;
+    else if (strcmp(etag, entry->etag))
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "backup payload etag differs from canonical record",
+                        entry->key, NULL, "pouch");
+  }
+done:
+  EVP_MD_CTX_free(hash);
+  lc_pouch_crypto_reader_close(reader);
+  lc_free_with_allocator(allocator, binding);
+  lc_free_with_allocator(allocator, etag);
+  lc_error_cleanup(&local);
+  return rc;
+}
+
+int lc_pouch_state_record_restore_body(
+    const lc_allocator *allocator, lc_pouch_crypto *crypto, const char *ns,
+    lc_pouch_record_io io, const char *leaf, const lc_pouch_state_entry *entry,
+    lc_source *source, lc_pouch_state_entry *result, lc_error *error) {
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate restore payload binding", NULL, NULL,
+                        "pouch");
+  rc = lc_pouch_state_record_append_inner(allocator, crypto, io, leaf, entry,
+                                          source, 0, 0, result, entry, binding,
+                                          error);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
 }
 
 static int lc_pouch_state_read_next_record(
@@ -10902,11 +11050,9 @@ void lc_pouch_state_snapshot_close(lc_pouch_state_snapshot *snapshot) {
   lc_free_with_allocator(&allocator, snapshot);
 }
 
-int lc_pouch_state_snapshot_capture(lc_pouch *pouch,
-                                    lc_pouch_storage_replay_fn visit,
-                                    void *context,
-                                    lc_pouch_state_snapshot **out,
-                                    lc_error *error) {
+static int lc_pouch_state_snapshot_capture_inner(
+    lc_pouch *pouch, lc_pouch_storage_replay_fn visit, void *context,
+    lc_pouch_state_snapshot **out, int archive, lc_error *error) {
   lc_pouch_namespace_logstore cache;
   lc_pouch_storage_replay_context replay;
   lc_pouch_state_snapshot *snapshot;
@@ -10931,7 +11077,8 @@ int lc_pouch_state_snapshot_capture(lc_pouch *pouch,
   /* Ordinary compaction may omit completed decisions, but cannot retire a
    * decision's source while any participant remains live. Resolve the whole
    * captured prefix before testing: historical staged PUTs are normal. */
-  if (rc == LC_OK && lc_pouch_state_cache_has_live_staged_records(&cache))
+  if (rc == LC_OK && !archive &&
+      lc_pouch_state_cache_has_live_staged_records(&cache))
     rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
                       "container live staged maintenance is pending", NULL,
                       "pouch_live_staged", "pouch");
@@ -10953,6 +11100,23 @@ int lc_pouch_state_snapshot_capture(lc_pouch *pouch,
   }
   *out = snapshot;
   return LC_OK;
+}
+
+int lc_pouch_state_snapshot_capture(lc_pouch *pouch,
+                                    lc_pouch_storage_replay_fn visit,
+                                    void *context,
+                                    lc_pouch_state_snapshot **out,
+                                    lc_error *error) {
+  return lc_pouch_state_snapshot_capture_inner(pouch, visit, context, out, 0,
+                                               error);
+}
+
+int lc_pouch_state_backup_capture(lc_pouch *pouch,
+                                  lc_pouch_storage_replay_fn visit,
+                                  void *context, lc_pouch_state_snapshot **out,
+                                  lc_error *error) {
+  return lc_pouch_state_snapshot_capture_inner(pouch, visit, context, out, 1,
+                                               error);
 }
 
 int lc_pouch_state_snapshot_visit(const lc_pouch_state_snapshot *snapshot,
@@ -20414,7 +20578,7 @@ static int lc_ps_recode_body(lc_pouch_recode *work, lc_pouch_recode_file *file,
                  : LC_OK;
   if (rc == LC_OK)
     rc = lc_pouch_state_record_recode_impl(
-        &work->pouch->allocator, work->pouch->crypto,
+        &work->pouch->allocator, work->pouch->crypto, work->pouch->crypto,
         lc_pouch_record_file_io(input), lc_pouch_record_file_io(fd),
         destination_leaf, entry, binding, 0, work->pouch->legacy_state_format,
         &result, error);
@@ -20425,10 +20589,10 @@ static int lc_ps_recode_body(lc_pouch_recode *work, lc_pouch_recode_file *file,
   return rc;
 }
 
-int lc_pouch_collection_record_recode(
-    lc_pouch *pouch, lc_pouch_crypto *crypto, const char *collection,
-    lc_pouch_record_io input, const char *source_leaf, lc_u64 offset,
-    lc_u64 limit, const lc_collection_recode_links *links,
+static int lc_pouch_collection_record_recode_inner(
+    lc_pouch *pouch, lc_pouch_crypto *from, lc_pouch_crypto *crypto,
+    const char *collection, lc_pouch_record_io input, const char *source_leaf,
+    lc_u64 offset, lc_u64 limit, const lc_collection_recode_links *links,
     lc_pouch_record_io output, const char *destination_leaf,
     lc_pouch_collection_record *out, lc_error *error) {
   lc_pouch_state_entry entry = {0}, modified, encoded = {0};
@@ -20490,9 +20654,9 @@ int lc_pouch_collection_record_recode(
       goto done;
     }
     started = 1;
-    rc = lc_pouch_state_record_recode_impl(&pouch->allocator, crypto, input,
-                                           output, destination_leaf, &entry,
-                                           context, 0, 1, &encoded, error);
+    rc = lc_pouch_state_record_recode_impl(
+        &pouch->allocator, from, crypto, input, output, destination_leaf,
+        &entry, context, 0, 1, &encoded, error);
     goto readback;
   }
   converted = current;
@@ -20622,6 +20786,28 @@ done:
   lc_pouch_state_entry_cleanup(&pouch->allocator, &encoded);
   lc_error_cleanup(&local);
   return rc;
+}
+
+int lc_pouch_collection_record_recode(
+    lc_pouch *pouch, lc_pouch_crypto *crypto, const char *collection,
+    lc_pouch_record_io input, const char *source_leaf, lc_u64 offset,
+    lc_u64 limit, const lc_collection_recode_links *links,
+    lc_pouch_record_io output, const char *destination_leaf,
+    lc_pouch_collection_record *out, lc_error *error) {
+  return lc_pouch_collection_record_recode_inner(
+      pouch, crypto, crypto, collection, input, source_leaf, offset, limit,
+      links, output, destination_leaf, out, error);
+}
+
+int lc_pouch_collection_record_rekey(
+    lc_pouch *pouch, lc_pouch_crypto *crypto, const char *collection,
+    lc_pouch_record_io input, const char *source_leaf, lc_u64 offset,
+    lc_u64 limit, const lc_collection_recode_links *links,
+    lc_pouch_record_io output, const char *destination_leaf,
+    lc_pouch_collection_record *out, lc_error *error) {
+  return lc_pouch_collection_record_recode_inner(
+      pouch, pouch ? pouch->crypto : NULL, crypto, collection, input,
+      source_leaf, offset, limit, links, output, destination_leaf, out, error);
 }
 
 int lc_pouch_state_recode_file(lc_pouch_recode *work,

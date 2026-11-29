@@ -883,6 +883,11 @@ static int history_markers_open(void *context, const char *ns, int create,
   ps_pouch_owner *owner = context;
   return ps_history_markers_open(owner->root, ns, create, out, e);
 }
+static int history_restore_open(void *context, const char *ns, int create,
+                                lc_pouch_outbox_store *out, lc_error *e) {
+  ps_pouch_owner *owner = context;
+  return ps_history_restore_open(owner->root, ns, create, out, e);
+}
 static const lc_pouch_storage_ops storage_ops = {check,
                                                  flush,
                                                  namespace_open,
@@ -918,7 +923,8 @@ static const lc_pouch_storage_ops storage_ops = {check,
                                                  namespace_state_lock,
                                                  namespace_state_unlock,
                                                  namespace_query_sequence,
-                                                 history_markers_open};
+                                                 history_markers_open,
+                                                 history_restore_open};
 
 ps_root *ps_pouch_state_root(lc_pouch *pouch) {
   ps_pouch_owner *owner;
@@ -1014,6 +1020,7 @@ int ps_pouch_state_open(const char *path, int create,
     root_options.storage.grow_on_write = options->grow_on_write;
     root_options.crypto.key_string = options->logical.crypto_key;
     root_options.crypto.key_file = options->logical.crypto_key_file;
+    root_options.crypto_source = options->crypto_source;
     root_options.compression_explicit = options->logical.compression != NULL;
   }
   rc = ps_root_open(path, create, &root_options, &owner->root, e);

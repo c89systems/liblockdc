@@ -1244,6 +1244,33 @@ int lc_pouch_crypto_open(const lc_allocator *allocator,
   return LC_OK;
 }
 
+int lc_pouch_crypto_clone(const lc_allocator *allocator,
+                          const lc_pouch_crypto *source,
+                          int compression_enabled, lc_pouch_crypto **out,
+                          lc_error *error) {
+  lc_pouch_crypto *copy;
+  if (!out)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "pouch key copy requires output", NULL, NULL, "pouch");
+  *out = NULL;
+  copy = lc_calloc_with_allocator(allocator, 1, sizeof(*copy));
+  if (!copy)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate pouch key copy", NULL, NULL, "pouch");
+  if (allocator)
+    copy->allocator = *allocator;
+  else
+    lc_allocator_init(&copy->allocator);
+  if (source && source->encryption_enabled) {
+    memcpy(copy->root_key, source->root_key, sizeof(copy->root_key));
+    memcpy(copy->data_key, source->data_key, sizeof(copy->data_key));
+    copy->encryption_enabled = 1;
+  }
+  copy->compression_enabled = compression_enabled != 0;
+  *out = copy;
+  return LC_OK;
+}
+
 void lc_pouch_crypto_close(lc_pouch_crypto *crypto) {
   lc_allocator allocator;
 

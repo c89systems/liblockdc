@@ -186,6 +186,10 @@ void ps_namespace_read_close(ps_namespace_window *);
  * callback error stops a visit without consuming the view; the next visit
  * starts at the captured beginning again. */
 int ps_namespace_view_open(ps_namespace *, ps_namespace_view **, lc_error *);
+/* All bound canonical ranges still retained for a registered history reader.
+ * Visit returns the original sequence of records without checkpoint slots. */
+int ps_namespace_history_view_open(ps_namespace *, ps_namespace_view **,
+                                   lc_error *);
 int ps_namespace_state_view_open(ps_namespace *, ps_namespace_view **,
                                  lc_error *);
 int ps_namespace_refresh_state(ps_namespace *,

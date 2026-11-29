@@ -373,7 +373,7 @@ static int recode_record(ps_collection_transform *c, transform_handle *source,
   if (rc == LC_OK)
     rc = lc_collection_record_leaf(c->output->id, target_leaf, e);
   if (rc == LC_OK)
-    rc = lc_pouch_collection_record_recode(
+    rc = lc_pouch_collection_record_rekey(
         c->pouch, c->target, c->id, input, leaf, offset, limit, &links,
         ps_collection_segment_io(c->output->segment), target_leaf,
         &c->converted, e);
@@ -402,8 +402,8 @@ static int transform_token(ps_collection_transform *c,
   memset(map, 0, sizeof(*map));
   if (rc == LC_OK && item->kind == LC_POUCH_COLLECTION_CHUNK) {
     if (!c->codec)
-      rc = lc_collection_unit_recode_open(&c->pouch->allocator, c->target,
-                                          &c->codec, e);
+      rc = lc_collection_unit_rekey_open(&c->pouch->allocator, c->pouch->crypto,
+                                         c->target, &c->codec, e);
     if (rc == LC_OK)
       rc = lc_collection_unit_recode_run(
           c->codec, ps_collection_segment_io(source->segment), item->offset,
@@ -691,11 +691,11 @@ static int finish(ps_collection_transform *c, lc_error *e) {
     c->done = 1;
   return rc;
 }
-int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
-                                 lc_pouch_crypto *target,
-                                 ps_collection_conversion *work, const char *id,
-                                 lc_u64 target_bytes,
-                                 ps_collection_transform **out, lc_error *e) {
+static int transform_open(ps_root *root, lc_pouch *pouch,
+                          lc_pouch_crypto *target,
+                          ps_collection_conversion *work, const char *id,
+                          lc_u64 target_bytes, int rekey,
+                          ps_collection_transform **out, lc_error *e) {
   ps_collection_transform *c;
   ps_space *space;
   uint64_t collection, reclaimed, skipped;
@@ -728,7 +728,7 @@ int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
   memcpy(c->id, id, LC_XID_STRING_SIZE);
   ps_collection_conversion_source_head(work, &c->source, &c->source_ref);
   rc = ps_collection_conversion_target_matches(work, target, e);
-  if (rc == LC_OK)
+  if (rc == LC_OK && !rekey)
     rc = ps_root_crypto_matches(root, target, e);
   if (rc == LC_OK)
     rc = ps_collection_conversion_release_cache(root, collection, e);
@@ -756,6 +756,25 @@ int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
   else
     ps_collection_transform_close(c);
   return rc;
+}
+
+int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
+                                 lc_pouch_crypto *target,
+                                 ps_collection_conversion *work, const char *id,
+                                 lc_u64 target_bytes,
+                                 ps_collection_transform **out, lc_error *e) {
+  return transform_open(root, pouch, target, work, id, target_bytes, 0, out, e);
+}
+
+int ps_collection_transform_rekey(ps_root *root, lc_pouch *pouch,
+                                  lc_pouch_crypto *target,
+                                  ps_collection_conversion *work,
+                                  const char *id, lc_u64 target_bytes,
+                                  ps_collection_transform **out, lc_error *e) {
+  if (!pouch || !pouch->single_writer)
+    return failure(e, LC_ERR_INVALID,
+                   "collection backup rekey requires an exclusive workspace");
+  return transform_open(root, pouch, target, work, id, target_bytes, 1, out, e);
 }
 int ps_collection_transform_step(ps_collection_transform *c, size_t limit,
                                  int *finished,

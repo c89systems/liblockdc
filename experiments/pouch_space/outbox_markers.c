@@ -13,7 +13,10 @@ typedef struct marker_store {
   char **names;
   size_t count, capacity, cursor;
 } marker_store;
-enum { HISTORY_MARKER = LC_POUCH_RETENTION_KIND_COUNT };
+enum {
+  HISTORY_MARKER = LC_POUCH_RETENTION_KIND_COUNT,
+  HISTORY_RESTORE_MARKER = HISTORY_MARKER + 1
+};
 static int failure(lc_error *e, int code, const char *message) {
   return lc_error_set(e, code, 0L, message, NULL, NULL, "pouch");
 }
@@ -29,7 +32,8 @@ int ps_outbox_marker_enter(ps_namespace *ns, int kind, const char *name,
   int rc = LC_OK;
   if (out)
     *out = NULL;
-  if (!ns || !name || !name[0] || !out || kind < -1 || kind > HISTORY_MARKER)
+  if (!ns || !name || !name[0] || !out || kind < -1 ||
+      kind > HISTORY_RESTORE_MARKER)
     return failure(e, LC_ERR_INVALID, "invalid outbox marker authority");
   pthread_mutex_lock(&ns->outbox);
   for (gate = ns->outbox_writers; gate; gate = gate->next)
@@ -309,6 +313,11 @@ int ps_outbox_markers_open(ps_root *root, const char *ns, int kind, int create,
 int ps_history_markers_open(ps_root *root, const char *ns, int create,
                             lc_pouch_outbox_store *out, lc_error *e) {
   return marker_store_open(root, ns, HISTORY_MARKER, create, out, e);
+}
+
+int ps_history_restore_open(ps_root *root, const char *ns, int create,
+                            lc_pouch_outbox_store *out, lc_error *e) {
+  return marker_store_open(root, ns, HISTORY_RESTORE_MARKER, create, out, e);
 }
 
 static int history_marker_present(void *context, const void *name,

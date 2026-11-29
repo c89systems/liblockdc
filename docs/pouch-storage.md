@@ -53,6 +53,14 @@ exchanges the directory and file atomically, and then reclaims the legacy data.
 An interrupted open can retry an unpublished import from the legacy root or
 finish cleanup after publication. Use the new SDK to open the resulting file.
 
+## Backup and restore
+
+Single-file roots support a compact checkpoint archive through the C client.
+The archive uses its own format version. Restore validates a private candidate
+and publishes it atomically at the destination pathname. The destination key
+continues to govern the restored store. See [Pouch backup and restore](pouch-backup.md)
+for merge, replacement, encryption, and recovery details.
+
 ## Durability and recovery
 
 The default `durable_sync=false` policy is NoSync. Completed publications are

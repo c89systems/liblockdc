@@ -264,8 +264,13 @@ int ps_root_open(const char *path, int create, const ps_root_options *options,
   }
   if (options->crypto_allocator)
     root->crypto_allocator = *options->crypto_allocator;
-  rc = lc_pouch_crypto_open(&root->crypto_allocator, &options->crypto,
-                            &root->crypto, &key_file, error);
+  if (options->crypto_source)
+    rc = lc_pouch_crypto_clone(&root->crypto_allocator, options->crypto_source,
+                               options->crypto.compression_enabled,
+                               &root->crypto, error);
+  else
+    rc = lc_pouch_crypto_open(&root->crypto_allocator, &options->crypto,
+                              &root->crypto, &key_file, error);
   lc_free_with_allocator(&root->crypto_allocator, key_file);
   if (rc == LC_OK)
     rc = ps_internal_open(path, create, &options->storage, 1, &root->space,

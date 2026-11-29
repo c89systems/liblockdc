@@ -16,6 +16,11 @@ typedef int (*ps_collection_import_parts_fn)(void *,
 int ps_collection_import(lc_pouch *, ps_namespace *, const char *, const char *,
                          const lc_collection_disk_head *,
                          ps_collection_import_parts_fn, void *, lc_error *);
+int ps_collection_import_candidate(lc_pouch *, ps_namespace *, const char *,
+                                   const char *,
+                                   const lc_collection_disk_head *,
+                                   ps_collection_import_parts_fn, void *,
+                                   int replace, lc_error *);
 int ps_pouch_import_legacy_collections(lc_pouch *source, lc_pouch *target,
                                        ps_namespace *, const char *,
                                        lc_error *);

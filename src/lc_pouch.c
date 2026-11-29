@@ -14,6 +14,7 @@
 #include "lc_pouch_recode.h"
 #include "lc_pouch_retention.h"
 #ifdef LOCKDC_POUCH_CONTAINER
+#include "backup.h"
 #include "migration.h"
 #endif
 
@@ -3765,6 +3766,69 @@ int lc_pouch_open_managed(const char *path, const lc_allocator *allocator,
   return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
                       "single-file Pouch is unavailable on this platform", path,
                       "pouch_container_unavailable", "pouch");
+#endif
+}
+
+static int lc_pouch_archive_client(lc_client *client, lc_pouch **out,
+                                   lc_error *error) {
+  lc_client_handle *handle = (lc_client_handle *)client;
+  *out = NULL;
+  if (!handle)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "Pouch archive operation requires a client", NULL, NULL,
+                        "pouch");
+  if (!handle->is_pouch || !handle->pouch)
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                        "Pouch archive operation requires a local client", NULL,
+                        NULL, "pouch");
+  *out = handle->pouch;
+  return LC_OK;
+}
+
+int lc_client_pouch_backup(lc_client *client, const char *path,
+                           const lc_pouch_backup_options *options,
+                           lc_error *error) {
+  lc_pouch *pouch;
+  int rc = lc_pouch_archive_client(client, &pouch, error);
+  if (rc != LC_OK)
+    return rc;
+#ifdef LOCKDC_POUCH_CONTAINER
+  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
+  if (rc == LC_OK) {
+    rc = ps_pouch_backup(pouch, path, options, error);
+    lc_pouch_writer_mode_operation_end(pouch);
+  }
+  return rc;
+#else
+  (void)options;
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                      "single-file Pouch backup is unavailable", path, NULL,
+                      "pouch");
+#endif
+}
+
+int lc_client_pouch_restore(lc_client *client, const char *path,
+                            const lc_pouch_restore_options *options,
+                            lc_string_list *affected_xa, lc_error *error) {
+  lc_pouch *pouch;
+  int rc;
+  if (affected_xa)
+    memset(affected_xa, 0, sizeof(*affected_xa));
+  rc = lc_pouch_archive_client(client, &pouch, error);
+  if (rc != LC_OK)
+    return rc;
+#ifdef LOCKDC_POUCH_CONTAINER
+  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
+  if (rc == LC_OK) {
+    rc = ps_pouch_restore(pouch, path, options, affected_xa, error);
+    lc_pouch_writer_mode_operation_end(pouch);
+  }
+  return rc;
+#else
+  (void)options;
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                      "single-file Pouch restore is unavailable", path, NULL,
+                      "pouch");
 #endif
 }
 

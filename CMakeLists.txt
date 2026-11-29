@@ -659,7 +659,8 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
         namespace_retention.c namespace_work.c outbox_markers.c query_index.c
         query_revision.c checkpoint_record.c checkpoint.c pouch.c maintenance.c
         coordination.c readiness.c crc.c migration_state.c migration_collection.c
-        migration.c migration_inventory.c
+        migration.c migration_inventory.c backup_archive.c backup_cut.c
+        backup_state.c backup_view.c backup_root.c backup_collection.c backup.c
     )
     list(TRANSFORM lc_pouch_container_sources PREPEND "${lc_pouch_container_dir}/")
     list(APPEND lc_sources ${lc_pouch_container_sources})

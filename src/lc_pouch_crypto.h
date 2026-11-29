@@ -29,6 +29,11 @@ int lc_pouch_crypto_open(const lc_allocator *allocator,
                          const lc_pouch_crypto_open_options *options,
                          lc_pouch_crypto **out, char **key_file_out,
                          lc_error *error);
+/* Own an independent copy of the resolved key with a selected codec policy.
+ * A NULL source selects plaintext. Key bytes stay in private crypto state. */
+int lc_pouch_crypto_clone(const lc_allocator *, const lc_pouch_crypto *,
+                          int compression_enabled, lc_pouch_crypto **,
+                          lc_error *);
 void lc_pouch_crypto_close(lc_pouch_crypto *crypto);
 int lc_pouch_crypto_enabled(const lc_pouch_crypto *crypto);
 int lc_pouch_crypto_compression_enabled(const lc_pouch_crypto *crypto);

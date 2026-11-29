@@ -256,6 +256,30 @@ See [storage and recovery](docs/pouch-storage.md),
 [upgrade and opening settings](docs/pouch-open-settings-api.md), and
 [container internals](docs/pouch-space.md).
 
+### Back up and restore a root
+
+The C client exposes `pouch_backup()` and `pouch_restore()`. Backup captures
+one consistent root checkpoint and streams a compact archive while writers can
+continue. Restore builds a private candidate, verifies it, and switches the
+root pathname atomically. Close old receivers and reopen at the same endpoint
+after a successful restore.
+
+```sh
+cmake --build --preset debug --target lc_example_pouch_archive
+
+build/debug/examples/lc_example_pouch_archive backup \
+  pouch:///var/lib/myapp/store /var/backups/myapp.pouch-backup
+build/debug/examples/lc_example_pouch_archive restore \
+  pouch:///var/lib/myapp/restored /var/backups/myapp.pouch-backup
+```
+
+Restore merges by default. Matching keys and collections come from the backup,
+and destination-only data survives. Use `--replace-existing` to make the
+archive authoritative for the whole root. The example accepts root and archive
+key files through `POUCH_ROOT_KEY_FILE` and `POUCH_ARCHIVE_KEY_FILE`.
+See [backup and restore](docs/pouch-backup.md) for key selection, history,
+prepared XA work, and retry behavior.
+
 ## Supported targets
 
 | Platform | Architectures | Libraries |
@@ -274,6 +298,7 @@ and the [release notes](CHANGELOG.md) before upgrading.
 | C handles, ownership and streaming | [C API](docs/c-api.md), [public header](include/lc/lc.h), [C examples](examples/) |
 | Lua installation, usage and embedding | [Lua SDK](docs/lua.md), [Lua examples](examples/lua/README.md) |
 | Pouch options, migration and codecs | [Opening Pouch](docs/pouch-open-settings-api.md), [compression](docs/pouch-compression.md) |
+| Online checkpoints and root recovery | [Backup and restore](docs/pouch-backup.md) |
 | Ordered journals and streamed appends | [Collections](docs/collections.md), [append writers](docs/collection-writer.md), [leases](docs/collection-leases.md), [atomic edits](docs/collection-edits.md) |
 | Per-object expiry | [State retention](docs/state-retention.md) |
 | Transactional messaging | [Inbox/outbox](docs/inbox-outbox.md), [dispatcher](docs/outbox-dispatch-architecture.md) |

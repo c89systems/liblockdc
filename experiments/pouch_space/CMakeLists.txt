@@ -58,6 +58,25 @@ if(LOCKDC_BUILD_TESTS OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 if(LOCKDC_BUILD_TESTS)
+  foreach(backup_case archive cut state collection)
+    set(backup_test pouch_space_backup_${backup_case})
+    add_executable(${backup_test}_test backup_${backup_case}_test.c)
+    target_include_directories(${backup_test}_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    if(backup_case STREQUAL "state")
+      target_compile_definitions(${backup_test}_test PRIVATE LOCKDC_TEST_BUILD=1)
+      target_link_libraries(${backup_test}_test PRIVATE pouch_space_test_experiment)
+    else()
+      target_link_libraries(${backup_test}_test PRIVATE pouch_space_experiment)
+    endif()
+    lc_configure_c_test_target(${backup_test}_test)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_CROSSCOMPILING)
+      add_test(NAME ${backup_test}
+        COMMAND ${backup_test}_test ${CMAKE_CURRENT_BINARY_DIR})
+      set_tests_properties(${backup_test} PROPERTIES TIMEOUT 30
+        LABELS "unit;local;pouch-space")
+    endif()
+  endforeach()
+
   # Same owner sources against the existing logical-engine test library, so
   # logical expiry clocks never alter filesystem writer-heartbeat clocks.
   add_library(pouch_space_test_experiment INTERFACE)
@@ -119,7 +138,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     DEPENDS pouch_space_platform_test pouch_space_coordination_test pouch_space_test)
   if(TARGET pouch_space_lease_test)
     add_dependencies(pouch_space_smoke pouch_space_lease_test
-      pouch_space_client_test pouch_space_compaction_test)
+      pouch_space_client_test pouch_space_compaction_test
+      pouch_space_backup_archive_test pouch_space_backup_cut_test
+      pouch_space_backup_state_test pouch_space_backup_collection_test)
     function(pouch_space_darwin_case name target timeout_seconds)
       if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME ${name} COMMAND ${target} ${CMAKE_CURRENT_BINARY_DIR} ${ARGN})

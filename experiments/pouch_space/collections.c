@@ -1524,14 +1524,17 @@ static int import_part(void *context, lc_u64 id, lc_pouch_record_io input,
   return rc;
 }
 
-int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,
-                         const char *id, const lc_collection_disk_head *head,
-                         ps_collection_import_parts_fn parts, void *context,
-                         lc_error *e) {
+int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
+                                   const char *name, const char *id,
+                                   const lc_collection_disk_head *head,
+                                   ps_collection_import_parts_fn parts,
+                                   void *context, int replace, lc_error *e) {
   ps_collection_owner *owner;
   collection_import work;
   ps_owned_status status;
   lc_collection *check = NULL;
+  ps_catalog_view *previous = NULL;
+  ps_catalog_info prior;
   int rc;
 
   owner = allocate_owner(ns, name, &target->allocator, e);
@@ -1554,10 +1557,17 @@ int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,
     rc = ps_namespace_work_ensure(ns, LC_POUCH_STORAGE_WORK_COLLECTION, 0, e);
   if (rc == LC_OK)
     rc = ps_collection_segment_status(owner->identity, &status, NULL, e);
+  if (rc == LC_OK && replace)
+    rc = ps_catalog_get(space(owner), ns->identity.owner, PS_CATALOG_COLLECTION,
+                        name, strlen(name), &previous, e);
+  if (rc == LC_OK && previous)
+    rc = ps_catalog_view_info(previous, &prior, e);
   if (rc == LC_OK)
     rc = ps_catalog_put(space(owner), NULL, ns->identity.owner,
-                        PS_CATALOG_COLLECTION, name, strlen(name), NULL,
-                        key_for(owner, 0U), &status.ref, &owner->binding, e);
+                        PS_CATALOG_COLLECTION, name, strlen(name),
+                        previous ? &prior.revision : NULL, key_for(owner, 0U),
+                        &status.ref, &owner->binding, e);
+  ps_catalog_view_close(previous);
   if (rc != LC_OK) {
     owner_free(owner, 1);
     return rc;
@@ -1568,6 +1578,14 @@ int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,
   if (check)
     check->close(check);
   return rc;
+}
+
+int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,
+                         const char *id, const lc_collection_disk_head *head,
+                         ps_collection_import_parts_fn parts, void *context,
+                         lc_error *e) {
+  return ps_collection_import_candidate(target, ns, name, id, head, parts,
+                                        context, 0, e);
 }
 
 static int stale(int rc, const lc_error *e) {
