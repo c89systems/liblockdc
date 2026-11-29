@@ -58,8 +58,10 @@ finish cleanup after publication. Use the new SDK to open the resulting file.
 Single-file roots support a compact checkpoint archive through the C client.
 The archive uses its own format version. Restore validates a private candidate
 and publishes it atomically at the destination pathname. The destination key
-continues to govern the restored store. See [Pouch backup and restore](pouch-backup.md)
-for merge, replacement, encryption, and recovery details.
+continues to govern the restored store. Open clients follow the published root
+on their next root operation. Check the selected root after a publication
+sync error. See [Pouch backup and restore](pouch-backup.md) for merge,
+replacement, encryption, and recovery details.
 
 ## Durability and recovery
 

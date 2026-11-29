@@ -196,7 +196,7 @@ The appended `lc_pouch_settings.disable_migration` field and the new client,
 lease, and sink methods change public layouts. Rebuild C consumers, Lua native
 bindings and the optional PostgreSQL provider against the matching core SDK.
 The provider's own ABI remains **0**. See the
-[upgrade notes](../CHANGELOG.md#upgrading-from-031x).
+[upgrade notes](../CHANGELOG.md#upgrading-a-multifile-pouch-root).
 
 The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
@@ -214,6 +214,15 @@ outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-mu
 Shared-library ABI and on-disk format versions are independent. Earlier
 source migrations remain documented in the [release notes](../CHANGELOG.md).
 
+## Single-file Pouch archives
+
+Use `lc_client_pouch_backup()` and `lc_client_pouch_restore()` or their client
+methods. After cutover, keep using the same `lc_client` and acquire fresh
+leases and delivery claims as needed. If you retain durable namespace history,
+use `lc_client_new_history_consumer_with_rescan()` to supply the rebuild
+callback for merges that invalidate its baseline. See
+[backup and restore](pouch-backup.md) for options and recovery behavior.
+
 ## Runnable examples
 
 These complete programs include configuration, logging, errors and cleanup:
@@ -224,7 +233,7 @@ These complete programs include configuration, logging, errors and cleanup:
 | [Acquire for update](../examples/acquire_for_update.c) | Callback-scoped snapshot and commit/rollback |
 | [State stream roundtrip](../examples/state_stream_roundtrip.c) | Explicit byte sources and sinks |
 | [Collection journal](../examples/collection_journal.c) | Ordered entries, selection and journal operations |
-| [Pouch archive](../examples/pouch_archive.c) | Backup, merge or replacement restore, and XA reports |
+| [Pouch archive](../examples/pouch_archive.c) | Backup, merge or replacement restore, XA reports, and use of the same client after restore |
 | [Outbox producer](../examples/outbox_producer.c) | Transactional messaging with an independent dispatcher |
 
 The [Lua examples](../examples/lua/README.md) use the shipped `lockdc` facade.

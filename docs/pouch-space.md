@@ -24,6 +24,14 @@ allows cleanup to resume after a process exits. Before publication, the legacy
 directory remains authoritative and a later open can rebuild the candidate.
 See [the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
 
+Backup pins immutable state and collection views at a common publication cut
+for the archive writer. Restore builds and syncs a private candidate, then
+compares the live destination against the captured cut under the publication
+lock before replacing the path. A client opens the new generation on its next
+root operation. Outstanding mutations, leases, and delivery claims stay
+bound to their original generation. See [backup and restore](pouch-backup.md)
+for the operator-facing recovery contract.
+
 ## Observable behavior
 
 - Preserve lease ownership, expiry, fencing, and preconditions. Preserve

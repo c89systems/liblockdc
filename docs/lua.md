@@ -599,6 +599,17 @@ Use a stable consumer ID and register it before producing history that must be
 retained. A slow cursor can retain more on-disk history, but normal Pouch open,
 read, query, and mutation paths never enumerate consumer records.
 
+Use the shell example for [backup and restore](pouch-backup.md). After restore
+through the C tool, the Lua client follows the destination on its next root
+operation. If `history:advance()` is the first consumer call after cutover,
+it reports the restored acknowledgement. Continue from that position.
+
+If the consumer reports `pouch_history_rescan_required`, rebuild the
+projection from the restored data, close the old history handle, and register
+the same identity at the rebuilt position. You can pause writers through the
+rebuild and registration to use `start_at_current = true`. The automatic rescan
+callback is available through the [C API](pouch-backup.md#resume-a-durable-history-consumer).
+
 ## Inbox/outboxes
 
 `client:new_outbox(config)` creates a threadless inbox/outbox producer. Its

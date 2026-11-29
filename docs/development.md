@@ -152,6 +152,17 @@ make test-host
 
 `make test` is the short alias for the sanitizer-instrumented debug suite.
 
+To run just the Pouch backup and restore regressions after `make build`:
+
+```sh
+ctest --preset debug -R '^pouch_space_backup_' --no-tests=error
+```
+
+The suite checks invalid archives, interrupted staging, concurrent writes,
+prepared XA, and client recovery. The restore fault cases inject disk
+exhaustion and sync failures before and after publication, check staging
+cleanup, and retry a blocked reopen through the same client.
+
 Run the non-host cross release suites:
 
 ```bash

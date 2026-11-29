@@ -4919,6 +4919,8 @@ struct lc_history_consumer {
   /*
    * Durably advances the acknowledgement. The value must be monotonic and no
    * greater than the current namespace sequence.
+   * If advance is the first consumer operation after a root cutover, it
+   * reports the restored or rescanned position. Continue from that position.
    */
   int (*advance)(lc_history_consumer *self, lc_index_seq acknowledged_index_seq,
                  lc_history_consumer_position *out, lc_error *error);
@@ -5258,7 +5260,8 @@ struct lc_client {
                              lc_xa_coordinator **out, lc_error *error);
   /* Write a compact checkpoint archive of this single-file Pouch root.
    * The archive path must be absent. NULL options inherit the root key.
-   * LC_ERR_PENDING means capture raced with root changes and can be retried. */
+   * LC_ERR_PENDING means capture raced with root changes and can be retried.
+   * A publication sync error can leave the new archive visible. */
   int (*pouch_backup)(lc_client *self, const char *archive_path,
                       const lc_pouch_backup_options *options, lc_error *);
   /* Restore into this single-file Pouch root. Merge replaces matching keys
@@ -5266,13 +5269,19 @@ struct lc_client {
    * Clients opened on this pathname follow the cutover on their next root
    * operation. Existing leases and other generation-bound receivers remain
    * fenced. An operation racing the cutover can return pouch_root_replaced.
+   * Failures before publication leave the original pathname selected.
+   * A publication sync error can leave the restored root visible. Check the
+   * expected data through this client before retrying restore.
+   * If reopen returns pouch_root_busy, retry the root operation after the
+   * competing owner closes.
    * The optional output receives owned XA transaction IDs on both an XA
    * refusal and a forced cutover. Release it with lc_string_list_cleanup(). */
   int (*pouch_restore)(lc_client *self, const char *archive_path,
                        const lc_pouch_restore_options *options,
                        lc_string_list *affected_xa, lc_error *);
-  /* Opens a history consumer that rescans when its restored registration
-   * needs a new baseline. The consumer borrows context until close. */
+  /* Opens a history consumer that calls rescan synchronously when a
+   * restored registration needs a fresh baseline. The consumer borrows
+   * context until close. A saved acknowledgement is reused when available. */
   int (*new_history_consumer_with_rescan)(lc_client *,
                                           const lc_history_consumer_config *,
                                           lc_history_rescan_fn, void *context,
@@ -6418,7 +6427,10 @@ void lc_outbox_participant_close(lc_outbox_participant *participant);
 int lc_history_consumer_get_position(lc_history_consumer *consumer,
                                      lc_history_consumer_position *out,
                                      lc_error *error);
-/* Durably advances a history consumer's monotonic acknowledgement. */
+/* Durably advances a history consumer's monotonic acknowledgement.
+ * If advance is the first consumer operation after cutover, it reports the
+ * restored or rescanned position.
+ */
 int lc_history_consumer_advance(lc_history_consumer *consumer,
                                 lc_index_seq acknowledged_index_seq,
                                 lc_history_consumer_position *out,

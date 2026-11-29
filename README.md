@@ -258,21 +258,25 @@ See [storage and recovery](docs/pouch-storage.md),
 
 ### Back up and restore a root
 
-The C client exposes `pouch_backup()` and `pouch_restore()`. Backup captures
-one consistent root checkpoint and streams a compact archive while writers can
-continue. Restore builds a private candidate, verifies it, and switches the
-root pathname atomically. Connected C clients follow the restored root through
-their existing `lc_client` handles. Managed consumers and outbox dispatchers
-resume on the restored data. Leases and delivery claims acquired before the
-cutover remain fenced.
+The C client exposes `pouch_backup()` and `pouch_restore()` for single-file
+Pouch roots. Backup captures one consistent root checkpoint and streams it into
+one compact archive file. Writers can continue while the archive is written.
+Restore builds a private candidate, verifies it, and switches the root pathname
+atomically. Connected clients follow the restored root through their existing
+`lc_client` handles on their next root operation. Queue watches, managed
+consumers, and outbox dispatchers resume on the restored data. Leases and
+delivery claims acquired before the cutover remain fenced.
 
 ```sh
-cmake --build --preset debug --target lc_example_pouch_archive
+cmake --build --preset debug --target \
+  lc_example_collection_journal lc_example_pouch_archive
 
-build/debug/examples/lc_example_pouch_archive backup \
-  pouch:///var/lib/myapp/store /var/backups/myapp.pouch-backup
-build/debug/examples/lc_example_pouch_archive restore \
-  pouch:///var/lib/myapp/restored /var/backups/myapp.pouch-backup
+work=$(mktemp -d)
+./build/debug/examples/lc_example_collection_journal "pouch://$work/store"
+./build/debug/examples/lc_example_pouch_archive backup \
+  "pouch://$work/store" "$work/app.pouch-backup"
+./build/debug/examples/lc_example_pouch_archive restore \
+  "pouch://$work/restored" "$work/app.pouch-backup"
 ```
 
 Restore merges by default. Matching keys and collections come from the backup,

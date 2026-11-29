@@ -2,7 +2,8 @@
 
 Use an open `pouch://` client to back up or restore a single-file root on a
 supported platform. The C receiver and free-function entry points accept the
-same options.
+same options. The [command-line walkthrough](../README.md#back-up-and-restore-a-root)
+also works for single-file roots used by Lua clients.
 
 ## Create an archive
 
@@ -12,10 +13,11 @@ int rc = client->pouch_backup(client, "/var/backups/app.pouch-backup",
                               &backup, &error);
 ```
 
-The archive pathname must be absent. Zero options, or a NULL options pointer,
-inherit the source's resolved key. Use `archive_key` or `archive_key_file` to
-choose an independent key. A plaintext root produces a plaintext archive by
-default and can also produce an encrypted archive with an explicit key.
+Each backup produces one archive file. The archive pathname must be absent.
+Zero options, or a NULL options pointer, inherit the source's resolved key.
+Use `archive_key` or `archive_key_file` to choose an independent key. A
+plaintext root produces a plaintext archive by default and can also produce
+an encrypted archive with an explicit key.
 
 Backup selects one root-wide publication boundary. It captures immutable state
 and collection views between matching observations of that boundary. Writers
@@ -30,7 +32,9 @@ for registered consumers. It omits rebuildable indexes and allocator capacity.
 The archive envelope has its own format version, lengths, payload checks, and
 an authenticated codec for encrypted files. A private sibling file is synced
 before publication. Collection compaction uses additional private workspace
-for one collection at a time.
+for one collection at a time. If the final publication sync fails, the
+archive pathname can already contain the new file. Use another absent path
+when retrying the backup.
 
 ## Restore an archive
 
@@ -57,35 +61,54 @@ positions. A merge that changes a namespace's history requires its history
 consumers to rescan.
 
 Restore verifies and synchronizes a private candidate before switching the
-pathname. Merge checks that the destination still matches the cut used to seed
-the candidate and retries when a writer advances that cut. If the destination
-keeps changing, restore returns `LC_ERR_PENDING`. A retry starts from a newer
-cut. Each `lc_client` opened through that pathname follows the new root on its
-next root operation. This also applies to clients in other processes. Queue
-watches, managed consumer services, and outbox dispatchers resume on the new
-root. An operation in progress at cutover can return `pouch_root_replaced`.
-Check its outcome before retrying a mutation. Close and reacquire retained
-leases, delivery claims, collection receivers, and outbox producers as needed.
-Explicit transaction participants retain their recovery evidence.
+pathname. Both modes compare the destination against the captured cut just
+before publication. Merge uses that same cut to seed the candidate. If a
+writer advances the cut, restore retries from a new capture. Persistent
+changes return `LC_ERR_PENDING` with `pouch_restore_target_changed`.
 
-An unresolved prepared XA branch affected by restore returns
-`pouch_restore_prepared_xa` and reports the transaction IDs through
-`affected_xa`. Resolve the transactions first or set `force=true` to proceed.
-A forced restore still reports the affected IDs for reconciliation with the
-external participants. Always release the list with `lc_string_list_cleanup()`.
-
-The input archive remains available for later restores. Allow disk space for
-the destination, candidate, and collection workspace to coexist. A wrong key
-or incomplete archive fails before switching the root. If publication reports
-a sync error, check the destination through the existing client before
-retrying. A subsequent operation at the same pathname reclaims any abandoned
-private candidate. An in-place destination requires one filesystem link.
-If a damaged root cannot be opened, restore to a new pathname and point the
-application at the recovered root.
+When restore would displace unresolved prepared XA work, it returns
+`LC_ERR_PENDING` with `pouch_restore_prepared_xa` and reports the transaction IDs
+through `affected_xa`. Resolve the transactions first or set `force=true` to
+proceed. A forced restore still reports the affected IDs for reconciliation
+with the external participants. Release the list with
+`lc_string_list_cleanup()`.
 
 The [complete example](../examples/pouch_archive.c) builds as
 `lc_example_pouch_archive` and reads optional key file paths from
-`POUCH_ROOT_KEY_FILE` and `POUCH_ARCHIVE_KEY_FILE`.
+`POUCH_ROOT_KEY_FILE` and `POUCH_ARCHIVE_KEY_FILE`. Use
+`--replace-existing`, `--force`, and `--plaintext-archive` to select the
+corresponding restore options.
+
+## Continue after cutover
+
+Each `lc_client` opened through the destination pathname follows the new root
+on its next root operation, including clients in other processes. Queue
+watches, managed consumer services, and outbox dispatchers resume on the new
+root. If admission returns `pouch_root_busy`, retry the root operation on the
+same client after the competing owner closes.
+
+Pre-cutover leases and delivery claims remain fenced. Reacquire them and
+open fresh collection and outbox producer receivers as needed. An in-flight
+operation can return `pouch_root_replaced`. Check the outcome before retrying a
+mutation. Explicit transaction participants retain their recovery evidence.
+
+## Recover from a failed restore
+
+Allow disk space for the destination, candidate, and collection workspace to
+coexist. The input archive remains available for later restores. An in-place
+destination requires one filesystem link.
+
+- **Before the pathname switch.** An incorrect archive key, incomplete archive,
+  failed candidate allocation, or failed candidate sync leaves the original
+  root selected. Correct the cause and retry the restore. A subsequent restore
+  at the same pathname reclaims staging files left by an interrupted process.
+- **After the pathname switch.** A publication sync error can return
+  `LC_ERR_TRANSPORT` with the restored root already visible. Inspect the
+  expected data through a new root operation on the existing client before
+  retrying the restore. A successful read identifies the currently visible
+  root. A successful publication barrier confirms durability.
+- **Damaged destination.** If the root cannot open, restore to a new pathname
+  and point the application at the recovered root.
 
 ## Resume a durable history consumer
 
@@ -113,11 +136,14 @@ int rc = client->new_history_consumer_with_rescan(
 
 Implement `app_replace_projection` using `snapshot->visit(snapshot, visitor,
 context, error)`. Each visitor call receives one committed namespace state
-or object record and a borrowed body source. The view stays consistent while
-writers continue. Return `LC_OK` only after the rebuilt projection is durable.
-A failed callback leaves the acknowledgement unchanged and can be attempted
-again. A successful callback acknowledges the snapshot's exact baseline.
-Consume any later history from the position returned by the library.
+or object record and a borrowed one-pass body source. The snapshot is valid
+during the rescan callback, and each record and body are valid during their
+visitor call. The view stays consistent while writers continue. Leave the
+consumer open and issue further operations on it after the callback returns.
+Return `LC_OK` only after the rebuilt projection is durable. A failed callback
+leaves the acknowledgement unchanged so a later consumer operation can retry
+the rescan. A successful rescan acknowledges the snapshot baseline. Consume
+later history from the position returned by the library.
 
 If a full replacement contains the consumer's saved position, the existing
 consumer resumes from that position without calling the rescan handler. When

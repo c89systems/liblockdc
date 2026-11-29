@@ -17,6 +17,13 @@
   receiver methods. Existing standalone entry points remain available.
 - Provide standalone read, reset, and write operations for the source and
   sink receiver handles.
+- Add compact online backup and atomic merge or replacement restore for
+  single-file Pouch. Archives inherit the source key by default and can use
+  a separate key. See [backup and restore](docs/pouch-backup.md).
+- Follow restored roots through existing clients, queue watches, managed
+  consumers, and outbox dispatchers. Existing leases and delivery claims
+  stay fenced. History consumers can rebuild from a pinned snapshot after
+  a merge or resume from a saved acknowledgement after replacement.
 
 ### Upgrading a multifile Pouch root
 
