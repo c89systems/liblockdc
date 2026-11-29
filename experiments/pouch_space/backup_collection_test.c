@@ -3,9 +3,13 @@
 #include "lc_pouch_crypto.h"
 #include "namespace.h"
 #include "pouch_internal.h"
+#include "space_internal.h"
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -24,13 +28,100 @@ static void check(int rc, lc_error *e) {
   REQUIRE(rc == LC_OK);
 }
 
+typedef enum restore_fault_kind {
+  CANDIDATE_DISK_FULL,
+  CANDIDATE_SYNC_FAILURE,
+  PUBLICATION_SYNC_FAILURE
+} restore_fault_kind;
+
+typedef struct restore_fault {
+  restore_fault_kind kind;
+  const char *path;
+  struct stat original;
+  struct stat parent;
+  int candidate_initialized;
+  int hits;
+} restore_fault;
+
+static __thread restore_fault *armed_fault;
+
+static int same_file(const struct stat *a, const struct stat *b) {
+  return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static int candidate_reserve(void *arg, int fd, off_t offset, off_t bytes) {
+  restore_fault *fault = arg;
+  (void)fd;
+  (void)offset;
+  (void)bytes;
+  ++fault->hits;
+  errno = ENOSPC;
+  return -1;
+}
+
+static int candidate_sync(void *arg, int fd) {
+  restore_fault *fault = arg;
+  if (fault->candidate_initialized && !fault->hits) {
+    ++fault->hits;
+    errno = EIO;
+    return -1;
+  }
+  return ps_native_io.sync(ps_native_io.context, fd);
+}
+
+int __real_ps_pouch_state_open(const char *, int, const lc_allocator *,
+                               const ps_pouch_state_options *, lc_pouch **,
+                               lc_error *);
+
+int __wrap_ps_pouch_state_open(const char *path, int create,
+                               const lc_allocator *a,
+                               const ps_pouch_state_options *options,
+                               lc_pouch **out, lc_error *e) {
+  restore_fault *fault = armed_fault;
+  ps_pouch_state_options configured;
+  ps_io io;
+  int rc;
+  if (!fault || fault->kind == PUBLICATION_SYNC_FAILURE || !create ||
+      !options || !options->defer_workers)
+    return __real_ps_pouch_state_open(path, create, a, options, out, e);
+  configured = *options;
+  io = ps_native_io;
+  io.context = fault;
+  if (fault->kind == CANDIDATE_DISK_FULL)
+    io.reserve = candidate_reserve;
+  else
+    io.sync = candidate_sync;
+  configured.io = &io;
+  rc = __real_ps_pouch_state_open(path, create, a, &configured, out, e);
+  fault->candidate_initialized = rc == LC_OK;
+  return rc;
+}
+
+int __real_fsync(int fd);
+
+int __wrap_fsync(int fd) {
+  restore_fault *fault = armed_fault;
+  struct stat synced, current;
+  /* Fail the directory barrier after rename, leaving the new inode visible. */
+  if (fault && fault->kind == PUBLICATION_SYNC_FAILURE && !fault->hits &&
+      fstat(fd, &synced) == 0 && same_file(&synced, &fault->parent) &&
+      lstat(fault->path, &current) == 0 &&
+      !same_file(&current, &fault->original)) {
+    ++fault->hits;
+    errno = EIO;
+    return -1;
+  }
+  return __real_fsync(fd);
+}
+
 static void join(char *out, size_t capacity, const char *dir,
                  const char *leaf) {
   int n = snprintf(out, capacity, "%s/%s", dir, leaf);
   REQUIRE(n > 0 && (size_t)n < capacity);
 }
 
-static lc_client *open_client(const char *path, const char *key, lc_error *e) {
+static lc_client *open_client(const char *path, const char *key,
+                              int single_writer, lc_error *e) {
   char endpoint[4200];
   const char *endpoints[1] = {endpoint};
   lc_client_config config;
@@ -41,7 +132,7 @@ static lc_client *open_client(const char *path, const char *key, lc_error *e) {
   lc_client_config_init(&config);
   lc_pouch_settings_init(&settings);
   settings.set_mask = LC_POUCH_SETTING_SINGLE_WRITER;
-  settings.single_writer = 0;
+  settings.single_writer = single_writer;
   config.endpoints = endpoints;
   config.endpoint_count = 1;
   config.pouch_crypto_key = key;
@@ -451,7 +542,7 @@ static void follow_in_child(const char *root, const char *key, int wake,
   lc_collection *collection;
   char signal;
   REQUIRE(read(wake, &signal, 1) == 1);
-  client = open_client(root, key, &e);
+  client = open_client(root, key, 0, &e);
   collection = get(client, "events", 0, &e);
   verify_document(collection, 0, 24, 'o', &e);
   lc_collection_close(collection);
@@ -464,8 +555,91 @@ static void follow_in_child(const char *root, const char *key, int wake,
   lc_error_cleanup(&e);
 }
 
+static void no_staged_files(const char *directory) {
+  DIR *dir = opendir(directory);
+  struct dirent *entry;
+  REQUIRE(dir != NULL);
+  for (;;) {
+    errno = 0;
+    entry = readdir(dir);
+    if (!entry)
+      break;
+    REQUIRE(strncmp(entry->d_name, ".pouch-backup-", 14) != 0);
+  }
+  REQUIRE(errno == 0 && closedir(dir) == 0);
+}
+
+static void restore_through_faults(lc_client *client, const char *directory,
+                                   const char *path, const char *key,
+                                   const char *archive,
+                                   const lc_pouch_restore_options *options,
+                                   lc_error *e) {
+  static const struct {
+    restore_fault_kind kind;
+    int error_number;
+    const char *message;
+  } cases[] = {{CANDIDATE_DISK_FULL, ENOSPC, "container preallocation failed"},
+               {CANDIDATE_SYNC_FAILURE, EIO, "container sync failed"},
+               {PUBLICATION_SYNC_FAILURE, EIO,
+                "cannot sync Pouch publication directory"}};
+  restore_fault fault = {0};
+  struct stat current;
+  lc_collection_config config;
+  lc_collection *collection = get(client, "events", 1, e);
+  lc_client *exclusive;
+  size_t i;
+
+  (void)append(collection, "old-events", 24, 'o', e);
+  lc_collection_close(collection);
+  fault.path = path;
+  REQUIRE(lstat(path, &fault.original) == 0 &&
+          stat(directory, &fault.parent) == 0);
+  for (i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+    int rc;
+    fault.kind = cases[i].kind;
+    fault.hits = fault.candidate_initialized = 0;
+    armed_fault = &fault;
+    rc = client->pouch_restore(client, archive, options, NULL, e);
+    armed_fault = NULL;
+    REQUIRE(fault.hits == 1 && rc == LC_ERR_TRANSPORT);
+    REQUIRE(e->detail && !strcmp(e->detail, strerror(cases[i].error_number)));
+    REQUIRE(e->message && !strcmp(e->message, cases[i].message));
+    lc_error_cleanup(e);
+    no_staged_files(directory);
+    REQUIRE(lstat(path, &current) == 0);
+    if (fault.kind != PUBLICATION_SYNC_FAILURE) {
+      REQUIRE(same_file(&current, &fault.original));
+      collection = get(client, "events", 0, e);
+      verify_document(collection, 0, 24, 'o', e);
+      lc_collection_close(collection);
+    }
+  }
+  REQUIRE(!same_file(&current, &fault.original));
+
+  /* Hold real exclusive admission on the published root while the original
+   * shared client makes its first attempt to follow it. */
+  exclusive = open_client(path, key, 1, e);
+  collection = get(exclusive, "events", 0, e);
+  verify_document(collection, 0, 40, 'a', e);
+  lc_collection_close(collection);
+  collection = NULL;
+  lc_collection_config_init(&config);
+  config.ns = "app";
+  config.name = "events";
+  REQUIRE(client->open_collection(client, &config, &collection, e) ==
+              LC_ERR_INVALID &&
+          !collection);
+  REQUIRE(e->server_code && !strcmp(e->server_code, "pouch_root_busy"));
+  lc_error_cleanup(e);
+  lc_client_close(exclusive);
+  collection = get(client, "events", 0, e);
+  verify_document(collection, 0, 40, 'a', e);
+  lc_collection_close(collection);
+}
+
 int main(int argc, char **argv) {
   char directory[4096], from[4096], to[4096], fresh[4096], archive[4096];
+  char faulted[4096];
   char *from_key = NULL, *to_key = NULL, *archive_key = NULL;
   lc_client *source, *target, *peer;
   lc_collection *col;
@@ -492,6 +666,7 @@ int main(int argc, char **argv) {
   join(from, sizeof(from), directory, "from");
   join(to, sizeof(to), directory, "to");
   join(fresh, sizeof(fresh), directory, "fresh");
+  join(faulted, sizeof(faulted), directory, "faulted");
   join(archive, sizeof(archive), directory, "archive");
   lc_error_init(&e);
   check(lc_pouch_crypto_generate_key_string(&from_key, &e), &e);
@@ -508,9 +683,9 @@ int main(int argc, char **argv) {
   }
   close(wake[0]);
   close(ready[1]);
-  source = open_client(from, from_key, &e);
-  target = open_client(to, to_key, &e);
-  peer = open_client(to, to_key, &e);
+  source = open_client(from, from_key, 0, &e);
+  target = open_client(to, to_key, 0, &e);
+  peer = open_client(to, to_key, 0, &e);
   col = get(source, "events", 1, &e);
   first = append(col, "first", 40, 'a', &e);
   second = append(col, "second", 455401, 'b', &e);
@@ -544,7 +719,7 @@ int main(int argc, char **argv) {
   check(source->pouch_backup(source, archive, &backup_options, &e), &e);
   lc_lease_close(held);
   restore_options.archive_key = archive_key;
-  restore_with_workers(target, peer, open_client(to, to_key, &e), archive,
+  restore_with_workers(target, peer, open_client(to, to_key, 0, &e), archive,
                        &restore_options, &e);
   REQUIRE(write(wake[1], "r", 1) == 1);
   close(wake[1]);
@@ -603,7 +778,7 @@ int main(int argc, char **argv) {
   lc_history_consumer_close(target_reader);
   lc_client_close(target);
 
-  target = open_client(fresh, to_key, &e);
+  target = open_client(fresh, to_key, 0, &e);
   auto_config.consumer_id = "origin-reader";
   scan.client = target;
   check(lc_client_new_history_consumer_with_rescan(target, &auto_config, rescan,
@@ -623,11 +798,17 @@ int main(int argc, char **argv) {
   lc_history_consumer_close(auto_reader);
   lc_client_close(target);
 
+  target = open_client(faulted, to_key, 0, &e);
+  restore_through_faults(target, directory, faulted, to_key, archive,
+                         &restore_options, &e);
+  lc_client_close(target);
+
   lc_pouch_crypto_key_string_free(archive_key);
   lc_pouch_crypto_key_string_free(to_key);
   lc_pouch_crypto_key_string_free(from_key);
   lc_error_cleanup(&e);
   REQUIRE(unlink(from) == 0 && unlink(to) == 0 && unlink(fresh) == 0 &&
-          unlink(archive) == 0 && rmdir(directory) == 0);
+          unlink(faulted) == 0 && unlink(archive) == 0 &&
+          rmdir(directory) == 0);
   return 0;
 }
