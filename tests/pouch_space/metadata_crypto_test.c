@@ -7,6 +7,8 @@
 #include "lc_api_internal.h"
 #include "lc_collection_unit.h"
 #include "lc_pouch_crypto.h"
+#include "lc_pouch_internal.h"
+#include "lc_pouch_state_record.h"
 #include "lc_pouch_storage.h"
 #include "metadata_codec.h"
 #include "metadata_value.h"
@@ -776,6 +778,177 @@ static void upgrade_store(const char *endpoint, const char *store,
           "Repeated upgrade replaced a current-format store");
 }
 
+static void write_history_value(lc_pouch *pouch, const char *name,
+                                const void *value, size_t size, lc_error *e) {
+  lc_pouch_state_write_result result = {0};
+  lc_source *source = NULL;
+  check(lc_source_from_memory(value, size, &source, e), e);
+  check(lc_pouch_state_write(pouch, name, key, source, NULL, &result, e), e);
+  lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
+  lc_source_close(source);
+}
+
+static lc_history_consumer *history_consumer(lc_client *client,
+                                             const char *name,
+                                             lc_index_seq initial,
+                                             lc_error *e) {
+  lc_history_consumer_config config;
+  lc_history_consumer *consumer = NULL;
+  lc_history_consumer_config_init(&config);
+  config.ns = name;
+  config.consumer_id = "upgrade-consumer";
+  config.initial_acknowledged_index_seq = initial;
+  check(lc_client_new_history_consumer(client, &config, &consumer, e), e);
+  return consumer;
+}
+
+typedef struct upgrade_history {
+  lc_pouch *pouch;
+  ps_namespace *ns;
+  lc_index_seq ack;
+  unsigned int versions;
+} upgrade_history;
+
+static int verify_history_value(void *arg, uint64_t id,
+                                const lc_pouch_state_entry *entry,
+                                lc_error *e) {
+  upgrade_history *history = arg;
+  ps_namespace_window *window = NULL;
+  lc_sink *sink = NULL;
+  const void *bytes;
+  size_t size;
+  unsigned int kind;
+  uint64_t source;
+  (void)id;
+  if (!entry->key || strcmp(entry->key, key) || !entry->found)
+    return LC_OK;
+  require(entry->index_seq > history->ack &&
+              entry->index_seq <= history->ack + 2,
+          "Unexpected history record after upgrade");
+  require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
+                                         &kind, &source),
+          "Invalid migrated history body source");
+  check(ps_namespace_read_open(history->ns, kind, source,
+                               entry->payload_span.payload_offset,
+                               entry->cipher_bytes, &window, e),
+        e);
+  check(lc_sink_to_memory(&sink, e), e);
+  check(lc_pouch_state_record_backup_body(
+            &history->pouch->allocator, history->pouch->crypto, "lagging",
+            ps_namespace_read_input(window), entry, sink, e),
+        e);
+  check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
+  require(size == 1 && *(const char *)bytes ==
+                           (entry->index_seq == history->ack + 1 ? 'x' : 'y'),
+          "Pinned historical value changed during upgrade");
+  history->versions |= 1U << (entry->index_seq - history->ack);
+  lc_sink_close(sink);
+  ps_namespace_read_close(window);
+  return LC_OK;
+}
+
+static void upgrade_compacted_store(const char *endpoint, const char *store,
+                                    const char *crypto_key, lc_error *e) {
+  static const char *const names[] = {"unpinned", "caught-up", "lagging"};
+  static const unsigned char metadata[] = "retained metadata";
+  const size_t old_size = 256 * 1024;
+  ps_pouch_state_options options = {0};
+  lc_pouch_state_write_options update = {0};
+  lc_history_consumer_position positions[2], position;
+  lc_client_handle *runtime = NULL;
+  ps_namespace_view *view = NULL;
+  upgrade_history history = {0};
+  lc_client *client;
+  lc_pouch *pouch = NULL;
+  unsigned char current[4096], *old = malloc(old_size);
+  size_t i;
+  require(old != NULL, "Cannot allocate history fixture");
+  memset(old, 'a', old_size);
+  memset(current, 'b', sizeof(current));
+  options.grow_on_write = options.defer_workers = 1;
+  options.logical.crypto_key = crypto_key;
+  options.logical.background_compaction_enabled_set = 1;
+  options.logical.query_indexing_enabled_set = 1;
+  options.logical.durable_sync = 1;
+  options.logical.segment_target_bytes = 65536;
+  options.logical.compression = "none";
+  check(ps_pouch_state_open(store, 1, NULL, &options, &pouch, e), e);
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+    write_history_value(pouch, names[i], old, old_size, e);
+  lc_pouch_close(pouch);
+  free(old);
+
+  options.logical.compression = "zlib";
+  check(ps_pouch_state_open(store, 0, NULL, &options, &pouch, e), e);
+  update.has_metadata = 1;
+  update.metadata = metadata;
+  update.metadata_length = sizeof(metadata) - 1;
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+    lc_pouch_state_write_result result = {0};
+    ps_pouch_compaction_result compact = {0};
+    check(lc_pouch_state_update_metadata(pouch, names[i], key, &update, &result,
+                                         e),
+          e);
+    lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
+    write_history_value(pouch, names[i], current, sizeof(current), e);
+    check(ps_pouch_state_compact(pouch, names[i], &compact, e), e);
+    require(compact.reclaimed_sources > 0, "Compaction reclaimed no sources");
+  }
+  lc_pouch_close(pouch);
+
+  client = open_store(endpoint, crypto_key, 2, 0, e);
+  for (i = 0; i < 2; ++i) {
+    lc_history_consumer *consumer = history_consumer(
+        client, names[i + 1], LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+    check(lc_history_consumer_get_position(consumer, &positions[i], e), e);
+    require(positions[i].acknowledged_index_seq ==
+                positions[i].current_index_seq,
+            "History consumer did not start at the current sequence");
+    lc_history_consumer_close(consumer);
+  }
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  lc_client_handle_release(runtime);
+  client->close(client);
+
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  for (i = 0; i < 2; ++i) {
+    lc_history_consumer *consumer;
+    lc_pouch_state_read_result value = {0};
+    unsigned char bytes[sizeof(current)];
+    check(lc_pouch_state_read(runtime->pouch, names[i], key, &value, e), e);
+    require(value.found && value.bytes == sizeof(current) && value.body,
+            "Current value was lost in compacted store upgrade");
+    require(lc_source_read(value.body, bytes, sizeof(bytes), e) ==
+                    sizeof(bytes) &&
+                !memcmp(bytes, current, sizeof(bytes)),
+            "Current body changed in compacted store upgrade");
+    lc_pouch_state_read_result_cleanup(&runtime->allocator, &value);
+    consumer = history_consumer(client, names[i + 1], 0, e);
+    check(lc_history_consumer_get_position(consumer, &position, e), e);
+    require(position.acknowledged_index_seq ==
+                    positions[i].acknowledged_index_seq &&
+                position.current_index_seq ==
+                    positions[i].current_index_seq + 2 * i,
+            "History position changed during upgrade");
+    lc_history_consumer_close(consumer);
+  }
+  history.pouch = runtime->pouch;
+  history.ack = positions[1].acknowledged_index_seq;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_history_view_open(history.ns, 0, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
+  require(history.versions == 6, "Upgrade lost pending history versions");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history.ns);
+  lc_client_handle_release(runtime);
+  client->close(client);
+}
+
 int main(int argc, char **argv) {
   static const char *const markers[] = {
       ns, key, owner, collection_name, append_id, body, large_marker};
@@ -789,6 +962,7 @@ int main(int argc, char **argv) {
   const char *mode = argc == 3 ? argv[2] : "";
   int private_format = !strcmp(mode, "--private-format");
   int upgrade = !strcmp(mode, "--upgrade-format");
+  int compacted = !strcmp(mode, "--upgrade-compacted");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -797,8 +971,8 @@ int main(int argc, char **argv) {
   int control = !strcmp(mode, "--checkpoint-control");
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
-  require(argc == 2 || checkpoint || private_format || upgrade || workspace ||
-              codec || torn || bad_tag || convert || control,
+  require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
+              workspace || codec || torn || bad_tag || convert || control,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -814,9 +988,12 @@ int main(int argc, char **argv) {
   require(n > 0 && (size_t)n < sizeof(endpoint), "Fixture endpoint too long");
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
-  if (checkpoint || workspace || torn || bad_tag || convert || control) {
+  if (checkpoint || workspace || torn || bad_tag || convert || control ||
+      compacted) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
+    else if (compacted)
+      upgrade_compacted_store(endpoint, store, crypto_key, &e);
     else if (torn || bad_tag)
       verify_checkpoint_fault(store, crypto_key, bad_tag, &e);
     else if (convert)

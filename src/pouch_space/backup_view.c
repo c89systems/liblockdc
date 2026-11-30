@@ -131,15 +131,16 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
     rc =
         ps_catalog_visit(ps_root_space(ps_pouch_state_root(view->pouch)),
                          info->owner, PS_CATALOG_MARKER, capture_marker, ns, e);
-  if (rc == LC_OK && view->recover)
-    rc = ps_namespace_history_view_open(ns->owner, &ns->history, e);
-  if (rc == LC_OK && !view->recover)
+  /* Compaction can reclaim bodies referenced by acknowledged or unpinned
+   * records. Both backups and upgrades copy history owed to consumers. */
+  if (rc == LC_OK)
     rc = lc_pouch_history_oldest_acknowledged(view->pouch, name, &consumers,
                                               &ns->acknowledged, e);
-  if (rc == LC_OK && !view->recover && consumers)
+  if (rc == LC_OK && consumers)
     rc = lc_pouch_state_index_seq(view->pouch, name, &current, e);
-  if (rc == LC_OK && !view->recover && consumers && ns->acknowledged < current)
-    rc = ps_namespace_history_view_open(ns->owner, &ns->history, e);
+  if (rc == LC_OK && consumers && ns->acknowledged < current)
+    rc = ps_namespace_history_view_open(ns->owner, ns->acknowledged,
+                                        &ns->history, e);
   if (rc != LC_OK)
     namespace_close(view->pouch, ns);
   else {

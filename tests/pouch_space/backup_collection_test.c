@@ -866,7 +866,7 @@ int main(int argc, char **argv) {
   REQUIRE(position.acknowledged_index_seq == 0 &&
           position.current_index_seq == 2 && scan.calls == 2);
   ns = history_namespace(target, &e);
-  check(ps_namespace_history_view_open(ns, &history, &e), &e);
+  check(ps_namespace_history_view_open(ns, 0, &history, &e), &e);
   check(ps_namespace_view_visit(history, 1, count_versions, &versions, &e), &e);
   REQUIRE(versions == ((1U << 1) | (1U << 2)));
   ps_namespace_view_close(history);

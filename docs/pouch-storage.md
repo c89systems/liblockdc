@@ -75,10 +75,11 @@ the new SDK. The upgrade requires exclusive access, enough free space for a
 second store alongside the original, and a filesystem that supports atomic
 file replacement. Use the same endpoint and key after the upgrade.
 
-The rewrite preserves canonical state, retained history, and collection
-positions and receipts. It copies the file owner, group, permissions, and
-access ACL before replacing the file. If it cannot preserve the access policy,
-the original stays in place. Already-current containers open without a rewrite.
+The rewrite preserves canonical state, history pinned by registered consumers,
+and collection positions and receipts. It copies the file owner, group,
+permissions, and access ACL before replacing the file. If it cannot preserve
+the access policy, the original stays in place. Already-current containers open
+without a rewrite.
 Set `disable_migration=true` to receive `pouch_migration_disabled` when an
 open requires the upgrade. A later open can retry an interrupted preparation
 or reclaim the staging directory after publication. Historical copies and
