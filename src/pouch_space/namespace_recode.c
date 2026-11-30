@@ -90,6 +90,8 @@ int ps_ns_recode_begin(ps_namespace *ns, lc_pouch_crypto *crypto,
     rc = lc_pouch_state_record_recode_bound(&ns->root->crypto_allocator, crypto,
                                             "body-00000000000000000001.log",
                                             expected, &bounds, e);
+  if (rc == LC_OK && ps_space_metadata_sealed(ns->root->space))
+    bounds.record_bytes += LC_POUCH_METADATA_ENVELOPE_BYTES;
   if (rc == LC_OK)
     rc = ps_key_body_plan(work->data->checkpoint, expected,
                           bounds.metadata_bytes, &work->metadata, &metadata, e);
@@ -188,6 +190,8 @@ int ps_namespace_body_recode(ps_namespace *ns, lc_pouch_crypto *crypto,
   rc = lc_pouch_state_record_recode_bound(&ns->root->crypto_allocator, crypto,
                                           "body-00000000000000000001.log",
                                           entry, &bounds, e);
+  if (rc == LC_OK && ps_space_metadata_sealed(ns->root->space))
+    bounds.record_bytes += LC_POUCH_METADATA_ENVELOPE_BYTES;
   if (rc == LC_OK)
     rc = ps_namespace_body_begin_bound(ns, bounds.record_bytes, &output, e);
   if (rc == LC_OK)

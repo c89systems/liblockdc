@@ -29,6 +29,7 @@ typedef struct transform_handle {
 struct ps_collection_transform {
   ps_root *root;
   ps_space *space;
+  ps_space *source_meta, *target_meta;
   lc_pouch *pouch;
   lc_pouch_crypto *target;
   ps_collection_conversion *work;
@@ -48,6 +49,7 @@ struct ps_collection_transform {
   lc_collection_recode_stream stream;
   ps_collection_transform_result result;
   int failed, done, ready, dirty, root_pin;
+  int scratch;
 };
 static int failure(lc_error *e, int code, const char *text) {
   return lc_error_set(e, code, 0L, text, NULL,
@@ -135,9 +137,13 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
     if (rc == LC_OK)
       rc = ps_collection_segment_open(
           c->space, binding.stream, 0, &binding.target,
-          ps_collection_canonical_recover, leaf, &slot->segment, e);
+          c->scratch ? NULL : ps_collection_canonical_recover, leaf,
+          &slot->segment, e);
   }
   if (rc == LC_OK) {
+    if (c->scratch)
+      ps_collection_segment_metadata_scope(
+          slot->segment, target ? c->target_meta : c->source_meta);
     slot->id = id;
     slot->target = target;
     slot->used = ++c->clock;
@@ -694,8 +700,9 @@ static int finish(ps_collection_transform *c, lc_error *e) {
 static int transform_open(ps_root *root, lc_pouch *pouch,
                           lc_pouch_crypto *target,
                           ps_collection_conversion *work, const char *id,
-                          lc_u64 target_bytes, int rekey,
-                          ps_collection_transform **out, lc_error *e) {
+                          lc_u64 target_bytes, int rekey, ps_space *source_meta,
+                          ps_space *target_meta, ps_collection_transform **out,
+                          lc_error *e) {
   ps_collection_transform *c;
   ps_space *space;
   uint64_t collection, reclaimed, skipped;
@@ -717,6 +724,9 @@ static int transform_open(ps_root *root, lc_pouch *pouch,
                    "cannot allocate native collection transform");
   c->root = root;
   c->space = space;
+  c->scratch = rekey;
+  c->source_meta = source_meta;
+  c->target_meta = target_meta;
   c->collection = collection;
   c->pouch = pouch;
   c->target = target;
@@ -763,18 +773,21 @@ int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
                                  ps_collection_conversion *work, const char *id,
                                  lc_u64 target_bytes,
                                  ps_collection_transform **out, lc_error *e) {
-  return transform_open(root, pouch, target, work, id, target_bytes, 0, out, e);
+  return transform_open(root, pouch, target, work, id, target_bytes, 0, NULL,
+                        NULL, out, e);
 }
 
 int ps_collection_transform_rekey(ps_root *root, lc_pouch *pouch,
                                   lc_pouch_crypto *target,
                                   ps_collection_conversion *work,
                                   const char *id, lc_u64 target_bytes,
+                                  ps_space *source_meta, ps_space *target_meta,
                                   ps_collection_transform **out, lc_error *e) {
   if (!pouch || !pouch->single_writer)
     return failure(e, LC_ERR_INVALID,
                    "collection backup rekey requires an exclusive workspace");
-  return transform_open(root, pouch, target, work, id, target_bytes, 1, out, e);
+  return transform_open(root, pouch, target, work, id, target_bytes, 1,
+                        source_meta, target_meta, out, e);
 }
 int ps_collection_transform_step(ps_collection_transform *c, size_t limit,
                                  int *finished,

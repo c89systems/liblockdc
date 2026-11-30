@@ -27,6 +27,7 @@ struct ps_backup_view {
   lc_pouch *pouch;
   ps_backup_namespace *first, **next;
   ps_backup_cut cut;
+  int recover;
 };
 
 static int failure(lc_error *e, int code, const char *server_code,
@@ -105,8 +106,8 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   ps_backup_view *view = arg;
   const lc_allocator *a = &view->pouch->allocator;
   ps_backup_namespace *ns = lc_calloc_with_allocator(a, 1, sizeof(*ns));
-  lc_pouch_generation current;
-  int rc, consumers;
+  lc_pouch_generation current = 0;
+  int rc, consumers = 0;
   if (!ns)
     return failure(e, LC_ERR_NOMEM, NULL, "cannot capture backup namespace");
   ns->name = lc_strdup_with_allocator(a, name);
@@ -124,17 +125,20 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
     rc = ps_namespace_work_get(ns->owner, LC_POUCH_STORAGE_WORK_TERMINAL,
                                &ns->terminal, e);
   if (rc == LC_OK)
-    rc = ps_backup_collections_capture(ns->owner, &ns->collections, e);
+    rc = ps_backup_collections_capture(ns->owner, view->recover,
+                                       &ns->collections, e);
   if (rc == LC_OK)
     rc =
         ps_catalog_visit(ps_root_space(ps_pouch_state_root(view->pouch)),
                          info->owner, PS_CATALOG_MARKER, capture_marker, ns, e);
-  if (rc == LC_OK)
+  if (rc == LC_OK && view->recover)
+    rc = ps_namespace_history_view_open(ns->owner, &ns->history, e);
+  if (rc == LC_OK && !view->recover)
     rc = lc_pouch_history_oldest_acknowledged(view->pouch, name, &consumers,
                                               &ns->acknowledged, e);
-  if (rc == LC_OK && consumers)
+  if (rc == LC_OK && !view->recover && consumers)
     rc = lc_pouch_state_index_seq(view->pouch, name, &current, e);
-  if (rc == LC_OK && consumers && ns->acknowledged < current)
+  if (rc == LC_OK && !view->recover && consumers && ns->acknowledged < current)
     rc = ps_namespace_history_view_open(ns->owner, &ns->history, e);
   if (rc != LC_OK)
     namespace_close(view->pouch, ns);
@@ -145,7 +149,8 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   return rc;
 }
 
-int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
+static int view_open(lc_pouch *pouch, int recover, ps_backup_view **out,
+                     lc_error *e) {
   ps_root *root = ps_pouch_state_root(pouch);
   ps_space *space;
   ps_backup_view *view;
@@ -153,14 +158,25 @@ int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
   int rc, attempt;
   if (out)
     *out = NULL;
-  if (!root || !out)
+  if (!root || !out || (recover && !pouch->single_writer))
     return failure(e, LC_ERR_INVALID, NULL, "backup requires a container root");
   view = lc_calloc_with_allocator(&pouch->allocator, 1, sizeof(*view));
   if (!view)
     return failure(e, LC_ERR_NOMEM, NULL, "cannot allocate Pouch backup view");
   view->pouch = pouch;
+  view->recover = recover;
   view->next = &view->first;
   space = ps_root_space(root);
+  if (recover) {
+    rc = ps_root_namespace_visit(root, capture_namespace, view, e);
+    if (rc == LC_OK)
+      rc = ps_backup_cut_capture(space, &view->cut, e);
+    if (rc == LC_OK)
+      *out = view;
+    else
+      ps_backup_view_close(view);
+    return rc;
+  }
   for (attempt = 0; attempt < 8; ++attempt) {
     rc = ps_backup_cut_capture(space, &view->cut, e);
     if (rc == LC_OK)
@@ -181,6 +197,13 @@ int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
              ? rc
              : failure(e, LC_ERR_PENDING, "pouch_backup_root_changed",
                        "Pouch root kept changing during backup capture");
+}
+int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
+  return view_open(pouch, 0, out, e);
+}
+
+int ps_backup_view_upgrade(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
+  return view_open(pouch, 1, out, e);
 }
 
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *view) {

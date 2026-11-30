@@ -11,6 +11,7 @@ typedef struct ps_pouch_state_options {
   const struct lc_pouch_crypto *crypto_source;
   int grow_on_write;
   int defer_workers;
+  int seal_metadata;
 } ps_pouch_state_options;
 
 /* Opens the private single-file storage owner for a Pouch runtime. The root

@@ -2622,15 +2622,16 @@ static void encode_entry_fields(unsigned char *fields, unsigned char *extra,
   }
 }
 static void encode_entry(unsigned char *wire, const ps_entry *p, uint64_t seq,
-                         int event) {
+                         int event, int checked) {
   size_t bytes = event_bytes(p, event);
   memset(wire, 0, bytes);
   ps_wire_put32(wire, (uint32_t)EVENT_MAGIC);
   ps_wire_put32(wire + 4, (uint32_t)bytes);
   ps_wire_put64(wire + 8, seq);
   encode_entry_fields(wire + 16, wire + 64, p, event);
-  ps_wire_put32(wire + 60, (uint32_t)ps_crc32(checksum(wire, 60), wire + 64,
-                                              (uInt)(bytes - 64)));
+  if (checked)
+    ps_wire_put32(wire + 60, (uint32_t)ps_crc32(checksum(wire, 60), wire + 64,
+                                                (uInt)(bytes - 64)));
 }
 /* The CRC covers the same byte sequence with the stored checksum omitted.
  * Most descriptors fit in a bounded buffer and can use one zlib update. */
@@ -2776,7 +2777,7 @@ static int decode_entry_fields(ps_space *s, const unsigned char *fields,
     int rc;
     if (deletion > p->bytes && deletion - p->bytes > 512)
       goto invalid;
-    rc = ps_internal_reserve_entry(p, deletion, error);
+    rc = ps_internal_reserve_entry(s, p, deletion, error);
     if (rc != LC_OK) {
       ps_internal_entry_free(p);
       return rc;
@@ -3056,14 +3057,18 @@ static int initial_free(ps_space *s, lc_error *error) {
   s->metadata_free->clean = s->generation == 0;
   return LC_OK;
 }
-static int metadata_bound(uint64_t bytes, uint64_t entries, uint64_t *bound,
-                          lc_error *error) {
+static size_t metadata_payload(const ps_space *s) {
+  return META_PAYLOAD - (s->sealed_metadata ? PS_METADATA_ENVELOPE_BYTES : 0U);
+}
+static int metadata_bound(const ps_space *s, uint64_t bytes, uint64_t entries,
+                          uint64_t *bound, lc_error *error) {
+  size_t payload = metadata_payload(s);
   uint64_t pages;
   *bound = 0;
   if (bytes > (uint64_t)LC_I64_MAX / 2 ||
       entries > (uint64_t)LC_I64_MAX / PS_PAGE)
     return err(error, LC_ERR_INVALID, "container metadata capacity exhausted");
-  pages = (bytes + META_PAYLOAD - 1) / META_PAYLOAD;
+  pages = (bytes + payload - 1) / payload;
   pages += ps_directory_packed_pages(entries);
   if (pages > LC_U64_MAX / (2 * PS_PAGE))
     return err(error, LC_ERR_INVALID, "container metadata capacity exhausted");
@@ -3087,7 +3092,7 @@ static int metadata_claimed_bound(ps_space *s, uint64_t bytes, uint64_t entries,
     bytes += s->peer_metadata_credits;
     entries += s->peer_entry_credits;
   }
-  return metadata_bound(bytes, entries, bound, error);
+  return metadata_bound(s, bytes, entries, bound, error);
 }
 /* Checkpoint preparation witnesses physical pages under allocator authority.
  * Between checkpoints the common floor is an admission rule. */
@@ -3577,6 +3582,71 @@ static int directory_open(ps_space *s, ps_directory_root root,
 static uint32_t metadata_crc(const unsigned char *page) {
   return (uint32_t)ps_crc32(checksum(page, 48), page + 52, PS_PAGE - 52);
 }
+static int metadata_codec_require(ps_space *s, lc_error *error) {
+  if (s->metadata_codec)
+    return LC_OK;
+  return ps_metadata_codec_open(s->metadata_crypto, s->identity,
+                                &s->metadata_codec, error);
+}
+int ps_internal_metadata_borrow(ps_space *s, ps_metadata_codec **out,
+                                lc_error *error) {
+  size_t i;
+  for (i = 0; i < METADATA_CODEC_SLOTS; ++i) {
+    if (__atomic_load_n(&s->metadata_cache[i], __ATOMIC_RELAXED)) {
+      *out = __atomic_exchange_n(&s->metadata_cache[i], NULL, __ATOMIC_ACQ_REL);
+      if (*out)
+        return LC_OK;
+    }
+  }
+  return ps_metadata_codec_open(s->metadata_crypto, s->identity, out, error);
+}
+void ps_internal_metadata_return(ps_space *s, ps_metadata_codec *codec) {
+  ps_metadata_codec *empty;
+  size_t i;
+  if (!codec)
+    return;
+  for (i = 0; i < METADATA_CODEC_SLOTS; ++i) {
+    empty = NULL;
+    if (__atomic_compare_exchange_n(&s->metadata_cache[i], &empty, codec, 0,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      return;
+  }
+  ps_metadata_codec_close(codec);
+}
+enum {
+  ROOT_RECORD_DOMAIN = 3,
+  ROOT_SEALED_CHECKSUM = PS_ROOT_BYTES + PS_METADATA_ENVELOPE_BYTES,
+  ROOT_SEALED_BYTES = ROOT_SEALED_CHECKSUM + 4U
+};
+static int open_root_record(ps_space *s, const unsigned char *root,
+                            lc_error *error) {
+  struct iovec empty = {0};
+  int rc = metadata_codec_require(s, error);
+  if (rc != LC_OK)
+    return rc;
+  return ps_metadata_unseal(s->metadata_codec, ROOT_RECORD_DOMAIN, root,
+                            PS_ROOT_BYTES, &empty, 1, root + PS_ROOT_BYTES,
+                            error);
+}
+static int metadata_page_transform(ps_space *s, unsigned char *page, int write,
+                                   lc_error *error) {
+  enum { DESCRIPTOR_PAGE_DOMAIN = 1 };
+  struct iovec payload;
+  unsigned char *envelope = page + PS_PAGE - PS_METADATA_ENVELOPE_BYTES;
+  int rc;
+  if (!s->sealed_metadata)
+    return LC_OK;
+  rc = metadata_codec_require(s, error);
+  if (rc != LC_OK)
+    return rc;
+  payload.iov_base = page + META_HEADER;
+  payload.iov_len = metadata_payload(s);
+  if (write)
+    return ps_metadata_seal(s->metadata_codec, DESCRIPTOR_PAGE_DOMAIN, page,
+                            48U, &payload, 1U, envelope, error);
+  return ps_metadata_unseal(s->metadata_codec, DESCRIPTOR_PAGE_DOMAIN, page,
+                            48U, &payload, 1U, envelope, error);
+}
 typedef struct checkpoint_binding {
   ps_entry *entry;
   ps_descriptor_ref ref;
@@ -3601,8 +3671,11 @@ static int metadata_flush(metadata_builder *b, lc_error *error) {
   ps_wire_put64(b->buffer + 16, p->generation);
   ps_wire_put64(b->buffer + 24, p->run.offset);
   memcpy(b->buffer + 32, s->identity, 16);
-  ps_wire_put32(b->buffer + 48, metadata_crc(b->buffer));
-  rc = transfer(s, b->buffer, PS_PAGE, p->run.offset, 1, error);
+  rc = metadata_page_transform(s, b->buffer, 1, error);
+  if (rc == LC_OK) {
+    ps_wire_put32(b->buffer + 48, metadata_crc(b->buffer));
+    rc = transfer(s, b->buffer, PS_PAGE, p->run.offset, 1, error);
+  }
   if (rc == LC_OK)
     ++s->descriptor_page_writes;
   return rc;
@@ -3625,9 +3698,9 @@ static int metadata_next(metadata_builder *b, int continuation,
 static int metadata_append(metadata_builder *b, const unsigned char *wire,
                            size_t bytes, ps_descriptor_ref *ref,
                            lc_error *error) {
-  size_t done = 0, take;
+  size_t done = 0, take, payload = metadata_payload(b->space);
   int rc;
-  if (!b->page || b->page->used == META_PAYLOAD) {
+  if (!b->page || b->page->used == payload) {
     rc = metadata_next(b, 0, error);
     if (rc != LC_OK)
       return rc;
@@ -3637,7 +3710,7 @@ static int metadata_append(metadata_builder *b, const unsigned char *wire,
   ref->incarnation = ps_wire_get64(wire + 40);
   for (;;) {
     ++b->page->references;
-    take = META_PAYLOAD - b->page->used;
+    take = payload - b->page->used;
     if (take > bytes - done)
       take = bytes - done;
     memcpy(b->buffer + META_HEADER + b->page->used, wire + done, take);
@@ -3823,8 +3896,8 @@ static int checkpoint_descriptor(metadata_builder *builder, ps_entry *p,
       stream->admitted_at = builder->space->sequence;
     return LC_OK;
   }
-  if (p->key.kind == PS_CATALOG && p->catalog->kind == PS_CATALOG_NAMESPACE &&
-      !p->catalog->stream.kind &&
+  if (!builder->space->sealed_metadata && p->key.kind == PS_CATALOG &&
+      p->catalog->kind == PS_CATALOG_NAMESPACE && !p->catalog->stream.kind &&
       p->catalog->length <= PS_DIRECTORY_NAMESPACE_MAX) {
     ps_directory_name *name = &value->name;
     name->storage = PS_DIRECTORY_NAMESPACE;
@@ -3868,7 +3941,7 @@ static int checkpoint_descriptor(metadata_builder *builder, ps_entry *p,
     builder->wire = wire;
     builder->wire_capacity = bytes;
   }
-  encode_entry(builder->wire, p, builder->space->sequence, PS_PUT);
+  encode_entry(builder->wire, p, builder->space->sequence, PS_PUT, 1);
   rc =
       metadata_append(builder, builder->wire, bytes, &value->extent.ref, error);
   if (rc == LC_OK) {
@@ -3985,7 +4058,10 @@ static int write_checkpoint_root(ps_space *s,
                                  const ps_directory_root *directory,
                                  uint64_t journal_start, size_t covered,
                                  int select_on_retire, lc_error *error) {
-  unsigned char root[PS_ROOT_BYTES] = {0};
+  unsigned char root[ROOT_SEALED_BYTES] = {0};
+  struct iovec empty = {0};
+  size_t length = PS_ROOT_BYTES;
+  int rc;
   ps_wire_put64(root, ROOT_MAGIC);
   ps_wire_put64(root + 8, s->generation + 1);
   ps_wire_put64(root + 16, s->capacity);
@@ -3996,13 +4072,25 @@ static int write_checkpoint_root(ps_space *s,
   memcpy(root + 56, s->identity, 16);
   ps_wire_put32(root + ROOT_LAYOUT_OFFSET,
                 PS_ROOT_LAYOUT |
+                    (s->sealed_metadata ? ROOT_LAYOUT_SEALED_METADATA : 0U) |
                     (select_on_retire ? ROOT_LAYOUT_RETIRE_SELECT : 0));
   ps_wire_put32(root + ROOT_JOURNAL_COVERED, (uint32_t)covered);
   ps_wire_put64(root + ROOT_JOURNAL_START, journal_start);
   ps_wire_put32(root + ROOT_CHECKSUM, checksum(root, ROOT_CHECKSUM));
+  if (s->sealed_metadata) {
+    rc = metadata_codec_require(s, error);
+    if (rc == LC_OK)
+      rc = ps_metadata_seal(s->metadata_codec, ROOT_RECORD_DOMAIN, root,
+                            PS_ROOT_BYTES, &empty, 1, root + PS_ROOT_BYTES,
+                            error);
+    if (rc != LC_OK)
+      return rc;
+    ps_wire_put32(root + ROOT_SEALED_CHECKSUM,
+                  checksum(root, ROOT_SEALED_CHECKSUM));
+    length = ROOT_SEALED_BYTES;
+  }
   ps_readiness_begin(s, PS_READINESS_ROOT);
-  return transfer(s, root, sizeof(root), (uint64_t)(1 - s->root) * PS_PAGE, 1,
-                  error);
+  return transfer(s, root, length, (uint64_t)(1 - s->root) * PS_PAGE, 1, error);
 }
 
 static int initialize_checkpoint(ps_space *s, lc_error *error) {
@@ -4398,6 +4486,104 @@ static size_t journal_end_marker(size_t offset) {
   size_t remaining = PS_JOURNAL - offset;
   return remaining < 64 ? remaining : 64;
 }
+enum {
+  JOURNAL_FRAME_DOMAIN = 2,
+  JOURNAL_PUBLIC_BYTES = 20,
+  JOURNAL_WORD_SAVINGS = 4,
+  JOURNAL_CRC_SAVINGS = 4,
+  JOURNAL_SAVINGS = JOURNAL_WORD_SAVINGS + JOURNAL_CRC_SAVINGS,
+  JOURNAL_SEALED_EXTRA = PS_METADATA_ENVELOPE_BYTES - JOURNAL_SAVINGS
+};
+static uint32_t revision_checksum(const unsigned char *, size_t);
+static size_t journal_stored_bytes(const ps_space *s, size_t bytes) {
+  return bytes + (s->sealed_metadata ? JOURNAL_SEALED_EXTRA : 0U);
+}
+/* The protected wire format packs the two small public selector fields in one
+ * word and omits the redundant inner CRC. Recovery expands this header after
+ * authentication so the existing projection code sees the same fields. */
+static uint32_t journal_first_field(const ps_space *s,
+                                    const unsigned char *frame) {
+  uint32_t word = ps_wire_get32(frame + 16);
+  return s->sealed_metadata ? word & UINT32_C(0xffff) : word;
+}
+static uint32_t journal_second_field(const ps_space *s,
+                                     const unsigned char *frame) {
+  return s->sealed_metadata ? ps_wire_get32(frame + 16) >> 16
+                            : ps_wire_get32(frame + 20);
+}
+static int seal_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
+                              lc_error *error) {
+  struct iovec tail;
+  const size_t compact = bytes - JOURNAL_SAVINGS;
+  const size_t crc = ps_wire_get32(wire) == REVISION_MAGIC
+                         ? REVISION_HEADER_BYTES - JOURNAL_CRC_SAVINGS
+                         : 60U;
+  uint32_t first = ps_wire_get32(wire + 16), second = ps_wire_get32(wire + 20);
+  int rc = metadata_codec_require(s, error);
+  if (rc != LC_OK)
+    return rc;
+  if (first > UINT32_C(0xffff) || second > UINT32_C(0xffff))
+    return err(error, LC_ERR_INVALID, "journal selector exceeds packed width");
+  ps_wire_put32(wire + 4, (uint32_t)journal_stored_bytes(s, bytes));
+  ps_wire_put32(wire + 16, first | (second << 16));
+  memmove(wire + JOURNAL_PUBLIC_BYTES, wire + 24, crc - 24);
+  memmove(wire + crc - JOURNAL_WORD_SAVINGS, wire + crc + JOURNAL_CRC_SAVINGS,
+          bytes - crc - JOURNAL_CRC_SAVINGS);
+  tail.iov_base = wire + JOURNAL_PUBLIC_BYTES;
+  tail.iov_len = compact - JOURNAL_PUBLIC_BYTES;
+  return ps_metadata_seal(s->metadata_codec, JOURNAL_FRAME_DOMAIN, wire,
+                          JOURNAL_PUBLIC_BYTES, &tail, 1, wire + compact,
+                          error);
+}
+/* Keep the observed journal image identical to disk. Decrypt into a bounded
+ * scratch buffer that remains valid until this scope decodes the next frame. */
+static int open_journal_frame(ps_space *s, const unsigned char **wire,
+                              size_t *length, lc_error *error) {
+  size_t compact, bytes, crc;
+  int revision;
+  uint32_t first, second, check;
+  struct iovec tail;
+  int rc;
+  if (!s->sealed_metadata)
+    return LC_OK;
+  if (*length < 64U + JOURNAL_SEALED_EXTRA || *length > PS_JOURNAL)
+    return err(error, LC_ERR_PROTOCOL, "invalid sealed journal frame size");
+  compact = *length - PS_METADATA_ENVELOPE_BYTES;
+  rc = metadata_codec_require(s, error);
+  if (rc != LC_OK)
+    return rc;
+  if (!s->journal_plain)
+    s->journal_plain = lc_alloc_with_allocator(NULL, PS_JOURNAL);
+  if (!s->journal_plain)
+    return err(error, LC_ERR_NOMEM, "cannot allocate journal plaintext buffer");
+  memcpy(s->journal_plain, *wire, compact);
+  tail.iov_base = s->journal_plain + JOURNAL_PUBLIC_BYTES;
+  tail.iov_len = compact - JOURNAL_PUBLIC_BYTES;
+  rc = ps_metadata_unseal(s->metadata_codec, JOURNAL_FRAME_DOMAIN,
+                          s->journal_plain, JOURNAL_PUBLIC_BYTES, &tail, 1,
+                          *wire + compact, error);
+  if (rc == LC_OK) {
+    first = journal_first_field(s, *wire);
+    second = journal_second_field(s, *wire);
+    revision = ps_wire_get32(*wire) == REVISION_MAGIC;
+    bytes = compact + JOURNAL_SAVINGS;
+    crc = revision ? REVISION_HEADER_BYTES - JOURNAL_CRC_SAVINGS : 60U;
+    memmove(s->journal_plain + crc + JOURNAL_CRC_SAVINGS,
+            s->journal_plain + crc - JOURNAL_WORD_SAVINGS,
+            bytes - crc - JOURNAL_CRC_SAVINGS);
+    memmove(s->journal_plain + 24, s->journal_plain + JOURNAL_PUBLIC_BYTES,
+            crc - 24);
+    ps_wire_put32(s->journal_plain + 4, (uint32_t)bytes);
+    ps_wire_put32(s->journal_plain + 16, first);
+    ps_wire_put32(s->journal_plain + 20, second);
+    check = revision ? revision_checksum(s->journal_plain, bytes)
+                     : entry_checksum(s->journal_plain, bytes);
+    ps_wire_put32(s->journal_plain + crc, check);
+    *wire = s->journal_plain;
+    *length = bytes;
+  }
+  return rc;
+}
 /* The caller holds the container mutex and is about to mutate. A successor
  * to the checkpointed grant can share the deferred recovery barrier. */
 static int prepare_recovery_write(ps_space *s, lc_error *error) {
@@ -4409,13 +4595,15 @@ static int prepare_recovery_write(ps_space *s, lc_error *error) {
 }
 static int write_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
                                lc_error *error) {
-  size_t length = bytes;
+  size_t stored = journal_stored_bytes(s, bytes), length = stored;
   int rc = prepare_recovery_write(s, error);
+  if (rc == LC_OK && s->sealed_metadata)
+    rc = seal_journal_frame(s, wire, bytes, error);
   if (rc != LC_OK)
     return rc;
   if (s->journal_image) {
-    size_t marker = journal_end_marker(s->journal + bytes);
-    memset(wire + bytes, 0, marker);
+    size_t marker = journal_end_marker(s->journal + stored);
+    memset(wire + stored, 0, marker);
     length += marker;
   }
   ps_readiness_begin(s, PS_READINESS_JOURNAL);
@@ -4428,34 +4616,38 @@ static int write_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
 static int append_event_locked(ps_space *s, ps_entry *p, int event,
                                lc_error *error) {
   size_t bytes = event_bytes(p, event);
-  unsigned char hint_frame[128];
+  size_t stored = journal_stored_bytes(s, bytes);
+  unsigned char small_frame[512];
+  size_t allocated = stored + (s->journal_image ? 64 : 0);
   unsigned char *wire;
   int rc;
   if (s->sequence == LC_U64_MAX ||
       __atomic_load_n(&s->pending_sequence, __ATOMIC_RELAXED) == LC_U64_MAX)
     return err(error, LC_ERR_INVALID,
                "container publication sequence exhausted");
-  wire =
-      live_hint((uint32_t)event)
-          ? hint_frame
-          : lc_alloc_with_allocator(NULL, bytes + (s->journal_image ? 64 : 0));
+  if (stored > PS_JOURNAL)
+    return err(error, LC_ERR_INVALID, "container event exceeds journal");
+  wire = (live_hint((uint32_t)event) ||
+          (s->sealed_metadata && allocated <= sizeof(small_frame)))
+             ? small_frame
+             : lc_alloc_with_allocator(NULL, allocated);
   if (!wire)
     return err(error, LC_ERR_NOMEM, "cannot allocate publication metadata");
   rc = LC_OK;
-  if (bytes > PS_JOURNAL - s->journal)
+  if (stored > PS_JOURNAL - s->journal)
     rc = checkpoint_locked(s, error);
   if (rc == LC_OK && event == PS_PUT &&
       s->keys.count == key_index_limit(s->keys.capacity) && !lookup(s, p->key))
     rc = key_index_reserve(s, 1, error);
   if (rc == LC_OK) {
-    encode_entry(wire, p, s->sequence + 1, event);
+    encode_entry(wire, p, s->sequence + 1, event, !s->sealed_metadata);
     rc = write_journal_frame(s, wire, bytes, error);
   }
-  if (wire != hint_frame)
+  if (wire != small_frame)
     lc_free_with_allocator(NULL, wire);
   if (rc == LC_OK) {
     ++s->sequence;
-    s->journal += bytes;
+    s->journal += stored;
     __atomic_fetch_add(&s->pending_sequence, 1, __ATOMIC_RELEASE);
     rc = ps_readiness_publish(s, error);
   }
@@ -4642,6 +4834,7 @@ int ps_internal_namespace_token_finish(ps_space *s, uint64_t sequence, int rc,
 }
 static void destroy(ps_space *s) {
   ps_entry_allocation *block;
+  size_t i;
   uint64_t auxiliary;
   ps_run *r;
   ps_meta_page *page;
@@ -4687,7 +4880,14 @@ static void destroy(ps_space *s) {
   lc_free_with_allocator(NULL, s->keys.slots);
   lc_free_with_allocator(NULL, s->buckets);
   lc_free_with_allocator(NULL, s->journal_image);
+  if (s->journal_plain) {
+    OPENSSL_cleanse(s->journal_plain, PS_JOURNAL);
+    lc_free_with_allocator(NULL, s->journal_plain);
+  }
   lc_free_with_allocator(NULL, s->managed_name);
+  ps_metadata_codec_close(s->metadata_codec);
+  for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
+    ps_metadata_codec_close(s->metadata_cache[i]);
   if (s->credit_record) {
     ps_unmap_page(&s->credit_mapping);
     lc_free_with_allocator(NULL, s->credit_record);
@@ -4737,19 +4937,28 @@ static int root_valid(const unsigned char *p) {
            generation <= ps_wire_get64(p + 8))) &&
          ps_wire_get64(p + 48) && ps_wire_get64(p + 48) <= PS_MAX_INCARNATION &&
          ps_wire_get64(p + 48) % TOKEN_RANGE == 0 &&
-         (layout == PS_ROOT_LAYOUT ||
-          layout == (PS_ROOT_LAYOUT | ROOT_LAYOUT_RETIRE_SELECT)) &&
+         (layout & ~(ROOT_LAYOUT_RETIRE_SELECT |
+                     ROOT_LAYOUT_SEALED_METADATA)) == PS_ROOT_LAYOUT &&
          journal_start <= LC_U64_MAX - PS_JOURNAL && covered <= PS_JOURNAL &&
          covered <= journal_start &&
          checksum(p, ROOT_CHECKSUM) == ps_wire_get32(p + ROOT_CHECKSUM);
 }
 static int root_follows(const unsigned char *root, const unsigned char *prior) {
   return !memcmp(root + 56, prior + 56, 16) &&
+         !((ps_wire_get32(root + ROOT_LAYOUT_OFFSET) ^
+            ps_wire_get32(prior + ROOT_LAYOUT_OFFSET)) &
+           ROOT_LAYOUT_SEALED_METADATA) &&
          ps_wire_get64(root + 8) - 1 == ps_wire_get64(prior + 8) &&
          ps_wire_get64(root + 24) >= ps_wire_get64(prior + 24) &&
          ps_wire_get64(root + ROOT_JOURNAL_START) -
                  ps_wire_get32(root + ROOT_JOURNAL_COVERED) ==
              ps_wire_get64(prior + ROOT_JOURNAL_START);
+}
+static int recovery_root_valid(const unsigned char *root) {
+  return root_valid(root) && (!(ps_wire_get32(root + ROOT_LAYOUT_OFFSET) &
+                                ROOT_LAYOUT_SEALED_METADATA) ||
+                              checksum(root, ROOT_SEALED_CHECKSUM) ==
+                                  ps_wire_get32(root + ROOT_SEALED_CHECKSUM));
 }
 static int checkpoint_retirement(const ps_readiness_certificate *certificate,
                                  uint64_t generation, uint64_t sequence,
@@ -4985,7 +5194,7 @@ static int metadata_read_cache_page(metadata_recovery *r, uint64_t offset,
   page->following = ps_wire_get64(buffer + 8);
   page->used = ps_wire_get32(buffer + 4);
   if (ps_wire_get32(buffer) != META_MAGIC || !page->used ||
-      page->used > META_PAYLOAD || !page->generation ||
+      page->used > metadata_payload(s) || !page->generation ||
       page->generation > s->generation ||
       ps_wire_get64(buffer + 24) != offset ||
       memcmp(buffer + 32, s->identity, 16) ||
@@ -4993,6 +5202,9 @@ static int metadata_read_cache_page(metadata_recovery *r, uint64_t offset,
       ps_wire_get32(buffer + 52) || ps_wire_get64(buffer + 56) ||
       (page->following && !metadata_offset(s, page->following)))
     return err(error, LC_ERR_PROTOCOL, "invalid packed metadata page");
+  rc = metadata_page_transform(s, page->bytes, 0, error);
+  if (rc != LC_OK)
+    return rc;
   page->next = *bucket;
   page->link = bucket;
   if (page->next)
@@ -5137,7 +5349,8 @@ static int metadata_read(metadata_recovery *recovery, ps_descriptor_ref ref,
     }
     memcpy(recovery->wire + done, page->bytes + at, take);
     done += take;
-    if (done < ref.bytes && (!page->following || page->used != META_PAYLOAD))
+    if (done < ref.bytes &&
+        (!page->following || page->used != metadata_payload(recovery->space)))
       return err(error, LC_ERR_PROTOCOL, "truncated packed metadata record");
     offset = page->following;
     at = META_HEADER;
@@ -5200,7 +5413,7 @@ static int reuse_directory_entry(metadata_recovery *r,
   p->projection = item->resident;
   item->decoded = p;
   if (p->key.kind == PS_KEY_METADATA)
-    return ps_internal_reserve_entry(p, old->deletion_bytes, error);
+    return ps_internal_reserve_entry(r->space, p, old->deletion_bytes, error);
   if (p->key.kind == PS_CATALOG)
     return ps_catalog_copy_record(p, old, error);
   return LC_OK;
@@ -5337,7 +5550,7 @@ static int load_namespace_binding(metadata_recovery *r, ps_key key,
 static int register_packed_binding(ps_space *s, ps_entry *p,
                                    uint64_t deletion_bytes, lc_error *error) {
   if (deletion_bytes) {
-    int rc = ps_internal_reserve_entry(p, deletion_bytes, error);
+    int rc = ps_internal_reserve_entry(s, p, deletion_bytes, error);
     if (rc != LC_OK)
       return rc;
     ps_internal_reserve_install(s, p, NULL);
@@ -5592,6 +5805,9 @@ static int capture_directory_entry(void *v, ps_key key,
   case PS_DIRECTORY_SEALED_STREAM:
     return load_stream_binding(r, key, &value->stream, &item->decoded, error);
   case PS_DIRECTORY_NAMESPACE:
+    if (r->space->sealed_metadata)
+      return err(error, LC_ERR_PROTOCOL,
+                 "sealed root contains an unprotected namespace binding");
     return load_namespace_binding(r, key, &value->name, &item->decoded, error);
   case PS_DIRECTORY_CHECKPOINT: {
     const ps_directory_checkpoint *checkpoint = &value->checkpoint;
@@ -6005,8 +6221,11 @@ static int apply_peer_frame(ps_space *s, const unsigned char *wire,
   ps_entry **entries = NULL, *single = NULL;
   replay_log changes;
   size_t i, count = 1;
-  int group = ps_wire_get32(wire) == REVISION_MAGIC, event = PS_PUT, rc,
-      retried = 0;
+  int group, event = PS_PUT, retried = 0;
+  int rc = open_journal_frame(s, &wire, &bytes, error);
+  if (rc != LC_OK)
+    return rc;
+  group = ps_wire_get32(wire) == REVISION_MAGIC;
   if (group)
     count = ps_wire_get32(wire + 16);
   if (certified <= s->sequence || !count || count > certified - s->sequence ||
@@ -6136,7 +6355,7 @@ static int import_certified_journal(ps_space *s,
     }
     magic = ps_wire_get32(wire);
     bytes = ps_wire_get32(wire + 4);
-    records = magic == REVISION_MAGIC ? ps_wire_get32(wire + 16) : 1;
+    records = magic == REVISION_MAGIC ? journal_first_field(s, wire) : 1;
     remaining = certificate->ready - s->sequence;
     if ((magic != EVENT_MAGIC && magic != REVISION_MAGIC) || bytes < 64 ||
         bytes > end - s->journal || !records || records > remaining ||
@@ -6575,11 +6794,12 @@ static int recover(ps_space *s, ps_coordination_guard **guard,
   unsigned char superblocks[RECOVERY_HEADERS], *wire = NULL;
   recovery_values *values = NULL;
   ps_readiness_certificate certificate, prior;
-  const unsigned char *roots[2], *root;
+  const unsigned char *roots[2], *root, *frame;
   ps_entry *p = NULL, *checkpoint_entries = NULL;
   struct stat st;
   uint64_t grant_limit, effect;
-  size_t cursor = 0, bytes, first, last, journal_bound = PS_JOURNAL, marker;
+  size_t cursor = 0, bytes, frame_bytes, first, last,
+         journal_bound = PS_JOURNAL, marker;
   int a, b, event, rc, retire_sibling, retirement_needed, known_grant;
   int needs_prefix_sync = 0, grant_slot, moved = 0, certified, cold_covered;
   int live_prefix = 0, discard_successor;
@@ -6590,8 +6810,8 @@ restart:
   rc = transfer(s, superblocks, sizeof(superblocks), 0, 0, error);
   if (rc != LC_OK)
     goto done;
-  a = root_valid(roots[0]);
-  b = root_valid(roots[1]);
+  a = recovery_root_valid(roots[0]);
+  b = recovery_root_valid(roots[1]);
   if (!a && !b) {
     rc = err(error, LC_ERR_PROTOCOL, "no recoverable container root");
     goto done;
@@ -6604,6 +6824,26 @@ restart:
     goto done;
   }
   projection_select(s, root, s->root);
+  if (s->sealed_metadata && !lc_pouch_crypto_enabled(s->metadata_crypto)) {
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "encrypted container metadata requires its Pouch key",
+                      NULL, "pouch_root_crypto_mismatch", "pouch-space");
+    goto done;
+  }
+  if (s->sealed_metadata) {
+    rc = open_root_record(s, root, error);
+    if (rc == LC_ERR_PROTOCOL && s->managed_root) {
+      lc_error_cleanup(error);
+      rc = lc_error_set(
+          error, LC_ERR_INVALID, 0,
+          "pouch root key does not match initialized encrypted root", NULL,
+          "pouch_root_crypto_mismatch", "pouch-space");
+    }
+    if (rc == LC_OK && a && b)
+      rc = open_root_record(s, roots[1 - s->root], error);
+    if (rc != LC_OK)
+      goto done;
+  }
   rc = decode_token_limit(s, roots[0] + PS_TOKEN_RECORD_OFFSET,
                           roots[1] + PS_TOKEN_RECORD_OFFSET, &grant_limit,
                           &grant_slot, error);
@@ -6693,26 +6933,34 @@ restart:
     bytes = ps_wire_get32(wire + cursor + 4);
     if (bytes < 64 || bytes > journal_bound - cursor)
       break;
-    event = ps_wire_get32(wire + cursor + 20);
+    frame = wire + cursor;
+    frame_bytes = bytes;
+    rc = open_journal_frame(s, &frame, &frame_bytes, error);
+    if (rc != LC_OK) {
+      if (rc != LC_ERR_PROTOCOL || s->sequence < certificate.ready)
+        goto done;
+      lc_error_cleanup(error);
+      break;
+    }
+    event = ps_wire_get32(frame + 20);
     if (s->sequence >= certificate.durable) {
       if (live_prefix) {
-        uint32_t kind = ps_wire_get32(wire + cursor + 16);
+        uint32_t kind = ps_wire_get32(frame + 16);
         /* Root open can need these catalog and stream bindings to recover
          * namespaces. Finish their structural barrier before admission. */
-        if (ps_wire_get32(wire + cursor) == EVENT_MAGIC &&
+        if (ps_wire_get32(frame) == EVENT_MAGIC &&
             !live_hint((uint32_t)event) &&
             (kind == PS_CATALOG || kind == PS_STREAM || kind == PS_OWNED_RUN))
           needs_prefix_sync = 1;
-      } else if (ps_wire_get32(wire + cursor) == REVISION_MAGIC ||
+      } else if (ps_wire_get32(frame) == REVISION_MAGIC ||
                  !live_hint((uint32_t)event) ||
                  (s->sequence >= certificate.origin &&
                   event != PS_STREAM_OWNER && event != PS_NAMESPACE_OWNER &&
                   event != PS_STREAM_ADMITTED))
         needs_prefix_sync = 1;
     }
-    if (ps_wire_get32(wire + cursor) == REVISION_MAGIC) {
-      rc =
-          recover_revision(s, wire + cursor, bytes, values, live_prefix, error);
+    if (ps_wire_get32(frame) == REVISION_MAGIC) {
+      rc = recover_revision(s, frame, frame_bytes, values, live_prefix, error);
       if (rc == LC_ERR_NOMEM || __atomic_load_n(&s->poisoned, __ATOMIC_RELAXED))
         goto done;
       if (rc != LC_OK) {
@@ -6723,11 +6971,11 @@ restart:
       cursor += bytes;
       continue;
     }
-    if (live_hint(ps_wire_get32(wire + cursor + 20))) {
+    if (live_hint((uint32_t)event)) {
       if (certificate.root && s->sequence >= certificate.ready)
         break; /* An abandoned live hint must not become certified on open. */
       rc = apply_live_hint(
-          s, wire + cursor, bytes,
+          s, frame, frame_bytes,
           certificate.root && s->sequence >= certificate.origin, error);
       if (rc != LC_OK) {
         lc_error_cleanup(error);
@@ -6737,7 +6985,7 @@ restart:
       ++s->sequence;
       continue;
     }
-    rc = decode_entry(s, wire + cursor, bytes, 0, &p, &event, error);
+    rc = decode_entry(s, frame, frame_bytes, 0, &p, &event, error);
     if (rc == LC_ERR_NOMEM)
       goto done;
     if (rc != LC_OK) {
@@ -6960,12 +7208,16 @@ static int projection_journal(ps_space *v, uint64_t checkpoint,
         bytes >= 64 && bytes <= PS_JOURNAL - v->journal) {
       /* An untouched journal may still start with a checked frame from the
        * previous generation. Once replay starts, require its end marker. */
-      if (!v->journal && ps_wire_get64(p + 8) <= checkpoint &&
-          (magic == REVISION_MAGIC
-               ? ps_wire_get32(p + REVISION_HEADER_BYTES - 4) ==
-                     revision_checksum(p, bytes)
-               : ps_wire_get32(p + 60) == entry_checksum(p, bytes)))
-        return LC_OK;
+      if (!v->journal && ps_wire_get64(p + 8) <= checkpoint) {
+        rc = open_journal_frame(v, &p, &bytes, error);
+        if (rc != LC_OK)
+          return rc;
+        if (magic == REVISION_MAGIC
+                ? ps_wire_get32(p + REVISION_HEADER_BYTES - 4) ==
+                      revision_checksum(p, bytes)
+                : ps_wire_get32(p + 60) == entry_checksum(p, bytes))
+          return LC_OK;
+      }
       if (ps_wire_get64(p + 8) > checkpoint &&
           ps_wire_get64(p + 8) <= certified) {
         rc = apply_peer_frame(v, p, bytes, certified, 1, error);
@@ -7318,6 +7570,7 @@ static ps_space *projection_new(ps_space *s, lc_error *error) {
   v->fd = s->fd;
   v->coordination = s->coordination;
   v->io = s->io;
+  v->metadata_crypto = s->metadata_crypto;
   return v;
 }
 static void projection_destroy(ps_space *v) {
@@ -7337,6 +7590,8 @@ static void projection_select(ps_space *v, const unsigned char *root,
   v->directory.generation = ps_wire_get64(root + 40);
   v->token_limit = ps_wire_get64(root + 48);
   v->journal_start = ps_wire_get64(root + ROOT_JOURNAL_START);
+  v->sealed_metadata = (ps_wire_get32(root + ROOT_LAYOUT_OFFSET) &
+                        ROOT_LAYOUT_SEALED_METADATA) != 0;
   memcpy(v->identity, root + 56, sizeof(v->identity));
 }
 static int projection_load(ps_space *s, ps_space *v, const unsigned char *root,
@@ -7518,7 +7773,7 @@ static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
   if (rc == LC_OK)
     rc = pins_recover(v, s, error);
   if (rc == LC_OK)
-    rc = metadata_bound(v->metadata, v->live_entries, &v->metadata_workspace,
+    rc = metadata_bound(v, v->metadata, v->live_entries, &v->metadata_workspace,
                         error);
   if (rc == LC_OK && a && b && !discard_successor &&
       certificate.root < v->generation && !retired_certificate) {
@@ -7673,6 +7928,8 @@ int ps_internal_open(const char *path, int create, const ps_options *options,
   }
   s->durable = options->durable_sync;
   s->managed_root = hold_initialization != 0;
+  s->metadata_crypto = options->metadata_crypto;
+  s->sealed_metadata = create && lc_pouch_crypto_enabled(s->metadata_crypto);
   s->grow_on_write = options->grow_on_write;
   s->maximum = options->maximum_capacity;
   s->capacity = options->initial_capacity ? options->initial_capacity
@@ -7794,6 +8051,9 @@ int ps_close(ps_space *s, lc_error *error) {
 }
 ps_coordination *ps_space_coordination(ps_space *s) {
   return s ? s->coordination : NULL;
+}
+int ps_space_metadata_sealed(const ps_space *s) {
+  return s && s->sealed_metadata;
 }
 int ps_space_private_active(ps_space *s, size_t cached_budgets) {
   int active;
@@ -8100,7 +8360,7 @@ int ps_writer_key_deletion(ps_writer *w, uint64_t bytes, lc_error *error) {
   encoded = w->entry->bytes + w->used;
   if (bytes > encoded && bytes - encoded > 512)
     return err(error, LC_ERR_INVALID, "deletion reserve exceeds its key slot");
-  return ps_internal_reserve_entry(w->entry, bytes, error);
+  return ps_internal_reserve_entry(w->space, w->entry, bytes, error);
 }
 uint64_t ps_reader_key_deletion(const ps_reader *r) {
   return r->entry->deletion_bytes;
@@ -8127,7 +8387,7 @@ static int publish_revision(ps_writer *const *writers, size_t count,
   ps_entry **removed = NULL;
   unsigned char *wire = NULL;
   size_t i, j, batch, pending, bytes = REVISION_HEADER_BYTES, cursor, prior;
-  size_t descriptor, member;
+  size_t descriptor, member, stored;
   const size_t max_members =
       (PS_JOURNAL - REVISION_HEADER_BYTES) / REVISION_MEMBER_BYTES;
   uint64_t metadata, entries, growth = 0, added = 0, sequence = 0, deletion = 0;
@@ -8173,14 +8433,17 @@ static int publish_revision(ps_writer *const *writers, size_t count,
     rc = flush_writer_batch(writers + i, batch, error);
     for (j = i; rc == LC_OK && j < i + batch; ++j) {
       member = entry_bytes(writers[j]->entry) - 64 + REVISION_MEMBER_BYTES;
-      if (member > PS_JOURNAL - bytes)
+      if (member > PS_JOURNAL - journal_stored_bytes(s, bytes))
         rc = err(error, LC_ERR_INVALID, "revision metadata exceeds journal");
       else
         bytes += member;
     }
   }
+  stored = journal_stored_bytes(s, bytes);
+  if (rc == LC_OK && stored > PS_JOURNAL)
+    rc = err(error, LC_ERR_INVALID, "revision metadata exceeds journal");
   if (rc == LC_OK) {
-    wire = lc_alloc_with_allocator(NULL, bytes + (s->readiness ? 64 : 0));
+    wire = lc_alloc_with_allocator(NULL, stored + (s->readiness ? 64 : 0));
     if (!wire)
       rc = err(error, LC_ERR_NOMEM, "cannot allocate revision publication");
   }
@@ -8208,7 +8471,7 @@ static int publish_revision(ps_writer *const *writers, size_t count,
        count + retire_count > LC_U64_MAX - __atomic_load_n(&s->pending_sequence,
                                                            __ATOMIC_RELAXED)))
     rc = err(error, LC_ERR_INVALID, "revision publication sequence exhausted");
-  if (rc == LC_OK && bytes > PS_JOURNAL - s->journal)
+  if (rc == LC_OK && stored > PS_JOURNAL - s->journal)
     rc = checkpoint_locked(s, error);
   metadata = s->metadata;
   entries = s->live_entries;
@@ -8277,13 +8540,14 @@ static int publish_revision(ps_writer *const *writers, size_t count,
                           PS_REMOVE);
       cursor += REVISION_MEMBER_BYTES;
     }
-    ps_wire_put32(wire + REVISION_HEADER_BYTES - 4,
-                  revision_checksum(wire, bytes));
+    if (!s->sealed_metadata)
+      ps_wire_put32(wire + REVISION_HEADER_BYTES - 4,
+                    revision_checksum(wire, bytes));
     rc = write_journal_frame(s, wire, bytes, error);
   }
   if (rc == LC_OK) {
     s->sequence += count + retire_count;
-    s->journal += bytes;
+    s->journal += stored;
     sequence = __atomic_load_n(&s->pending_sequence, __ATOMIC_RELAXED);
     ps_internal_budget_spend(budget, 0, growth, added);
     for (i = 0; i < count; ++i) {
@@ -8508,6 +8772,11 @@ static int reader_load(ps_reader *r, const ps_extent *extent,
   r->data = data;
   return LC_OK;
 }
+void ps_internal_checkpoint_binding(ps_reader *r, ps_space **space,
+                                    ps_key *key) {
+  *space = entry_inline_value(r->entry) ? NULL : r->space;
+  *key = r->entry->key;
+}
 int ps_internal_checkpoint_span(ps_reader *r, const unsigned char **out,
                                 lc_error *error) {
   const ps_entry *p = r->entry;
@@ -8517,7 +8786,7 @@ int ps_internal_checkpoint_span(ps_reader *r, const unsigned char **out,
   *out = entry_inline_value(p);
   if (*out)
     return LC_OK;
-  if (!r->private_failure || p->count != 1 ||
+  if (r->space->sealed_metadata || !r->private_failure || p->count != 1 ||
       !(extent->flags & EXTENT_PACKED) || extent->bytes != p->bytes ||
       (p->key.kind != PS_KEY_METADATA && p->key.kind != PS_KEY_DECISION))
     return LC_OK;
@@ -9652,12 +9921,13 @@ static uint64_t cleanup_wire(ps_space *s) {
   while (s->journal - cursor >= 64) {
     const unsigned char *frame = s->journal_image + cursor;
     uint32_t bytes = ps_wire_get32(frame + 4);
-    uint32_t magic = ps_wire_get32(frame), event = ps_wire_get32(frame + 20);
+    uint32_t magic = ps_wire_get32(frame);
+    uint32_t event = journal_second_field(s, frame);
     uint64_t wire = ps_wire_get64(frame + 8);
     if (bytes < 64 || bytes > s->journal - cursor)
       return s->sequence;
     if (magic == REVISION_MAGIC) {
-      uint32_t count = ps_wire_get32(frame + 16);
+      uint32_t count = journal_first_field(s, frame);
       if (!count || wire > s->sequence || count - 1 > s->sequence - wire)
         return s->sequence;
       wire += count - 1;
@@ -10117,7 +10387,8 @@ int ps_internal_certify_tail(ps_space *s, ps_key key, const ps_ref *ref,
     hint.token = p->token;
     hint.bytes = tail;
     /* A proof is optional. Leave rollover to a canonical publisher. */
-    if (event_bytes(&hint, PS_STREAM_ADMITTED) <= PS_JOURNAL - s->journal) {
+    if (journal_stored_bytes(s, event_bytes(&hint, PS_STREAM_ADMITTED)) <=
+        PS_JOURNAL - s->journal) {
       rc = append_event_locked(s, &hint, PS_STREAM_ADMITTED, e);
       if (rc == LC_OK)
         stream_admitted(s, p, 1);

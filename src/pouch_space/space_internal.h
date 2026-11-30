@@ -5,6 +5,7 @@
 #include "coordination.h"
 #include "directory.h"
 #include "lc_intcompat.h"
+#include "metadata_codec.h"
 #include "owned.h"
 #include "readiness.h"
 #include "space.h"
@@ -17,6 +18,8 @@ typedef struct ps_mapping {
 void *ps_map_page(int, uint64_t, ps_mapping *);
 void ps_unmap_page(ps_mapping *);
 extern const ps_io ps_native_io;
+int ps_internal_metadata_borrow(ps_space *, ps_metadata_codec **, lc_error *);
+void ps_internal_metadata_return(ps_space *, ps_metadata_codec *);
 
 /* A creating root retains initialization authority until its root metadata has
  * committed. Ordinary physical opens release authority before returning. */
@@ -40,12 +43,14 @@ typedef struct ps_catalog_index {
 #define JOURNAL_POSITION(cursor) (JOURNAL_OFFSET + ((cursor) % PS_JOURNAL))
 #define ROOT_LAYOUT_OFFSET 72U
 #define ROOT_LAYOUT_RETIRE_SELECT UINT32_C(0x80000)
+#define ROOT_LAYOUT_SEALED_METADATA UINT32_C(0x02000000)
 #define ROOT_JOURNAL_COVERED 76U
 #define ROOT_JOURNAL_START 80U
 #define ROOT_CHECKSUM 88U
 #define META_MAGIC UINT32_C(0x3141544d)
 #define META_HEADER 64U
 #define META_PAYLOAD (PS_PAGE - META_HEADER)
+#define METADATA_CODEC_SLOTS 4U
 #define TOKEN_RANGE PS_INCARNATION_GRANT_SPAN
 #define TOKEN_POOL (16 * TOKEN_RANGE)
 enum ps_event {
@@ -210,6 +215,10 @@ struct ps_space {
   int locks_initialized, syncing;
   ps_io io;
   unsigned char identity[16];
+  const lc_pouch_crypto *metadata_crypto;
+  ps_metadata_codec *metadata_codec;
+  ps_metadata_codec *metadata_cache[METADATA_CODEC_SLOTS];
+  int sealed_metadata;
   uint64_t capacity, maximum, generation, sequence, syncs, checkpoints;
   int grow_on_write;
   uint64_t token_next, token_end, token_limit;
@@ -220,6 +229,7 @@ struct ps_space {
   uint64_t exclusive_raw_writes, exclusive_raw_durable;
   /* Observed control journal for shared revision comparison, never bodies. */
   unsigned char *journal_image;
+  unsigned char *journal_plain;
   /* Monotonic byte position selected by the root. The resident buffer and
    * journal length are linear relative to this cursor. */
   uint64_t journal_start;
@@ -359,6 +369,7 @@ int ps_internal_namespace_seed_current(ps_space *, uint64_t owner,
  * means the reader needs ordinary I/O. */
 int ps_internal_checkpoint_span(ps_reader *, const unsigned char **,
                                 lc_error *);
+void ps_internal_checkpoint_binding(ps_reader *, ps_space **, ps_key *);
 int ps_internal_stage_key_record(ps_space *, ps_budget *, ps_key, const void *,
                                  size_t, ps_writer **, lc_error *);
 /* Drop an unreturned capture before allowing another local adoption. */
@@ -441,7 +452,8 @@ int ps_internal_budget_admit(ps_space *, int, const ps_budget_plan *,
 int ps_internal_budget_prepare_record(ps_space *, lc_error *);
 void ps_internal_budget_publish_record(ps_space *);
 void ps_internal_reserve_plan(ps_space *, ps_budget_plan *);
-int ps_internal_reserve_entry(ps_entry *, uint64_t deletion_bytes, lc_error *);
+int ps_internal_reserve_entry(ps_space *, ps_entry *, uint64_t deletion_bytes,
+                              lc_error *);
 int ps_internal_reserve_recheck(ps_space *, uint64_t deletion_bytes,
                                 lc_error *);
 void ps_internal_reserve_install(ps_space *, ps_entry *, ps_entry *previous);

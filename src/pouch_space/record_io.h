@@ -4,6 +4,10 @@
 #include "lc_pouch_record_io.h"
 #include "stream.h"
 
+/* Borrow the owning root's record metadata capability when this layout
+ * protects canonical records. Bare record readers have no such capability. */
+void ps_record_protection(ps_space *, lc_pouch_record_protection *);
+
 /* One private canonical append. Caller owns this small context; no root lock
  * spans producer calls. A record writer may discard the entire private append
  * on failure. Commit/abort close its physical writer and are never implicit in
@@ -13,6 +17,7 @@ typedef int (*ps_record_admit_fn)(void *, const lc_pouch_record_header *,
                                   lc_error *);
 typedef struct ps_record_writer {
   ps_stream_writer *writer;
+  ps_space *space;
   uint64_t start, tail;
   uint64_t limit; /* zero is unbounded; otherwise an absolute exclusive end */
   uint64_t frame_length; /* exact inner length for a bounded frame */

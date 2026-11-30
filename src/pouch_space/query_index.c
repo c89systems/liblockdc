@@ -1,12 +1,13 @@
 #include "query_index.h"
 #include "budget.h"
 #include "lc_api_internal.h"
+#include "metadata_value.h"
 #include "root_internal.h"
 #include <string.h>
 
 typedef struct page_input {
   ps_namespace *ns;
-  ps_reader *reader;
+  ps_metadata_value_reader value;
 } page_input;
 
 static ps_key page_key(uint64_t collection, uint64_t ordinal) {
@@ -17,26 +18,27 @@ static ps_key page_key(uint64_t collection, uint64_t ordinal) {
 }
 static int page_read(void *context, uint64_t offset, const struct iovec *parts,
                      int count, lc_error *e) {
-  ps_reader *reader = context;
+  ps_metadata_value_reader *value = context;
   int i, rc = LC_OK;
   for (i = 0; rc == LC_OK && i < count; ++i) {
-    rc = ps_read_at(reader, offset, parts[i].iov_base, parts[i].iov_len, e);
+    rc = ps_metadata_value_read_at(value, offset, parts[i].iov_base,
+                                   parts[i].iov_len, e);
     offset += parts[i].iov_len;
   }
   return rc;
 }
-static const lc_pouch_record_io_ops page_ops = {page_read, NULL, NULL, NULL,
-                                                NULL};
+static const lc_pouch_record_io_ops page_ops = {page_read, NULL, NULL,
+                                                NULL,      NULL, NULL};
 
 int ps_query_page_open(ps_namespace *ns, uint64_t collection, uint64_t ordinal,
                        lc_pouch_index_input *out, lc_error *e) {
   ps_reader *reader = NULL;
   page_input *input;
   ps_ref ref;
+  ps_key key = page_key(collection, ordinal);
   int rc;
   memset(out, 0, sizeof(*out));
-  rc = ps_read_open(ns->root->space, page_key(collection, ordinal), NULL,
-                    &reader, e);
+  rc = ps_read_open(ns->root->space, key, NULL, &reader, e);
   if (rc == LC_ERR_INVALID) {
     lc_error_cleanup(e);
     return LC_OK;
@@ -50,16 +52,22 @@ int ps_query_page_open(ps_namespace *ns, uint64_t collection, uint64_t ordinal,
                         "cannot retain collection index page", NULL, NULL,
                         "pouch");
   }
+  rc = ps_metadata_value_reader_init(&input->value, ns->root->space, key,
+                                     reader, e);
+  if (rc != LC_OK) {
+    ps_reader_close(reader);
+    lc_free_with_allocator(&ns->root->crypto_allocator, input);
+    return rc;
+  }
   ps_namespace_retain(ns);
   input->ns = ns;
-  input->reader = reader;
   ps_read_reference(reader, &ref);
   out->signature.present = 1;
-  out->signature.size = out->bytes = ps_read_size(reader);
+  out->signature.size = out->bytes = input->value.bytes;
   out->signature.inode = (unsigned long)collection;
   out->signature.mtime = (unsigned long)ref.incarnation;
   out->io.ops = &page_ops;
-  out->io.context = reader;
+  out->io.context = &input->value;
   out->handle = input;
   return LC_OK;
 }
@@ -69,30 +77,13 @@ void ps_query_page_close(lc_pouch_index_input *captured) {
   if (!input)
     return;
   ns = input->ns;
-  ps_reader_close(input->reader);
+  ps_metadata_value_reader_cleanup(&input->value);
+  ps_reader_close(input->value.reader);
   lc_free_with_allocator(&ns->root->crypto_allocator, input);
   memset(captured, 0, sizeof(*captured));
   ps_namespace_release(ns);
 }
 
-typedef struct page_output {
-  ps_writer *writer;
-  uint64_t remaining;
-} page_output;
-static int page_write(lc_sink *sink, const void *bytes, size_t length,
-                      lc_error *e) {
-  page_output *output = sink->impl;
-  if (length > output->remaining) {
-    lc_error_set(e, LC_ERR_INVALID, 0L,
-                 "collection index page exceeded admission", NULL, NULL,
-                 "pouch");
-    return 0;
-  }
-  if (ps_write(output->writer, bytes, length, e) != LC_OK)
-    return 0;
-  output->remaining -= length;
-  return 1;
-}
 static int publish_page(void *context, lc_error *e) {
   return ps_publish(context, NULL, e);
 }
@@ -104,24 +95,20 @@ int ps_query_page_replace(ps_namespace *ns, uint64_t collection,
   ps_space *space = ns->root->space;
   ps_budget_plan plan = {0};
   ps_budget *budget = NULL;
-  page_output output = {0};
-  lc_sink sink = {0};
-  int rc = ps_budget_plan_value(&plan, bound, e);
+  ps_key key = page_key(collection, ordinal);
+  ps_writer *writer = NULL;
+  int rc = ps_metadata_value_plan(space, &plan, bound, e);
   if (rc == LC_OK)
     rc = ps_budget_open(space, &plan, &budget, e);
   if (rc == LC_OK)
-    rc = ps_begin(space, budget, page_key(collection, ordinal), &output.writer,
-                  e);
-  if (rc == LC_OK) {
-    sink.impl = &output;
-    sink.write = page_write;
-    output.remaining = bound;
-    rc = produce(producer, &sink, e);
-  }
+    rc = ps_begin(space, budget, key, &writer, e);
   if (rc == LC_OK)
-    rc = select ? select(selector, publish_page, output.writer, e)
-                : publish_page(output.writer, e);
-  ps_writer_close(output.writer);
+    rc = ps_metadata_value_produce(space, key, writer, bound, produce, producer,
+                                   e);
+  if (rc == LC_OK)
+    rc = select ? select(selector, publish_page, writer, e)
+                : publish_page(writer, e);
+  ps_writer_close(writer);
   (void)ps_budget_close(budget, NULL);
   return rc;
 }

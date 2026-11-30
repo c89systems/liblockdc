@@ -374,9 +374,9 @@ typedef struct lc_pouch_settings {
    * reopen. Registered history consumers can block a new container conversion
    * with `pouch_history_pinned`. */
   const char *compression;
-  /* Set to one to reject a legacy directory on `pouch://` open with
-   * `pouch_migration_disabled`. Zero enables in-place migration of eligible
-   * roots. New and existing containers open either way. */
+  /* Set to one to refuse a `pouch://` root that needs migration, with
+   * `pouch_migration_disabled`. Zero enables migration of eligible legacy
+   * directories and containers that need encrypted metadata. */
   int disable_migration;
 } lc_pouch_settings;
 
@@ -5577,7 +5577,8 @@ void lc_attachment_delete_all_op_init(lc_attachment_delete_all_op *request);
  * An ordinary `pouch://` open creates or reopens a container file. For an
  * eligible legacy directory, it imports the root under exclusive ownership,
  * publishes the file at the same path, and cleans up the legacy directory.
- * Stop legacy clients and supply the original key before migration.
+ * A v0.32.0 encrypted container is also upgraded to encrypt its metadata.
+ * Close existing clients and supply the original key before migration.
  * Select `disable_migration` in `lc_pouch_settings` to opt out.
  */
 int lc_client_open(const lc_client_config *config, lc_client **out,

@@ -1022,6 +1022,7 @@ int ps_pouch_state_open(const char *path, int create,
     root_options.crypto.key_file = options->logical.crypto_key_file;
     root_options.crypto_source = options->crypto_source;
     root_options.compression_explicit = options->logical.compression != NULL;
+    root_options.seal_metadata = options->seal_metadata;
   }
   rc = ps_root_open(path, create, &root_options, &owner->root, e);
   if (rc != LC_OK) {

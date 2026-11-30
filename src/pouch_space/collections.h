@@ -16,6 +16,13 @@ typedef int (*ps_collection_import_parts_fn)(void *,
 int ps_collection_import(lc_pouch *, ps_namespace *, const char *, const char *,
                          const lc_collection_disk_head *,
                          ps_collection_import_parts_fn, void *, lc_error *);
+/* A private conversion workspace can carry byte parts protected by another
+ * root's metadata scope. The conversion verifies those parts before cutover. */
+int ps_collection_import_workspace(lc_pouch *, ps_namespace *, const char *,
+                                   const char *,
+                                   const lc_collection_disk_head *,
+                                   ps_collection_import_parts_fn, void *,
+                                   lc_error *);
 int ps_collection_import_candidate(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,

@@ -154,6 +154,80 @@ static void require_refusal(const char *root, const lc_pouch_open_options *opts,
   lc_error_cleanup(error);
 }
 
+static void metadata_restart(const char *base, lc_error *e) {
+  static const char *const cuts[] = {"metadata-candidate-ready",
+                                     "metadata-published"};
+  lc_pouch_open_options logical = {0};
+  ps_pouch_state_options old = {0};
+  char *secret = NULL;
+  size_t i;
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  logical.crypto_key = secret;
+  logical.background_compaction_enabled_set = 1;
+  logical.query_indexing_enabled_set = 1;
+  logical.durable_sync = 1;
+  old.logical = logical;
+  old.grow_on_write = 1;
+  old.defer_workers = 1;
+  for (i = 0; i < sizeof(cuts) / sizeof(cuts[0]); ++i) {
+    char prefix[1024], pattern[1100], directory[1100], root[1200];
+    lc_pouch *pouch = NULL;
+    struct stat initial, interrupted, recovered;
+    int status;
+    pid_t child;
+    REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-restart-", base) <
+            (int)sizeof(prefix));
+    REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+            (int)sizeof(pattern));
+    REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+    REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+            (int)sizeof(root));
+    ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+    replace(pouch, "before metadata upgrade", e);
+    REQUIRE(lstat(root, &initial) == 0);
+    REQUIRE(ps_pouch_metadata_upgrade(root, NULL, &old, e) != LC_OK);
+    lc_error_cleanup(e);
+    require_same_entry(root, &initial);
+    read_value(pouch, "before metadata upgrade", e);
+    lc_pouch_close(pouch);
+    pouch = NULL;
+    REQUIRE(ps_pouch_open_managed(root, NULL, &logical, 1, &pouch, e) ==
+                LC_ERR_UNSUPPORTED &&
+            !pouch && e->server_code &&
+            !strcmp(e->server_code, "pouch_migration_disabled"));
+    lc_error_cleanup(e);
+    require_same_entry(root, &initial);
+    child = fork();
+    REQUIRE(child >= 0);
+    if (!child) {
+      cut = cuts[i];
+      ps_migration_test_hook = crash_at;
+      ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+      _exit(89);
+    }
+    REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 88);
+    REQUIRE(lstat(root, &interrupted) == 0);
+    REQUIRE((initial.st_ino == interrupted.st_ino) == (i == 0));
+    if (!i) {
+      ok(ps_pouch_state_open(root, 0, NULL, &old, &pouch, e), e);
+      read_value(pouch, "before metadata upgrade", e);
+      replace(pouch, "old store still writable", e);
+      lc_pouch_close(pouch);
+    }
+    ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+    read_value(pouch,
+               i ? "before metadata upgrade" : "old store still writable", e);
+    lc_pouch_close(pouch);
+    REQUIRE(lstat(root, &recovered) == 0 && recovered.st_ino != initial.st_ino);
+    if (i)
+      require_same_entry(root, &interrupted);
+    REQUIRE(lc_test_pouch_inventory(directory, 0));
+    lc_test_tmp_cleanup_path(directory, prefix);
+  }
+  lc_pouch_crypto_key_string_free(secret);
+}
+
 static void refuse_stage_directory(const char *root, const char *stage,
                                    const lc_pouch_open_options *opts,
                                    lc_error *error) {
@@ -263,6 +337,7 @@ int main(int argc, char **argv) {
   options.durable_sync = 1;
   REQUIRE(argc == 2);
   creation_link_recovery(argv[1], &error);
+  metadata_restart(argv[1], &error);
   for (size_t i = 0; i <= phase_count; ++i) {
     char prefix[1024], template[1100], directory[1100], root[1200];
     char stage[1200];

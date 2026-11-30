@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+- Encrypt application metadata in encrypted single-file Pouch stores. An
+  ordinary `pouch://` open upgrades v0.32.0 encrypted containers in place
+  under exclusive ownership. See [encrypted container upgrade](docs/pouch-storage.md#upgrade-a-v0320-encrypted-container).
+
 ## 0.32.0
 
 - Make single-file Pouch the default local receiver. An eligible multifile

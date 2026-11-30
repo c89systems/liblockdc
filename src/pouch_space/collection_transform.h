@@ -25,7 +25,8 @@ int ps_collection_transform_open(ps_root *, lc_pouch *, lc_pouch_crypto *,
  * original key. It cannot be reopened after the change. */
 int ps_collection_transform_rekey(ps_root *, lc_pouch *, lc_pouch_crypto *,
                                   ps_collection_conversion *, const char *,
-                                  lc_u64 target_bytes,
+                                  lc_u64 target_bytes, ps_space *source_meta,
+                                  ps_space *target_meta,
                                   ps_collection_transform **, lc_error *);
 /* Visit at most limit plan tokens. Unit I/O is truly streaming. Checkpoint
  * output/mappings before reclaiming old source grants. Edit body/receipt pairs

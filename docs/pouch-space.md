@@ -33,6 +33,13 @@ allows cleanup to resume after a process exits. Before publication, the legacy
 directory remains authoritative and a later open can rebuild the candidate.
 See [the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
 
+The metadata upgrade takes the same destination lock and opens the source with
+exclusive lifetime ownership. It authenticates the key, recovers the selected
+canonical tails, and writes a private replacement. After verifying the new
+file, it checks the source publication cut and switches the pathname under
+the application guard barrier. The next open can reclaim staging left before
+or after the switch. See [encrypted container upgrade](pouch-storage.md#upgrade-a-v0320-encrypted-container).
+
 Backup pins immutable state and collection views at a common publication cut
 for the archive writer. Restore builds and syncs a private candidate, then
 compares the live destination against the captured cut under the publication
@@ -68,6 +75,14 @@ physical prefix. A copy-on-write directory binds typed identities to extents.
 Each revision batch has one checksum and one starting sequence. Its members
 retain typed ownership, extent checksums, and explicit lengths. The required
 root layout bits identify these encodings before journal replay.
+On encrypted roots an authenticated layout bit also selects sealed metadata.
+Root authentication precedes journal recovery. The journal, packed descriptor
+pages, external metadata values, and canonical record prefixes authenticate
+separately under metadata keys derived from the store key and root identity.
+Physical routing fields remain available to the allocator, and bodies retain
+their existing streaming codec. Collection backup and restore protect the
+private collection workspace with a memory-only key scope when either
+endpoint is encrypted.
 Namespace checkpoint controls
 carry five variable-width integers in the journal or checkpoint metadata.
 Controls that fit in a directory binding stay in the leaf. Larger controls use

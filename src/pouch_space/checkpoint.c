@@ -401,7 +401,7 @@ static int reserve_slot(ps_key_checkpoint *c, key_slot *s, uint64_t bytes,
     s->required_deletion = bytes;
     return LC_OK;
   }
-  rc = ps_budget_plan_maintenance(&plan, bytes, e);
+  rc = ps_budget_plan_maintenance(c->ns->root->space, &plan, bytes, e);
   if (rc == LC_OK)
     rc = s->reserve ? ps_reserve_resize(s->reserve, &plan, recover, e)
                     : ps_reserve_open(c->ns->root->space, &plan, recover,
@@ -1620,12 +1620,13 @@ static int admit_key(ps_checkpoint_delta *d, const void *key, size_t bytes,
   }
   if (bound > change->bound) {
     if (change->bound) {
-      rc = ps_budget_plan_key_slot(&before, kind, change->bound, 1,
-                                   d->inline_limit, e);
+      rc = ps_checkpoint_record_plan(c->ns->root->space, &before, kind,
+                                     change->bound, 1, d->inline_limit, e);
       if (rc != LC_OK)
         return rc;
     }
-    rc = ps_budget_plan_key_slot(&after, kind, bound, 1, d->inline_limit, e);
+    rc = ps_checkpoint_record_plan(c->ns->root->space, &after, kind, bound, 1,
+                                   d->inline_limit, e);
     if (rc != LC_OK)
       return rc;
     subtract_plan(&plan, &before);
@@ -1972,8 +1973,9 @@ static void accept_delta(ps_checkpoint_delta *d, uint64_t bytes) {
     }
     if (s->pending.bytes) {
       memset(&cost, 0, sizeof(cost));
-      (void)ps_budget_plan_key_slot(&cost, s->kind, s->bound, 1,
-                                    PS_KEY_RECORD_INLINE_MAX, NULL);
+      (void)ps_checkpoint_record_plan(c->ns->root->space, &cost, s->kind,
+                                      s->bound, 1, PS_KEY_RECORD_INLINE_MAX,
+                                      NULL);
       subtract_plan(&c->claim, &cost);
       c->dirty_bytes -= s->pending.length;
     }
@@ -1989,8 +1991,9 @@ static void accept_delta(ps_checkpoint_delta *d, uint64_t bytes) {
     dirty_add(c, s);
     c->dirty_bytes += s->pending.length;
     memset(&cost, 0, sizeof(cost));
-    (void)ps_budget_plan_key_slot(&cost, s->kind, s->bound, 1,
-                                  PS_KEY_RECORD_INLINE_MAX, NULL);
+    (void)ps_checkpoint_record_plan(c->ns->root->space, &cost, s->kind,
+                                    s->bound, 1, PS_KEY_RECORD_INLINE_MAX,
+                                    NULL);
     (void)add_plan(&c->claim, &cost, NULL);
   }
   if (d->state_index > c->state_index)
@@ -2251,8 +2254,8 @@ static int metadata_begin(ps_key_checkpoint *c, int maintenance,
                    "native metadata cannot contain producer bytes");
     if (rc == LC_OK && h.key_len &&
         inline_cost.metadata_bytes <= PS_JOURNAL - 64)
-      rc = ps_budget_plan_key_slot(
-          &inline_cost,
+      rc = ps_checkpoint_record_plan(
+          c->ns->root->space, &inline_cost,
           h.type == LC_POUCH_STATE_RECORD_DECISION ? PS_KEY_DECISION
                                                    : PS_KEY_METADATA,
           LC_POUCH_RECORD_HEADER_BYTES + (uint64_t)h.key_len + h.meta_len + 512,
@@ -2597,9 +2600,10 @@ static int replacement_expected(ps_key_checkpoint *c,
                                 const ps_checkpoint_record *record,
                                 lc_error *e) {
   ps_reader *reader = NULL;
+  ps_metadata_value_reader value = {0};
   key_slot *slot;
   uint64_t id = 0;
-  size_t at = 0, got;
+  size_t at = 0;
   unsigned char bytes[1024];
   int rc;
   pthread_mutex_lock(&c->mutex);
@@ -2613,18 +2617,20 @@ static int replacement_expected(ps_key_checkpoint *c,
   pthread_mutex_unlock(&c->mutex);
   if (rc == LC_OK)
     rc = ps_key_checkpoint_read(c, id, &reader, e);
-  if (rc == LC_OK && ps_read_size(reader) != record->length)
+  if (rc == LC_OK)
+    rc = ps_checkpoint_record_reader(&value, reader, e);
+  if (rc == LC_OK && value.bytes != record->length)
     rc = failure(e, LC_ERR_INVALID, "physical replacement source changed");
   while (rc == LC_OK && at < record->length) {
     size_t take = record->length - at;
     if (take > sizeof(bytes))
       take = sizeof(bytes);
-    got = 0;
-    rc = ps_read(reader, bytes, take, &got, e);
-    if (rc == LC_OK && (got != take || memcmp(bytes, record->bytes + at, take)))
+    rc = ps_metadata_value_read_at(&value, at, bytes, take, e);
+    if (rc == LC_OK && memcmp(bytes, record->bytes + at, take))
       rc = failure(e, LC_ERR_INVALID, "physical replacement source changed");
-    at += got;
+    at += take;
   }
+  ps_metadata_value_reader_cleanup(&value);
   ps_reader_close(reader);
   return rc;
 }
@@ -2938,8 +2944,9 @@ static int checkpoint_flush(ps_key_checkpoint *c, int force_durable,
     pthread_mutex_lock(&c->mutex);
     for (s = c->dirty; s && count < CHECKPOINT_BATCH; s = s->dirty_next) {
       memset(&cost, 0, sizeof(cost));
-      rc = ps_budget_plan_key_slot(&cost, s->kind, s->pending.length, 0,
-                                   PS_KEY_RECORD_INLINE_MAX, e);
+      rc = ps_checkpoint_record_plan(c->ns->root->space, &cost, s->kind,
+                                     s->pending.length, 0,
+                                     PS_KEY_RECORD_INLINE_MAX, e);
       if (rc != LC_OK || cost.metadata_bytes > PS_JOURNAL - 64 - descriptors)
         break;
       rc = assign_slot_id(c, s, e);
@@ -3002,8 +3009,9 @@ static int checkpoint_flush(ps_key_checkpoint *c, int force_durable,
         s = slots[i];
         select_incarnation(c, s, incarnations[i], s->summary.deletion_bytes);
         memset(&cost, 0, sizeof(cost));
-        (void)ps_budget_plan_key_slot(&cost, s->kind, s->bound, 1,
-                                      PS_KEY_RECORD_INLINE_MAX, NULL);
+        (void)ps_checkpoint_record_plan(c->ns->root->space, &cost, s->kind,
+                                        s->bound, 1, PS_KEY_RECORD_INLINE_MAX,
+                                        NULL);
         subtract_plan(&c->claim, &cost);
         c->dirty_bytes -= s->pending.length;
         dirty_remove(c, s);

@@ -57,8 +57,8 @@ int ps_checkpoint_record_encode(const lc_allocator *allocator,
   lc_allocator fallback = {0};
   lc_pouch_record_io io;
   int rc;
-  static const lc_pouch_record_io_ops ops = {NULL, metadata_append, NULL,
-                                             metadata_tail, metadata_discard};
+  static const lc_pouch_record_io_ops ops = {
+      NULL, metadata_append, NULL, metadata_tail, metadata_discard, NULL};
   if (!entry || !out)
     return invalid(e, LC_ERR_INVALID,
                    "canonical metadata encoding requires entry and output");
@@ -75,6 +75,22 @@ int ps_checkpoint_record_encode(const lc_allocator *allocator,
   else
     out->deletion_bytes = lc_pouch_state_entry_delete_bytes(entry);
   return rc;
+}
+int ps_checkpoint_record_plan(ps_space *space, ps_budget_plan *plan,
+                              unsigned int kind, uint64_t bytes, int bound,
+                              size_t inline_limit, lc_error *e) {
+  int rc = LC_OK;
+  if (bytes > inline_limit)
+    rc = ps_metadata_value_bound(space, bytes, &bytes, e);
+  return rc == LC_OK ? ps_budget_plan_key_slot(plan, kind, bytes, bound,
+                                               inline_limit, e)
+                     : rc;
+}
+static int produce_record(void *context, lc_sink *sink, lc_error *e) {
+  const ps_checkpoint_record *record = context;
+  if (lc_sink_write(sink, record->bytes, record->length, e))
+    return LC_OK;
+  return e && e->code != LC_OK ? e->code : LC_ERR_TRANSPORT;
 }
 int ps_checkpoint_record_write(ps_space *space, ps_budget *budget, ps_key key,
                                const ps_checkpoint_record *record,
@@ -94,7 +110,8 @@ int ps_checkpoint_record_write(ps_space *space, ps_budget *budget, ps_key key,
   else {
     rc = ps_begin(space, budget, key, &writer, e);
     if (rc == LC_OK)
-      rc = ps_write(writer, record->bytes, record->length, e);
+      rc = ps_metadata_value_produce(space, key, writer, record->length,
+                                     produce_record, (void *)record, e);
   }
   if (rc == LC_OK && key.kind == PS_KEY_METADATA)
     rc = ps_writer_key_deletion(writer, record->deletion_bytes, e);
@@ -104,10 +121,18 @@ int ps_checkpoint_record_write(ps_space *space, ps_budget *budget, ps_key key,
     ps_writer_close(writer);
   return rc;
 }
+int ps_checkpoint_record_reader(ps_metadata_value_reader *value,
+                                ps_reader *reader, lc_error *e) {
+  ps_space *scope;
+  ps_key key;
+  ps_internal_checkpoint_binding(reader, &scope, &key);
+  return ps_metadata_value_reader_init(value, scope, key, reader, e);
+}
 int ps_checkpoint_record_read(ps_reader *reader, const lc_allocator *allocator,
                               const char *leaf, lc_pouch_state_entry *out,
                               lc_error *e) {
   lc_allocator fallback = {0};
+  ps_metadata_value_reader value;
   const unsigned char *span;
   uint64_t next = 0;
   int found = 0, truncated = 0, rc;
@@ -116,17 +141,23 @@ int ps_checkpoint_record_read(ps_reader *reader, const lc_allocator *allocator,
                    "checkpoint input requires captured value and output");
   if (!allocator)
     allocator = &fallback;
-  rc = ps_internal_checkpoint_span(reader, &span, e);
+  rc = ps_checkpoint_record_reader(&value, reader, e);
+  if (rc != LC_OK)
+    return rc;
+  span = NULL;
+  if (!value.sealed_space)
+    rc = ps_internal_checkpoint_span(reader, &span, e);
   if (rc != LC_OK)
     return rc;
   if (span)
     return lc_pouch_state_record_decode_span(span, (size_t)ps_read_size(reader),
                                              allocator, leaf, out, e);
-  rc = lc_pouch_state_record_read(ps_record_value_input(reader), allocator,
-                                  leaf, 0, ps_read_size(reader), 0, 0, NULL,
-                                  out, &next, &found, &truncated, e);
-  if (rc == LC_OK && (!found || truncated || next != ps_read_size(reader)))
+  rc = lc_pouch_state_record_read(ps_metadata_value_input(&value), allocator,
+                                  leaf, 0, value.bytes, 0, 0, NULL, out, &next,
+                                  &found, &truncated, e);
+  if (rc == LC_OK && (!found || truncated || next != value.bytes))
     rc = invalid(e, LC_ERR_PROTOCOL,
                  "checkpoint metadata is not one complete canonical record");
+  ps_metadata_value_reader_cleanup(&value);
   return rc;
 }

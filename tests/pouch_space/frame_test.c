@@ -63,8 +63,8 @@ static unsigned char byte_at(size_t at) {
   return (unsigned char)((at * 97 + at / 251 + 19) & 255);
 }
 static void codec(void) {
-  static const lc_pouch_record_io_ops ops = {read_memory, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {read_memory, NULL, NULL,
+                                             NULL,        NULL, NULL};
   lc_error e;
   lc_error_init(&e);
   for (size_t size = 97; size <= 65569; size = size == 97 ? 65569 : 65570) {

@@ -246,6 +246,9 @@ backing up or moving the store.
 - **Journal and checkpoints.** The journal records changes and checksummed
   checkpoints bound replay. Recovery validates complete records before
   admitting writers. Query indexes can be rebuilt from canonical records.
+- **Encryption at rest.** When you supply a Pouch key, the container
+  encrypts bodies and authenticates encrypted metadata, including namespace
+  and collection names, state keys, append IDs, and persisted query data.
 - **Ownership and durability.** One writer owns the root by default. Set
   `single_writer=false` explicitly for shared writers. NoSync is the default.
   Set `durable_sync=true` to wait for the durable journal boundary before a
@@ -255,8 +258,10 @@ backing up or moving the store.
   `pouch://` takes exclusive ownership, streams its data and retained history
   into a verified container, atomically switches the original path, and then
   removes the legacy files. Close existing clients and keep the legacy key
-  available before upgrading. Set `disable_migration=true` to reject legacy
-  roots. The optional `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` build also exposes
+  available before upgrading. The same open upgrades encrypted v0.32.0
+  containers to protect their metadata. Set `disable_migration=true` to
+  refuse roots that require either upgrade.
+  The optional `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` build also exposes
   the writable directory receiver at `pouch+multifile://`.
 
 See [storage and recovery](docs/pouch-storage.md),

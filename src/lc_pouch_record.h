@@ -9,6 +9,7 @@
 #define LC_POUCH_RECORD_FORMAT 1U
 #define LC_POUCH_RECORD_HEADER_BYTES 32U
 #define LC_POUCH_RECORD_FLAG_PENDING 1UL
+#define LC_POUCH_RECORD_FLAG_SEALED_META 2UL
 
 typedef struct lc_pouch_record_header {
   unsigned char type;

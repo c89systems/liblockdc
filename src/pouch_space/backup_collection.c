@@ -4,9 +4,11 @@
 #include "control.h"
 #include "lc_api_internal.h"
 #include "lc_collection_catalog_record.h"
+#include "lc_collection_internal.h"
 #include "lc_collection_storage.h"
 #include "pouch_internal.h"
 #include "root_internal.h"
+#include "workspace_io.h"
 #include <string.h>
 
 static int failure(lc_error *e, int code, const char *text) {
@@ -29,11 +31,12 @@ void ps_backup_collections_close(ps_backup_collection *list) {
 }
 
 static int capture_parts(ps_space *space, ps_backup_collection *collection,
-                         lc_error *e) {
+                         int recover, lc_error *e) {
   ps_collection_resources resources = {0};
   ps_backup_collection_part *part;
   const ps_collection_resource *resource;
   uint64_t expected;
+  char leaf[64];
   size_t i;
   int rc =
       ps_collection_resources_capture(space, collection->owner, &resources, e);
@@ -50,8 +53,16 @@ static int capture_parts(ps_space *space, ps_backup_collection *collection,
       continue;
     part = &collection->parts[collection->count++];
     part->id = resource->id;
-    rc = ps_collection_segment_view(space, resource->binding.stream,
-                                    &resource->binding.target, &part->view, e);
+    if (recover && resource->id == collection->head.active) {
+      rc = lc_collection_record_leaf(resource->id, leaf, e);
+      if (rc == LC_OK)
+        rc = ps_collection_segment_open(
+            space, resource->binding.stream, 0, &resource->binding.target,
+            ps_collection_canonical_recover, leaf, &part->view, e);
+    } else
+      rc =
+          ps_collection_segment_view(space, resource->binding.stream,
+                                     &resource->binding.target, &part->view, e);
     if (rc == LC_OK)
       rc = lc_pouch_record_io_tail(ps_collection_segment_io(part->view),
                                    &part->bytes, e);
@@ -72,12 +83,10 @@ static int capture_parts(ps_space *space, ps_backup_collection *collection,
 }
 
 static int capture_collection(ps_space *space, const void *name, size_t length,
-                              const ps_catalog_info *info,
+                              const ps_catalog_info *info, int recover,
                               ps_backup_collection **out, lc_error *e) {
-  unsigned char bytes[LC_COLLECTION_CATALOG_BYTES];
   ps_collection_segment *identity = NULL;
   ps_backup_collection *collection;
-  struct iovec read;
   int rc;
   *out = NULL;
   if (!length || length >= LC_COLLECTION_NAME_BYTES || memchr(name, 0, length))
@@ -91,20 +100,15 @@ static int capture_collection(ps_space *space, const void *name, size_t length,
   if (rc == LC_OK && !collection->head.dropped)
     rc = ps_collection_segment_view(space, info->stream, &info->target,
                                     &identity, e);
-  read.iov_base = bytes;
-  read.iov_len = sizeof(bytes);
   if (rc == LC_OK && identity)
-    rc = lc_pouch_record_io_read(ps_collection_segment_io(identity), 0, &read,
-                                 1, e);
-  if (rc == LC_OK && identity)
-    rc = lc_collection_catalog_decode(bytes, collection->id, collection->name,
-                                      e);
+    rc = ps_collection_identity_read(identity, collection->owner,
+                                     collection->id, collection->name, e);
   if (rc == LC_OK && identity &&
       (strlen(collection->name) != length ||
        memcmp(collection->name, name, length)))
     rc = failure(e, LC_ERR_PROTOCOL, "Pouch backup collection name differs");
   if (rc == LC_OK && identity)
-    rc = capture_parts(space, collection, e);
+    rc = capture_parts(space, collection, recover, e);
   if (rc == LC_OK && identity)
     *out = collection;
   else
@@ -116,14 +120,15 @@ static int capture_collection(ps_space *space, const void *name, size_t length,
 typedef struct capture_context {
   ps_space *space;
   ps_backup_collection *head;
+  int recover;
 } capture_context;
 
 static int capture(void *arg, const void *name, size_t length,
                    const ps_catalog_info *info, lc_error *e) {
   capture_context *context = arg;
   ps_backup_collection *collection = NULL;
-  int rc =
-      capture_collection(context->space, name, length, info, &collection, e);
+  int rc = capture_collection(context->space, name, length, info,
+                              context->recover, &collection, e);
   if (rc == LC_OK && collection) {
     collection->next = context->head;
     context->head = collection;
@@ -131,12 +136,13 @@ static int capture(void *arg, const void *name, size_t length,
   return rc;
 }
 
-int ps_backup_collections_capture(ps_namespace *ns, ps_backup_collection **out,
-                                  lc_error *e) {
+int ps_backup_collections_capture(ps_namespace *ns, int recover,
+                                  ps_backup_collection **out, lc_error *e) {
   capture_context context = {0};
   int rc;
   *out = NULL;
   context.space = ns->root->space;
+  context.recover = recover;
   rc = ps_catalog_visit(context.space, ns->identity.owner,
                         PS_CATALOG_COLLECTION, capture, &context, e);
   if (rc == LC_OK)
@@ -161,10 +167,14 @@ int ps_backup_collection_parts(void *arg, ps_collection_import_part_fn fn,
 }
 
 int ps_backup_collection_workspace(const char *path, const lc_allocator *a,
-                                   lc_pouch_crypto *crypto, lc_pouch **pouch,
-                                   ps_namespace **ns, lc_error *e) {
+                                   lc_pouch_crypto *crypto,
+                                   const lc_pouch_crypto *target, ps_io *io,
+                                   lc_pouch **pouch, ps_namespace **ns,
+                                   lc_error *e) {
   ps_pouch_state_options options = {0};
-  int rc;
+  const lc_pouch_crypto *protect =
+      lc_pouch_crypto_enabled(crypto) ? crypto : target;
+  int rc = LC_OK;
   options.logical.single_writer_set = options.logical.single_writer = 1;
   options.logical.background_compaction_enabled_set = 1;
   options.logical.query_indexing_enabled_set = 1;
@@ -173,7 +183,13 @@ int ps_backup_collection_workspace(const char *path, const lc_allocator *a,
   options.crypto_source = crypto;
   options.grow_on_write = 1;
   options.defer_workers = 1;
-  rc = ps_pouch_state_open(path, 1, a, &options, pouch, e);
+  if (lc_pouch_crypto_enabled(protect)) {
+    rc = ps_workspace_io_open(protect, io, e);
+    if (rc == LC_OK)
+      options.io = io;
+  }
+  if (rc == LC_OK)
+    rc = ps_pouch_state_open(path, 1, a, &options, pouch, e);
   if (rc == LC_OK)
     rc = ps_root_namespace_acquire(ps_pouch_state_root(*pouch), "collections",
                                    1, ns, e);
@@ -182,6 +198,8 @@ int ps_backup_collection_workspace(const char *path, const lc_allocator *a,
 
 int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
                                  const char *name, lc_pouch_crypto *target,
+                                 ps_space *source_metadata,
+                                 ps_space *target_metadata,
                                  ps_backup_collection **out, lc_error *e) {
   ps_collection_conversion *work = NULL;
   ps_collection_transform *transform = NULL;
@@ -201,7 +219,7 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
   if (rc == LC_OK)
     rc = ps_catalog_view_info(binding, &info, e);
   if (rc == LC_OK)
-    rc = capture_collection(space, name, length, &info, &original, e);
+    rc = capture_collection(space, name, length, &info, 0, &original, e);
   if (rc == LC_OK && !original)
     rc = failure(e, LC_ERR_PROTOCOL, "backup workspace collection was dropped");
   if (rc == LC_OK)
@@ -214,13 +232,14 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
                                        &work, e);
   if (rc == LC_OK)
     rc = ps_collection_transform_rekey(ns->root, pouch, target, work, id, 65536,
+                                       source_metadata, target_metadata,
                                        &transform, e);
   while (rc == LC_OK && !done)
     rc = ps_collection_transform_step(transform, 256, &done, &result, e);
   ps_collection_transform_close(transform);
   ps_collection_conversion_close(work);
   if (rc == LC_OK)
-    rc = capture_collection(space, name, length, &info, out, e);
+    rc = capture_collection(space, name, length, &info, 0, out, e);
   ps_catalog_view_close(binding);
   return rc;
 }

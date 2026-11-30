@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 typedef struct lc_pouch_crypto lc_pouch_crypto;
+#define LC_POUCH_METADATA_ENVELOPE_BYTES 36U
 
 /* The inline record path is intentionally bounded. Larger values remain on
  * the one-pass streaming path and are never materialized by Pouch. */
@@ -41,6 +42,11 @@ int lc_pouch_crypto_compression_enabled(const lc_pouch_crypto *crypto);
 void lc_pouch_crypto_set_compression(lc_pouch_crypto *crypto, int enabled);
 int lc_pouch_crypto_key_id(const lc_pouch_crypto *crypto, char **out,
                            lc_error *error);
+/* Derive a metadata key scoped to the container identity. Body encryption
+ * and the other container formats have independent key domains. */
+int lc_pouch_crypto_metadata_key(const lc_pouch_crypto *,
+                                 const unsigned char identity[16],
+                                 unsigned char key[32], lc_error *);
 int lc_pouch_crypto_stream_to_fd_crc(lc_pouch_crypto *crypto,
                                      const char *context, int fd,
                                      lc_source *body, uint64_t *plain_bytes,

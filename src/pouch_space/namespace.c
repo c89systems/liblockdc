@@ -1,3 +1,4 @@
+#include "checkpoint_record.h"
 #include "frame.h"
 #include "lc_api_internal.h"
 #include "lc_intcompat.h"
@@ -29,6 +30,7 @@ struct ps_namespace_window {
   ps_namespace *ns;
   ps_stream_window *reader;
   ps_reader *value;
+  ps_metadata_value_reader metadata;
   uint64_t start, end;
   unsigned int references;
 };
@@ -1362,7 +1364,7 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
   ps_namespace_append *append;
   segment *s = NULL;
   uint64_t selected;
-  uint64_t span;
+  uint64_t span, inner = minimum;
   ps_budget_plan checkpoint = {0};
   int rc, exact = 0, pressured, early = 0;
   int nosync;
@@ -1384,11 +1386,17 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     return failure(
         e, LC_ERR_INVALID,
         "namespace complete append requires a positive span and valid mode");
-  if (minimum > (uint64_t)LC_I64_MAX ||
-      (framed && minimum > (uint64_t)LC_I64_MAX - PS_FRAME_BYTES))
+  if (ns->root->space->sealed_metadata) {
+    uint64_t records = batch ? batch->count : 1;
+    if (records > (LC_U64_MAX - inner) / LC_POUCH_METADATA_ENVELOPE_BYTES)
+      return failure(e, LC_ERR_INVALID, "namespace metadata exceeds span");
+    inner += records * LC_POUCH_METADATA_ENVELOPE_BYTES;
+  }
+  if (inner > (uint64_t)LC_I64_MAX ||
+      (framed && inner > (uint64_t)LC_I64_MAX - PS_FRAME_BYTES))
     return failure(e, LC_ERR_INVALID,
                    "namespace append minimum exceeds local offset limit");
-  span = framed ? minimum + PS_FRAME_BYTES : minimum;
+  span = framed ? inner + PS_FRAME_BYTES : inner;
   rc = data_get(ns, &d, 0, e);
   if (rc != LC_OK)
     return rc;
@@ -1469,7 +1477,7 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     if (rc == LC_OK && (complete || mode == PS_APPEND_MAINTENANCE_PREFIX))
       append->writer.limit = append->writer.start + span;
     if (rc == LC_OK && framed)
-      rc = ps_record_frame_begin(&append->writer, complete ? minimum : 0, e);
+      rc = ps_record_frame_begin(&append->writer, complete ? inner : 0, e);
     if (rc == LC_OK)
       rc = ps_checkpoint_delta_bind(append->delta, &append->writer, s->id,
                                     s->leaf, e);
@@ -1626,8 +1634,10 @@ int ps_namespace_read_open(ps_namespace *ns, unsigned int kind, uint64_t id,
   if (!observed.ready) {
     if (kind == PS_CATALOG_SNAPSHOT) {
       rc = ps_key_checkpoint_read(d->checkpoint, id, &window->value, e);
-      if (rc == LC_OK && (offset > ps_read_size(window->value) ||
-                          bytes > ps_read_size(window->value) - offset))
+      if (rc == LC_OK)
+        rc = ps_checkpoint_record_reader(&window->metadata, window->value, e);
+      if (rc == LC_OK && (offset > window->metadata.bytes ||
+                          bytes > window->metadata.bytes - offset))
         rc = failure(e, LC_ERR_INVALID,
                      "checkpoint read exceeds metadata value");
     } else {
@@ -1668,13 +1678,19 @@ static int window_read(void *context, uint64_t offset,
                      "namespace read exceeds captured window");
     end += parts[i].iov_len;
   }
-  io = window->value ? ps_record_value_input(window->value)
+  io = window->value ? ps_metadata_value_input(&window->metadata)
                      : ps_record_window_input(window->reader);
   return lc_pouch_record_io_read(io, offset, parts, count, e);
 }
+static void namespace_window_protection(void *context,
+                                        lc_pouch_record_protection *out) {
+  ps_namespace_window *window = context;
+  if (window)
+    ps_record_protection(window->ns->root->space, out);
+}
 lc_pouch_record_io ps_namespace_read_input(ps_namespace_window *window) {
-  static const lc_pouch_record_io_ops ops = {window_read, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      window_read, NULL, NULL, NULL, NULL, namespace_window_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = window;
@@ -1687,6 +1703,7 @@ void ps_namespace_read_close(ps_namespace_window *window) {
   if (!window || __atomic_sub_fetch(&window->references, 1, __ATOMIC_ACQ_REL))
     return;
   ps_stream_window_close(window->reader);
+  ps_metadata_value_reader_cleanup(&window->metadata);
   ps_reader_close(window->value);
   ps_namespace_release(window->ns);
   lc_free_with_allocator(NULL, window);
@@ -1866,6 +1883,11 @@ typedef struct replay_input {
   uint64_t end, offset;
   size_t used;
 } replay_input;
+static void namespace_replay_protection(void *context,
+                                        lc_pouch_record_protection *out) {
+  replay_input *input = context;
+  ps_record_protection(ps_stream_window_space(input->window), out);
+}
 static int replay_read(void *context, uint64_t offset,
                        const struct iovec *parts, int count, lc_error *e) {
   replay_input *input = context;
@@ -1944,8 +1966,8 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
   ps_frame frame;
   size_t i;
   int rc = LC_OK, found, truncated;
-  static const lc_pouch_record_io_ops ops = {replay_read, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      replay_read, NULL, NULL, NULL, NULL, namespace_replay_protection};
   replay_input input;
   lc_pouch_record_io io;
   checkpoint_visit checkpoint;

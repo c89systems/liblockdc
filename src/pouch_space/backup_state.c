@@ -108,7 +108,8 @@ int ps_backup_state_skip(ps_backup_archive *archive,
 static int append_record(ps_backup_archive *archive,
                          lc_pouch_crypto *source_key, lc_pouch_record_io input,
                          lc_pouch *target, ps_namespace *ns, const char *name,
-                         const lc_pouch_state_entry *original, lc_error *e) {
+                         const lc_pouch_state_entry *original,
+                         int preserve_lease, lc_error *e) {
   const lc_allocator *allocator = &target->allocator;
   lc_pouch_state_entry staged = *original;
   const lc_pouch_state_entry *entry = &staged;
@@ -120,7 +121,7 @@ static int append_record(ps_backup_archive *archive,
   unsigned char *lease = NULL;
   size_t lease_length = 0;
   int rc = LC_OK, has_body = entry->found && entry->payload_span.present;
-  if (entry->found)
+  if (entry->found && !preserve_lease)
     rc = lc_pouch_restore_lease_metadata(name, entry->key, entry->metadata,
                                          entry->metadata_length, &lease,
                                          &lease_length, e);
@@ -182,11 +183,13 @@ int ps_backup_state_import(ps_backup_archive *archive, lc_pouch *target,
                            ps_namespace *ns, const char *name,
                            const lc_pouch_state_entry *entry, lc_error *e) {
   lc_pouch_record_io unused = {0};
-  return append_record(archive, NULL, unused, target, ns, name, entry, e);
+  return append_record(archive, NULL, unused, target, ns, name, entry, 0, e);
 }
 
 int ps_backup_state_copy(lc_pouch_crypto *source_key, lc_pouch_record_io input,
                          lc_pouch *target, ps_namespace *ns, const char *name,
-                         const lc_pouch_state_entry *entry, lc_error *e) {
-  return append_record(NULL, source_key, input, target, ns, name, entry, e);
+                         const lc_pouch_state_entry *entry, int preserve_lease,
+                         lc_error *e) {
+  return append_record(NULL, source_key, input, target, ns, name, entry,
+                       preserve_lease, e);
 }

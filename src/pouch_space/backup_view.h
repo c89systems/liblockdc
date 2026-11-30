@@ -13,6 +13,9 @@ typedef struct ps_backup_namespace ps_backup_namespace;
  * advance. Capture may return PENDING if writers continuously change the cut.
  */
 int ps_backup_view_open(lc_pouch *, ps_backup_view **, lc_error *);
+/* Capture after recovering uncheckpointed collection tails on a root opened
+ * solely for offline migration. The caller holds exclusive lifetime access. */
+int ps_backup_view_upgrade(lc_pouch *, ps_backup_view **, lc_error *);
 void ps_backup_view_close(ps_backup_view *);
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *);
 typedef int (*ps_backup_namespace_fn)(void *, const ps_backup_namespace *,

@@ -71,6 +71,40 @@ if(LOCKDC_BUILD_TESTS OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 
 if(LOCKDC_BUILD_TESTS)
+  add_executable(pouch_space_metadata_crypto_test metadata_crypto_test.c
+    ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
+  target_include_directories(pouch_space_metadata_crypto_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(pouch_space_metadata_crypto_test PRIVATE pouch_space_private)
+  lc_configure_c_test_target(pouch_space_metadata_crypto_test)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    add_test(NAME pouch_space_metadata_crypto
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR})
+    add_test(NAME pouch_space_metadata_private_format
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --private-format)
+    add_test(NAME pouch_space_metadata_upgrade_format
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --upgrade-format)
+    add_test(NAME pouch_space_metadata_codec
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
+    add_test(NAME pouch_space_metadata_checkpoint
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --checkpoint)
+    add_test(NAME pouch_space_metadata_checkpoint_shared
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --checkpoint-shared)
+    add_test(NAME pouch_space_metadata_workspace
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --workspace)
+    set_tests_properties(pouch_space_metadata_crypto pouch_space_metadata_codec
+      pouch_space_metadata_private_format
+      pouch_space_metadata_upgrade_format
+      pouch_space_metadata_workspace
+      pouch_space_metadata_checkpoint pouch_space_metadata_checkpoint_shared PROPERTIES
+      TIMEOUT 30 LABELS "unit;local;pouch-space")
+  endif()
+
   foreach(backup_case archive cut state collection)
     set(backup_test pouch_space_backup_${backup_case})
     add_executable(${backup_test}_test backup_${backup_case}_test.c)
@@ -157,7 +191,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_client_test pouch_space_compaction_test
       pouch_space_backup_archive_test pouch_space_backup_cut_test
       pouch_space_backup_state_test pouch_space_backup_collection_test
-      pouch_space_application_guard_test)
+      pouch_space_application_guard_test pouch_space_metadata_crypto_test)
     function(pouch_space_darwin_case name target timeout_seconds)
       if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME ${name} COMMAND ${target} ${CMAKE_CURRENT_BINARY_DIR} ${ARGN})
@@ -174,6 +208,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     pouch_space_darwin_case(pouch_space_platform pouch_space_platform_test 90)
     pouch_space_darwin_case(pouch_space_application_guards
       pouch_space_application_guard_test 60)
+    pouch_space_darwin_case(pouch_space_metadata_crypto
+      pouch_space_metadata_crypto_test 60)
+    pouch_space_darwin_case(pouch_space_metadata_upgrade_format
+      pouch_space_metadata_crypto_test 60 --upgrade-format)
+    pouch_space_darwin_case(pouch_space_metadata_workspace
+      pouch_space_metadata_crypto_test 60 --workspace)
     foreach(mode lifecycle root-lifetime large-offsets threads faults processes)
       pouch_space_darwin_case(pouch_space_coordination_${mode}
         pouch_space_coordination_test 120 ${mode})
@@ -517,6 +557,11 @@ if(LOCKDC_BUILD_TESTS)
   endforeach()
   add_test(NAME pouch_space_collection_storage COMMAND pouch_space_collection_test ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(pouch_space_collection_storage PROPERTIES TIMEOUT 120 LABELS "unit;local;pouch-space")
+  add_test(NAME pouch_space_collection_sealed_canonical
+    COMMAND pouch_space_collection_test ${CMAKE_CURRENT_BINARY_DIR}
+      sealed-canonical)
+  set_tests_properties(pouch_space_collection_sealed_canonical PROPERTIES
+    TIMEOUT 120 LABELS "unit;local;pouch-space")
   foreach(mode IN LISTS pouch_space_collection_cases)
     add_test(NAME pouch_space_collection_${mode}
       COMMAND pouch_space_collection_test ${CMAKE_CURRENT_BINARY_DIR} ${mode})

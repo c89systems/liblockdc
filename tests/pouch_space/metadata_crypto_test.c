@@ -1,0 +1,662 @@
+#define _POSIX_C_SOURCE 200809L
+#include "../support/lc_test_tmp.h"
+#include "catalog.h"
+#include "collection_segment.h"
+#include "control.h"
+#include "lc/lc.h"
+#include "lc_api_internal.h"
+#include "lc_collection_unit.h"
+#include "lc_pouch_crypto.h"
+#include "lc_pouch_storage.h"
+#include "metadata_codec.h"
+#include "metadata_value.h"
+#include "migration.h"
+#include "namespace.h"
+#include "pouch.h"
+#include "pouch_internal.h"
+#include "revision.h"
+#include "space_internal.h"
+#include "wire.h"
+#include "workspace_io.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char ns[] = "pouch-crypto-private-namespace";
+static const char key[] = "pouch-crypto-private-key";
+static const char owner[] = "pouch-crypto-private-owner";
+static const char collection_name[] = "pouch-crypto-private-collection";
+static const char append_id[] = "pouch-crypto-private-append-id";
+static const char body[] = "{\"secret\":\"pouch-crypto-private-body\"}";
+static const char large_marker[] = "pouch-crypto-wide-checkpoint-metadata";
+
+static void require(int condition, const char *message) {
+  if (!condition) {
+    fprintf(stderr, "%s\n", message);
+    exit(1);
+  }
+}
+
+static void check(int rc, lc_error *e) {
+  if (rc != LC_OK) {
+    fprintf(stderr, "Pouch operation failed (%d): %s\n", rc,
+            e->message ? e->message : "");
+    exit(1);
+  }
+}
+
+typedef struct private_open {
+  int create, sealed;
+} private_open;
+
+static int private_store(void *arg, const char *path, const lc_allocator *a,
+                         const lc_pouch_open_options *logical, lc_pouch **out,
+                         lc_error *e) {
+  const private_open *open = arg;
+  ps_pouch_state_options options = {0};
+  options.logical = *logical;
+  options.seal_metadata = open->sealed;
+  options.grow_on_write = 1;
+  return ps_pouch_state_open(path, open->create, a, &options, out, e);
+}
+
+static lc_client *open_store(const char *endpoint, const char *crypto_key,
+                             int private_format, int create, lc_error *e) {
+  lc_client_config config;
+  lc_client *client = NULL;
+  private_open open = {0};
+  lc_client_config_init(&config);
+  config.endpoints = &endpoint;
+  config.endpoint_count = 1;
+  config.default_namespace = ns;
+  config.pouch_crypto_key = crypto_key;
+  open.create = create;
+  open.sealed = private_format == 1;
+  if (private_format)
+    check(lc_client_open_with_pouch_factory(&config, private_store, &open,
+                                            &client, e),
+          e);
+  else
+    check(lc_client_open(&config, &client, e), e);
+  return client;
+}
+
+static void write_or_verify(lc_client *client, int write, lc_error *e) {
+  lc_acquire_req acquire;
+  lc_release_req release;
+  lc_collection_config config;
+  lc_collection_append_req append;
+  lc_collection_append_res receipt;
+  lc_collection *collection = NULL;
+  lc_lease *lease = NULL;
+  lc_source *source = NULL;
+  lc_acquire_req_init(&acquire);
+  acquire.key = key;
+  acquire.owner = owner;
+  acquire.ttl_seconds = 60;
+  check(client->acquire(client, &acquire, &lease, e), e);
+  if (write) {
+    check(lc_source_from_memory(body, sizeof(body) - 1, &source, e), e);
+    check(lease->update(lease, source, NULL, e), e);
+    lc_source_close(source);
+  } else {
+    lc_sink *sink = NULL;
+    lc_get_res result = {0};
+    const void *bytes = NULL;
+    size_t size = 0;
+    check(lc_sink_to_memory(&sink, e), e);
+    check(lease->get(lease, sink, NULL, &result, e), e);
+    check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
+    require(size == sizeof(body) - 1 && !memcmp(bytes, body, size),
+            "Reopened state changed");
+    lc_get_res_cleanup(&result);
+    lc_sink_close(sink);
+  }
+  lc_release_req_init(&release);
+  check(lease->release(lease, &release, e), e);
+  lc_collection_config_init(&config);
+  config.ns = ns;
+  config.name = collection_name;
+  if (write)
+    check(lc_client_create_collection(client, &config, &collection, e), e);
+  else
+    check(lc_client_open_collection(client, &config, &collection, e), e);
+  lc_collection_append_req_init(&append);
+  append.append_id = append_id;
+  check(lc_source_from_memory(body, sizeof(body) - 1, &source, e), e);
+  check(lc_collection_append(collection, &append, source, &receipt, e), e);
+  require(receipt.position == 1, "Collection append receipt changed");
+  lc_source_close(source);
+  lc_collection_close(collection);
+}
+
+static void large_metadata(lc_client *client, int write, lc_error *e) {
+  static const char state_key[] = "large-metadata";
+  lc_client_handle *runtime = NULL;
+  ps_namespace *owner_ns = NULL;
+  unsigned char *metadata = malloc(24000);
+  require(metadata != NULL, "Cannot allocate large metadata fixture");
+  memset(metadata, 'm', 24000);
+  memcpy(metadata + 6000, large_marker, sizeof(large_marker));
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  if (write) {
+    lc_pouch_state_write_options options = {0};
+    lc_pouch_state_write_result result = {0};
+    lc_source *source = NULL;
+    options.has_metadata = 1;
+    options.metadata = metadata;
+    options.metadata_length = 24000;
+    check(lc_source_from_memory(body, sizeof(body) - 1, &source, e), e);
+    check(lc_pouch_state_write(runtime->pouch, ns, state_key, source, &options,
+                               &result, e),
+          e);
+    lc_pouch_state_write_result_cleanup(&runtime->allocator, &result);
+    lc_source_close(source);
+    check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch), ns, 0,
+                                    &owner_ns, e),
+          e);
+    check(ps_namespace_checkpoint_flush(owner_ns, e), e);
+    ps_namespace_release(owner_ns);
+  } else {
+    lc_pouch_state_read_result result = {0};
+    check(lc_pouch_state_read(runtime->pouch, ns, state_key, &result, e), e);
+    require(result.found && result.metadata_length == 24000 &&
+                !memcmp(result.metadata, metadata, 24000),
+            "Recovered checkpoint changed large metadata");
+    lc_pouch_state_read_result_cleanup(&runtime->allocator, &result);
+  }
+  lc_client_handle_release(runtime);
+  free(metadata);
+}
+
+/* Inspect only this fixture's synthetic markers. Keep a bounded read buffer
+ * and carry the last possible partial marker across each read. */
+static int contains(const char *path, const char *marker) {
+  unsigned char *bytes = malloc(8192);
+  FILE *file = fopen(path, "rb");
+  const size_t length = strlen(marker);
+  size_t n, used = 0, i;
+  int found = 0;
+  require(file && bytes && length < 8192, "Cannot read fixture store");
+  while (!found && (n = fread(bytes + used, 1, 8192 - used, file)) != 0) {
+    used += n;
+    for (i = 0; i + length <= used && !found; ++i)
+      found = !memcmp(bytes + i, marker, length);
+    if (used >= length) {
+      memmove(bytes, bytes + used - (length - 1), length - 1);
+      used = length - 1;
+    }
+  }
+  require(!ferror(file), "Cannot finish reading fixture store");
+  fclose(file);
+  free(bytes);
+  return found;
+}
+
+static void verify_workspace(const char *path, const char *key_string,
+                             lc_error *e) {
+  lc_pouch_crypto_open_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  ps_io io = {0};
+  unsigned char bytes[48] = {0};
+  const off_t offset = PS_PAGE - 10;
+  int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+  require(fd >= 0, "Cannot create workspace fixture");
+  options.key_string = key_string;
+  check(lc_pouch_crypto_open(NULL, &options, &crypto, NULL, e), e);
+  check(ps_workspace_io_open(crypto, &io, e), e);
+  require(io.reserve(io.context, fd, 0, 2 * PS_PAGE) == 0,
+          "Cannot reserve workspace blocks");
+  require(io.write(io.context, fd, large_marker, sizeof(large_marker),
+                   offset) == sizeof(large_marker),
+          "Cannot write workspace across a block boundary");
+  require(io.read(io.context, fd, bytes, sizeof(bytes), offset) ==
+                  sizeof(bytes) &&
+              !memcmp(bytes, large_marker, sizeof(large_marker)),
+          "Workspace did not recover its cross-block value");
+  require(!contains(path, large_marker),
+          "Private workspace contains plaintext");
+  require(io.write(io.context, fd, "!", 1, offset + 2) == 1 &&
+              io.read(io.context, fd, bytes, 4, offset) == 4 &&
+              !memcmp(bytes, "po!c", 4),
+          "Partial workspace overwrite changed adjacent bytes");
+  require(pread(fd, bytes, 1, 0) == 1, "Cannot inspect workspace block");
+  bytes[0] ^= 1;
+  require(pwrite(fd, bytes, 1, 0) == 1, "Cannot change workspace block");
+  require(io.read(io.context, fd, bytes, 1, offset) == -1,
+          "Workspace accepted a corrupted block");
+  require(close(fd) == 0, "Cannot close workspace fixture");
+  ps_workspace_io_close(&io);
+  lc_pouch_crypto_close(crypto);
+}
+
+static void verify_codec(void) {
+  unsigned char identity[16] = {1}, other[16] = {2};
+  unsigned char envelope[PS_METADATA_ENVELOPE_BYTES];
+  unsigned char next[PS_METADATA_ENVELOPE_BYTES],
+      bad[PS_METADATA_ENVELOPE_BYTES];
+  char record_key[sizeof(key)], record_body[sizeof(body)];
+  char saved_key[sizeof(key)], saved_body[sizeof(body)];
+  const struct iovec parts[] = {{record_key, sizeof(record_key)},
+                                {record_body, sizeof(record_body)}};
+  const char aad[] = "checkpoint-record-1";
+  const unsigned char domain = 3;
+  lc_pouch_crypto_open_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  ps_metadata_codec *writer = NULL, *reader = NULL, *wrong_root = NULL;
+  lc_error e = {0};
+  char *crypto_key = NULL;
+  unsigned int failure;
+  int rc;
+
+  check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
+  options.key_string = crypto_key;
+  check(lc_pouch_crypto_open(NULL, &options, &crypto, NULL, &e), &e);
+  check(ps_metadata_codec_open(crypto, identity, &writer, &e), &e);
+  check(ps_metadata_codec_open(crypto, identity, &reader, &e), &e);
+  check(ps_metadata_codec_open(crypto, other, &wrong_root, &e), &e);
+  memcpy(record_key, key, sizeof(key));
+  memcpy(record_body, body, sizeof(body));
+  check(ps_metadata_seal(writer, domain, aad, sizeof(aad), parts, 2, envelope,
+                         &e),
+        &e);
+  require(memcmp(record_key, key, sizeof(key)) != 0 &&
+              memcmp(record_body, body, sizeof(body)) != 0,
+          "Codec left plaintext in a record");
+  memcpy(saved_key, record_key, sizeof(saved_key));
+  memcpy(saved_body, record_body, sizeof(saved_body));
+  for (failure = 0; failure < 5; ++failure) {
+    memcpy(record_key, saved_key, sizeof(record_key));
+    memcpy(record_body, saved_body, sizeof(record_body));
+    memcpy(bad, envelope, sizeof(bad));
+    if (failure == 0)
+      record_key[0] ^= 1;
+    if (failure == 1)
+      bad[sizeof(bad) - 1] ^= 1;
+    rc = ps_metadata_unseal(
+        failure == 2 ? wrong_root : reader, failure == 3 ? domain + 1 : domain,
+        aad, failure == 4 ? sizeof(aad) - 1 : sizeof(aad), parts, 2, bad, &e);
+    require(rc == LC_ERR_PROTOCOL, "Codec accepted changed or relocated data");
+    require(!memcmp(record_key, (char[sizeof(key)]){0}, sizeof(key)) &&
+                !memcmp(record_body, (char[sizeof(body)]){0}, sizeof(body)),
+            "Codec retained unauthenticated plaintext");
+    lc_error_cleanup(&e);
+  }
+  memcpy(record_key, saved_key, sizeof(record_key));
+  memcpy(record_body, saved_body, sizeof(record_body));
+  check(ps_metadata_unseal(reader, domain, aad, sizeof(aad), parts, 2, envelope,
+                           &e),
+        &e);
+  require(!memcmp(record_key, key, sizeof(key)) &&
+              !memcmp(record_body, body, sizeof(body)),
+          "Codec could not recover authenticated parts");
+  check(ps_metadata_seal(writer, domain, aad, sizeof(aad), parts, 2, next, &e),
+        &e);
+  require(memcmp(next, envelope, sizeof(next)) != 0 &&
+              memcmp(record_key, saved_key, sizeof(record_key)) != 0,
+          "Codec resealed under identical nonce material");
+  ps_metadata_codec_close(wrong_root);
+  ps_metadata_codec_close(reader);
+  ps_metadata_codec_close(writer);
+  lc_pouch_crypto_close(crypto);
+  lc_pouch_crypto_key_string_free(crypto_key);
+  lc_error_cleanup(&e);
+}
+
+static void verify_slot(ps_space *space, ps_key slot, lc_error *e) {
+  char bytes[sizeof(owner)];
+  ps_reader *reader = NULL;
+  size_t size = 0;
+  check(ps_read_open(space, slot, NULL, &reader, e), e);
+  check(ps_read(reader, bytes, sizeof(bytes), &size, e), e);
+  require(size == sizeof(owner) && !memcmp(bytes, owner, size),
+          "Recovered slot did not match the published revision");
+  ps_reader_close(reader);
+}
+
+static void verify_head(ps_space *space, uint64_t collection, lc_error *e) {
+  lc_collection_disk_head head;
+  check(ps_collection_head_load(space, collection, NULL, &head, e), e);
+  require(!strcmp(head.lease.owner, owner) && head.lease.fencing_token == 1 &&
+              head.lease.expires_at_unix == 1000000,
+          "Restored collection head changed its lease");
+}
+
+static void write_and_verify_unit(ps_space *space, uint64_t owner_id,
+                                  lc_error *e) {
+  ps_key segment_key = {0, 719, PS_STREAM};
+  ps_collection_segment *segment = NULL;
+  lc_collection_unit unit = {0}, decoded;
+  lc_pouch_record_io io;
+  unsigned char reserved[LC_COLLECTION_UNIT_HEADER + 4] = {0};
+  unsigned char header[LC_COLLECTION_UNIT_HEADER], body_prefix[4];
+  struct iovec part;
+  segment_key.owner = owner_id;
+  check(ps_collection_segment_open(space, segment_key, 1, NULL, NULL, NULL,
+                                   &segment, e),
+        e);
+  io = ps_collection_segment_io(segment);
+  part.iov_base = reserved;
+  part.iov_len = sizeof(reserved);
+  check(lc_pouch_record_io_append(io, &part, 1, e), e);
+  unit.plain = unit.stored = sizeof(body_prefix);
+  unit.ordinal = 4;
+  strcpy(unit.context, append_id);
+  check(lc_collection_unit_write_meta(io, 0, &unit, e), e);
+  check(lc_collection_unit_read_prefix(io, 0, unit.stored, &decoded,
+                                       body_prefix, sizeof(body_prefix), e),
+        e);
+  require(!strcmp(decoded.context, append_id) && decoded.ordinal == 4,
+          "Protected collection unit changed its metadata");
+  require(!memcmp(body_prefix, reserved, sizeof(body_prefix)),
+          "Protected collection unit rewrote its body");
+  part.iov_base = header;
+  part.iov_len = sizeof(header);
+  check(lc_pouch_record_io_read(io, 0, &part, 1, e), e);
+  header[sizeof(header) - 1] ^= 1;
+  part.iov_base = header + sizeof(header) - 1;
+  part.iov_len = 1;
+  check(lc_pouch_record_io_patch(io, sizeof(header) - 1, &part, 1, e), e);
+  require(lc_collection_unit_read(io, 0, unit.stored, &decoded, e) ==
+              LC_ERR_PROTOCOL,
+          "Protected collection unit accepted a changed tag");
+  lc_error_cleanup(e);
+  check(lc_collection_unit_write_meta(io, 0, &unit, e), e);
+  check(ps_collection_segment_publish(segment, PS_COMMIT_DEFAULT, e), e);
+  ps_collection_segment_close(segment);
+}
+
+typedef struct index_fixture {
+  const unsigned char *bytes;
+  size_t size;
+} index_fixture;
+
+static int produce_index(void *arg, lc_sink *sink, lc_error *e) {
+  const index_fixture *fixture = arg;
+  size_t offset = 0, take;
+  while (offset < fixture->size) {
+    take = fixture->size - offset;
+    if (take > 393)
+      take = 393;
+    if (!lc_sink_write(sink, fixture->bytes + offset, take, e))
+      return e->code;
+    offset += take;
+  }
+  return LC_OK;
+}
+
+static void verify_index_value(ps_space *space, ps_key slot,
+                               const index_fixture *fixture, lc_error *e) {
+  ps_metadata_value_reader value;
+  ps_reader *reader = NULL;
+  char probe[128];
+  uint64_t offset = PS_CHUNK - PS_METADATA_ENVELOPE_BYTES - 19U;
+  check(ps_read_open(space, slot, NULL, &reader, e), e);
+  check(ps_metadata_value_reader_init(&value, space, slot, reader, e), e);
+  require(value.bytes == fixture->size, "Metadata value length changed");
+  check(ps_metadata_value_read_at(&value, offset, probe, sizeof(probe), e), e);
+  require(!memcmp(probe, fixture->bytes + offset, sizeof(probe)),
+          "Metadata read across extent boundary changed");
+  check(ps_metadata_value_read_at(&value, 0, probe, sizeof(probe), e), e);
+  require(!memcmp(probe, fixture->bytes, sizeof(probe)),
+          "Metadata frame cache retained the wrong extent");
+  require(ps_metadata_value_read_at(&value, value.bytes, probe, 1, e) ==
+              LC_ERR_PROTOCOL,
+          "Metadata read extended beyond the value");
+  lc_error_cleanup(e);
+  ps_metadata_value_reader_cleanup(&value);
+  ++slot.key;
+  check(ps_metadata_value_reader_init(&value, space, slot, reader, e), e);
+  require(ps_metadata_value_read_at(&value, 0, probe, 1, e) == LC_ERR_PROTOCOL,
+          "Metadata value accepted the wrong identity");
+  lc_error_cleanup(e);
+  ps_metadata_value_reader_cleanup(&value);
+  ps_reader_close(reader);
+}
+
+static void verify_checkpoint(const char *store, const char *crypto_key,
+                              int shared, lc_error *e) {
+  lc_pouch_crypto_open_options crypto_options = {0};
+  ps_options options = {0};
+  ps_catalog_info info;
+  ps_catalog_view *view = NULL;
+  ps_space *space = NULL, *peer = NULL;
+  ps_writer *writer = NULL;
+  ps_key slot = {0, 1, PS_KEY_DECISION};
+  ps_key index_key = {0, 3, PS_COLLECTION_QUERY};
+  lc_collection_disk_head head = {0};
+  ps_budget_plan plan = {0};
+  ps_budget *budget = NULL;
+  index_fixture fixture;
+  unsigned char *index_bytes = malloc(2 * PS_CHUNK + sizeof(key));
+  lc_pouch_crypto *crypto = NULL, *wrong = NULL;
+  char *other_key = NULL, *long_name = malloc(4100);
+  unsigned char *page = malloc(PS_PAGE);
+  FILE *file;
+  size_t i;
+  int pages = 0;
+
+  require(long_name && page && index_bytes,
+          "Cannot allocate checkpoint fixture");
+  fixture.bytes = index_bytes;
+  fixture.size = 2 * PS_CHUNK + sizeof(key);
+  memset(index_bytes, 'v', fixture.size);
+  memcpy(index_bytes, key, sizeof(key));
+  memset(long_name, 's', 4100);
+  memcpy(long_name, ns, sizeof(ns) - 1);
+  crypto_options.key_string = crypto_key;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &crypto, NULL, e), e);
+  options.metadata_crypto = crypto;
+  options.shared = shared;
+  check(ps_open(store, 1, &options, &space, e), e);
+  if (shared)
+    check(ps_open(store, 0, &options, &peer, e), e);
+  check(ps_catalog_create_namespace(space, long_name, 4100, &info, e), e);
+  head.active = head.tail_segment = 1;
+  head.lease.fencing_token = 1;
+  head.lease.expires_at_unix = 1000000;
+  strcpy(head.lease.lease_id, "00000000000000000010");
+  strcpy(head.lease.owner, owner);
+  check(ps_collection_head_store(space, info.id, &head, NULL, e), e);
+  write_and_verify_unit(space, info.id, e);
+  slot.owner = info.id;
+  check(ps_internal_stage_key_record(space, NULL, slot, owner, sizeof(owner),
+                                     &writer, e),
+        e);
+  check(ps_revision_publish(&writer, 1, PS_REVISION_FORCE_DURABLE,
+                            PS_COMMIT_DEFAULT, NULL, NULL, e),
+        e);
+  ps_writer_close(writer);
+  index_key.owner = info.id;
+  check(ps_metadata_value_plan(space, &plan, fixture.size, e), e);
+  check(ps_budget_open(space, &plan, &budget, e), e);
+  check(ps_begin(space, budget, index_key, &writer, e), e);
+  require(ps_metadata_value_produce(space, index_key, writer, fixture.size - 1,
+                                    produce_index, &fixture,
+                                    e) == LC_ERR_INVALID,
+          "Metadata producer exceeded its admitted bound");
+  lc_error_cleanup(e);
+  ps_writer_close(writer);
+  check(ps_budget_close(budget, e), e);
+  check(ps_budget_open(space, &plan, &budget, e), e);
+  check(ps_begin(space, budget, index_key, &writer, e), e);
+  check(ps_metadata_value_produce(space, index_key, writer, fixture.size,
+                                  produce_index, &fixture, e),
+        e);
+  check(ps_revision_publish(&writer, 1, PS_REVISION_FORCE_DURABLE,
+                            PS_COMMIT_DEFAULT, NULL, NULL, e),
+        e);
+  ps_writer_close(writer);
+  check(ps_budget_close(budget, e), e);
+  if (peer) {
+    check(ps_catalog_get(peer, 0, PS_CATALOG_NAMESPACE, long_name, 4100, &view,
+                         e),
+          e);
+    require(view != NULL, "Shared owner did not adopt encrypted journal");
+    ps_catalog_view_close(view);
+    verify_slot(peer, slot, e);
+    verify_index_value(peer, index_key, &fixture, e);
+    verify_head(peer, info.id, e);
+    check(ps_close(peer, e), e);
+  }
+  check(ps_close(space, e), e);
+  require(!contains(store, ns), "Journal contains a plaintext catalog name");
+  require(!contains(store, owner), "Journal contains a plaintext decision");
+  require(!contains(store, key), "Persistent index contains a plaintext term");
+  require(!contains(store, append_id), "Collection unit exposes its context");
+  check(lc_pouch_crypto_generate_key_string(&other_key, e), e);
+  crypto_options.key_string = other_key;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &wrong, NULL, e), e);
+  options.metadata_crypto = wrong;
+  require(ps_open(store, 0, &options, &space, e) == LC_ERR_PROTOCOL && !space,
+          "Journal-only root opened with the wrong key");
+  lc_error_cleanup(e);
+  options.metadata_crypto = crypto;
+  check(ps_open(store, 0, &options, &space, e), e);
+  check(
+      ps_catalog_get(space, 0, PS_CATALOG_NAMESPACE, long_name, 4100, &view, e),
+      e);
+  require(view != NULL, "Replayed journal lost namespace");
+  ps_catalog_view_close(view);
+  verify_slot(space, slot, e);
+  verify_index_value(space, index_key, &fixture, e);
+  verify_head(space, info.id, e);
+  check(ps_checkpoint(space, e), e);
+  check(ps_close(space, e), e);
+  file = fopen(store, "rb");
+  require(file != NULL, "Cannot inspect descriptor pages");
+  while (fread(page, 1, PS_PAGE, file) == PS_PAGE) {
+    if (ps_wire_get32(page) != META_MAGIC)
+      continue;
+    ++pages;
+    for (i = META_HEADER; i + sizeof(ns) - 1 <= PS_PAGE; ++i)
+      require(memcmp(page + i, ns, sizeof(ns) - 1) != 0,
+              "Packed checkpoint contains a plaintext catalog name");
+  }
+  require(!ferror(file) && pages >= 2, "Expected split descriptor pages");
+  fclose(file);
+  require(ps_open(store, 0, NULL, &space, e) == LC_ERR_INVALID && !space,
+          "Checkpoint opened without a key");
+  lc_error_cleanup(e);
+  options.metadata_crypto = wrong;
+  require(ps_open(store, 0, &options, &space, e) == LC_ERR_PROTOCOL && !space,
+          "Checkpoint opened with the wrong key");
+  lc_error_cleanup(e);
+  options.metadata_crypto = crypto;
+  check(ps_open(store, 0, &options, &space, e), e);
+  check(
+      ps_catalog_get(space, 0, PS_CATALOG_NAMESPACE, long_name, 4100, &view, e),
+      e);
+  require(view != NULL, "Recovered checkpoint lost namespace");
+  ps_catalog_view_close(view);
+  verify_slot(space, slot, e);
+  verify_index_value(space, index_key, &fixture, e);
+  verify_head(space, info.id, e);
+  check(ps_close(space, e), e);
+  lc_pouch_crypto_close(wrong);
+  lc_pouch_crypto_close(crypto);
+  lc_pouch_crypto_key_string_free(other_key);
+  free(page);
+  free(long_name);
+  free(index_bytes);
+}
+
+static void upgrade_store(const char *endpoint, const char *store,
+                          const char *crypto_key, lc_error *e) {
+  ps_pouch_state_options options = {0};
+  lc_allocator allocator;
+  lc_client *client;
+  struct stat original, current;
+  char *wrong = NULL;
+  lc_allocator_init(&allocator);
+  require(contains(store, append_id),
+          "Layout-v2 fixture must expose its append ID before upgrade");
+  require(stat(store, &original) == 0, "Cannot inspect layout-v2 fixture");
+  check(lc_pouch_crypto_generate_key_string(&wrong, e), e);
+  options.logical.crypto_key = wrong;
+  require(ps_pouch_metadata_upgrade(store, &allocator, &options, e) != LC_OK,
+          "Wrong key allowed metadata rewrite");
+  lc_error_cleanup(e);
+  lc_pouch_crypto_key_string_free(wrong);
+  require(stat(store, &current) == 0 && original.st_ino == current.st_ino,
+          "Wrong key replaced the original store");
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  client->close(client);
+  require(stat(store, &current) == 0 && original.st_ino != current.st_ino,
+          "Successful upgrade did not replace the original store");
+  original = current;
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  client->close(client);
+  require(stat(store, &current) == 0 && original.st_ino == current.st_ino,
+          "Repeated upgrade replaced a current-format store");
+}
+
+int main(int argc, char **argv) {
+  static const char *const markers[] = {
+      ns, key, owner, collection_name, append_id, body, large_marker};
+  char root[4096], pattern[4096], prefix[4096], endpoint[4120];
+  char *crypto_key = NULL;
+  const char *store;
+  lc_client *client;
+  lc_error e = {0};
+  size_t i;
+  int n, exposed = 0;
+  const char *mode = argc == 3 ? argv[2] : "";
+  int private_format = !strcmp(mode, "--private-format");
+  int upgrade = !strcmp(mode, "--upgrade-format");
+  int shared = !strcmp(mode, "--checkpoint-shared");
+  int checkpoint = shared || !strcmp(mode, "--checkpoint");
+  int workspace = !strcmp(mode, "--workspace");
+  int codec = !strcmp(mode, "--codec");
+  require(argc == 2 || checkpoint || private_format || upgrade || workspace ||
+              codec,
+          "Pass the testing directory");
+  if (codec) {
+    verify_codec();
+    return 0;
+  }
+  n = snprintf(prefix, sizeof(prefix), "%s/metadata-crypto-", argv[1]);
+  require(n > 0 && (size_t)n < sizeof(prefix), "Test prefix too long");
+  n = snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix);
+  require(n > 0 && (size_t)n < sizeof(pattern), "Test directory too long");
+  require(lc_test_tmp_mkdtemp(pattern, root, sizeof(root), prefix),
+          "Cannot create fixture directory");
+  n = snprintf(endpoint, sizeof(endpoint), "pouch://%s/store", root);
+  require(n > 0 && (size_t)n < sizeof(endpoint), "Fixture endpoint too long");
+  store = endpoint + sizeof("pouch://") - 1;
+  check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
+  if (checkpoint || workspace) {
+    if (workspace)
+      verify_workspace(store, crypto_key, &e);
+    else
+      verify_checkpoint(store, crypto_key, shared, &e);
+    lc_pouch_crypto_key_string_free(crypto_key);
+    lc_error_cleanup(&e);
+    lc_test_tmp_cleanup_path(root, prefix);
+    return 0;
+  }
+  client =
+      open_store(endpoint, crypto_key, upgrade ? 2 : private_format, 1, &e);
+  write_or_verify(client, 1, &e);
+  large_metadata(client, 1, &e);
+  client->close(client);
+  if (upgrade)
+    upgrade_store(endpoint, store, crypto_key, &e);
+  client = open_store(endpoint, crypto_key, private_format, 0, &e);
+  write_or_verify(client, 0, &e);
+  large_metadata(client, 0, &e);
+  client->close(client);
+  for (i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {
+    if (contains(store, markers[i])) {
+      fprintf(stderr, "Encrypted store contains fixture marker %zu\n", i);
+      exposed = 1;
+    }
+  }
+  lc_pouch_crypto_key_string_free(crypto_key);
+  lc_error_cleanup(&e);
+  lc_test_tmp_cleanup_path(root, prefix);
+  return exposed;
+}

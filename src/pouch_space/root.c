@@ -24,7 +24,7 @@ static int reserve_base(ps_root *root, int recover, lc_error *e) {
   /* One bounded replacement, an optional successor and its routing, plus a
    * newly required maintenance hint. Key deletion adds owner plans, rather
    * than guessing a fixed largest key size. Retention phases remain pending. */
-  rc = ps_budget_plan_maintenance(&plan, 0, e);
+  rc = ps_budget_plan_maintenance(root->space, &plan, 0, e);
   if (rc == LC_OK)
     rc = ps_reserve_base(root->space, &plan, recover, e);
   return rc;
@@ -241,6 +241,7 @@ corrupt:
 int ps_root_open(const char *path, int create, const ps_root_options *options,
                  ps_root **out, lc_error *error) {
   ps_root_options defaults = {0};
+  ps_options storage;
   ps_root *root;
   char *key_file = NULL;
   int rc, proven, shared = 0;
@@ -272,9 +273,11 @@ int ps_root_open(const char *path, int create, const ps_root_options *options,
     rc = lc_pouch_crypto_open(&root->crypto_allocator, &options->crypto,
                               &root->crypto, &key_file, error);
   lc_free_with_allocator(&root->crypto_allocator, key_file);
+  storage = options->storage;
+  if (!create || options->seal_metadata)
+    storage.metadata_crypto = root->crypto;
   if (rc == LC_OK)
-    rc = ps_internal_open(path, create, &options->storage, 1, &root->space,
-                          error);
+    rc = ps_internal_open(path, create, &storage, 1, &root->space, error);
   if (rc == LC_OK)
     shared = ps_coordination_shared(ps_space_coordination(root->space));
   if (rc == LC_OK)

@@ -38,9 +38,9 @@ the directory layout, codec work files and multifile-specific behavior.
 
 An ordinary `pouch://` open migrates an eligible legacy directory at the same
 configured pathname, including builds with the multifile receiver disabled.
-The importer reads layout version 1 from prior releases. Newly written stores
-use layout version 2, which records a key's lifetime alongside its index.
-Collection journals retain their entry generations and offsets during import.
+The importer reads layout version 1 from prior releases. Single-file canonical
+state records retain the key's lifetime alongside its index. Collection entry
+positions, generations, and retry receipts survive import.
 Before the first open with the new SDK:
 
 1. Close clients and stop services using the legacy root. Migration acquires
@@ -64,6 +64,22 @@ In-place migration requires the filesystem to support atomic exchange of a
 directory and a file. If the mount cannot do that, migrate a closed copy on a
 filesystem that supports exchange before putting the resulting store on the
 mount.
+
+## Upgrade a v0.32.0 encrypted container
+
+An ordinary `pouch://` open with the original key automatically replaces a
+v0.32.0 encrypted container with one that also protects its metadata. Close
+existing clients and stop services that use the root before opening it with
+the new SDK. The upgrade requires exclusive access, enough free space for a
+second store alongside the original, and a filesystem that supports atomic
+file replacement. Use the same endpoint and key after the upgrade.
+
+The rewrite preserves canonical state, retained history, and collection
+positions and receipts. Already-current containers open without a rewrite.
+Set `disable_migration=true` to receive `pouch_migration_disabled` when an
+open requires the upgrade. A later open can retry an interrupted preparation
+or reclaim the staging directory after publication. Historical copies and
+filesystem snapshots retain whatever bytes they captured before the upgrade.
 
 ## Backup and restore
 
@@ -96,6 +112,11 @@ The file can retain capacity for subsequent writes.
 State, attachments, collection reads and writes, and migration move body data
 through bounded buffers. Compression applies before encryption and can be
 changed under exclusive ownership. See [compression and conversion](pouch-compression.md).
+
+Encrypted containers also protect application metadata, including state keys,
+namespace and collection names, append IDs, ownership metadata, and query
+terms. Physical record lengths, capacity, and the timing of writes remain
+observable. The same store key opens both data and metadata.
 
 ## Coordinate application sessions
 

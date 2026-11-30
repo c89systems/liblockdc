@@ -9,6 +9,7 @@
 #include "pouch_internal.h"
 #include "root_internal.h"
 #include "wire.h"
+#include "workspace_io.h"
 #include <errno.h>
 #include <unistd.h>
 
@@ -145,9 +146,10 @@ static void reset_collection_lease(lc_collection_disk_head *head) {
 }
 
 static int close_workspace(const char *path, lc_pouch *pouch, ps_namespace *ns,
-                           int rc, lc_error *e) {
+                           ps_io *io, int rc, lc_error *e) {
   ps_namespace_release(ns);
   lc_pouch_close(pouch);
+  ps_workspace_io_close(io);
   if (path && unlink(path) != 0 && errno != ENOENT && rc == LC_OK)
     rc = failure(e, LC_ERR_TRANSPORT,
                  "cannot remove private Pouch collection workspace");
@@ -180,20 +182,23 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   lc_pouch *workspace = NULL;
   ps_namespace *ns = NULL;
   ps_backup_collection *converted = NULL;
+  ps_io io = {0};
   unsigned char head[LC_COLLECTION_HEAD_BYTES];
+  ps_space *source_space = ps_root_space(ps_pouch_state_root(out->pouch));
   int rc;
   if (!out->workspace)
     return failure(e, LC_ERR_INVALID,
                    "Pouch backup collection requires a private workspace");
   rc = ps_backup_collection_workspace(out->workspace, &out->pouch->allocator,
-                                      out->pouch->crypto, &workspace, &ns, e);
+                                      out->pouch->crypto, out->key, &io,
+                                      &workspace, &ns, e);
   if (rc == LC_OK)
-    rc = ps_collection_import(workspace, ns, source->name, source->id,
-                              &source->head, ps_backup_collection_parts, source,
-                              e);
+    rc = ps_collection_import_workspace(workspace, ns, source->name, source->id,
+                                        &source->head,
+                                        ps_backup_collection_parts, source, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(workspace, ns, source->name, out->key,
-                                      &converted, e);
+                                      source_space, NULL, &converted, e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = lc_collection_head_encode(&converted->head, head, e);
@@ -211,7 +216,7 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   if (rc == LC_OK)
     rc = ps_backup_collection_parts(converted, save_part, out->sink, e);
   ps_backup_collections_close(converted);
-  return close_workspace(out->workspace, workspace, ns, rc, e);
+  return close_workspace(out->workspace, workspace, ns, &io, rc, e);
 }
 
 static int save_namespace(void *arg, const ps_backup_namespace *ns,
@@ -380,7 +385,8 @@ static int read_part(void *arg, uint64_t offset, const struct iovec *parts,
 
 static int restore_parts(void *arg, ps_collection_import_part_fn fn, void *out,
                          lc_error *e) {
-  static const lc_pouch_record_io_ops ops = {read_part, NULL, NULL, NULL, NULL};
+  static const lc_pouch_record_io_ops ops = {read_part, NULL, NULL,
+                                             NULL,      NULL, NULL};
   archive_part *part = arg;
   lc_pouch_record_io io;
   uint64_t i, id = 0;
@@ -408,6 +414,7 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   const lc_allocator *a = &pouch->allocator;
   lc_collection_disk_head head;
   ps_backup_collection *converted = NULL;
+  ps_io io = {0};
   unsigned char encoded[LC_COLLECTION_HEAD_BYTES];
   char id[LC_XID_STRING_SIZE], *name = NULL;
   lc_pouch *workspace = NULL;
@@ -441,15 +448,16 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   if (rc == LC_OK && !work_path)
     rc = failure(e, LC_ERR_INVALID, "collection restore needs a workspace");
   if (rc == LC_OK)
-    rc = ps_backup_collection_workspace(work_path, a, archive_key, &workspace,
-                                        &work_ns, e);
+    rc = ps_backup_collection_workspace(
+        work_path, a, archive_key, pouch->crypto, &io, &workspace, &work_ns, e);
   part.archive = archive;
   if (rc == LC_OK)
-    rc = ps_collection_import(workspace, work_ns, name, id, &head,
-                              restore_parts, &part, e);
+    rc = ps_collection_import_workspace(workspace, work_ns, name, id, &head,
+                                        restore_parts, &part, e);
   if (rc == LC_OK)
-    rc = ps_backup_collection_rebuild(workspace, work_ns, name, pouch->crypto,
-                                      &converted, e);
+    rc = ps_backup_collection_rebuild(
+        workspace, work_ns, name, pouch->crypto, NULL,
+        ps_root_space(ps_pouch_state_root(pouch)), &converted, e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = ps_collection_import_candidate(pouch, ns, name, id, &converted->head,
@@ -458,7 +466,7 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   }
   ps_backup_collections_close(converted);
   lc_free_with_allocator(a, name);
-  return close_workspace(work_path, workspace, work_ns, rc, e);
+  return close_workspace(work_path, workspace, work_ns, &io, rc, e);
 }
 
 static int restore_namespace(ps_backup_archive *archive, lc_pouch *pouch,
@@ -565,6 +573,8 @@ typedef struct seed_root {
   lc_pouch *source, *target;
   const ps_backup_namespace *ns;
   ps_namespace *target_ns;
+  const char *workspace;
+  int preserve_leases;
 } seed_root;
 
 static int seed_record(void *arg, uint64_t id,
@@ -575,9 +585,9 @@ static int seed_record(void *arg, uint64_t id,
   int rc = open_body(seed->ns, entry, &window, &io, e);
   (void)id;
   if (rc == LC_OK)
-    rc = ps_backup_state_copy(seed->source->crypto, io, seed->target,
-                              seed->target_ns,
-                              ps_backup_namespace_name(seed->ns), entry, e);
+    rc = ps_backup_state_copy(
+        seed->source->crypto, io, seed->target, seed->target_ns,
+        ps_backup_namespace_name(seed->ns), entry, seed->preserve_leases, e);
   ps_namespace_read_close(window);
   return rc;
 }
@@ -588,12 +598,54 @@ static int seed_marker(void *arg, const void *name, size_t name_length,
   return put_marker(seed->target_ns, name, name_length, value, length, 0, e);
 }
 
+static int seed_collection(seed_root *seed, ps_backup_collection *source,
+                           lc_error *e) {
+  lc_pouch *workspace = NULL;
+  ps_namespace *ns = NULL;
+  ps_backup_collection *converted = NULL, *parts = source;
+  ps_io io = {0};
+  ps_space *source_space = ps_root_space(ps_pouch_state_root(seed->source));
+  ps_space *target_space = ps_root_space(ps_pouch_state_root(seed->target));
+  lc_collection_disk_head head = source->head;
+  int convert = ps_space_metadata_sealed(source_space) ||
+                ps_space_metadata_sealed(target_space);
+  int rc = LC_OK;
+  if (!seed->preserve_leases)
+    reset_collection_lease(&head);
+  if (convert) {
+    if (!seed->workspace)
+      return failure(e, LC_ERR_INVALID,
+                     "metadata rewrite requires its collection workspace");
+    rc = ps_backup_collection_workspace(
+        seed->workspace, &seed->target->allocator, seed->source->crypto,
+        seed->target->crypto, &io, &workspace, &ns, e);
+    if (rc == LC_OK)
+      rc = ps_collection_import_workspace(
+          workspace, ns, source->name, source->id, &head,
+          ps_backup_collection_parts, source, e);
+    if (rc == LC_OK)
+      rc = ps_backup_collection_rebuild(workspace, ns, source->name,
+                                        seed->target->crypto, source_space,
+                                        target_space, &converted, e);
+    if (rc == LC_OK) {
+      parts = converted;
+      head = converted->head;
+    }
+  }
+  if (rc == LC_OK)
+    rc = ps_collection_import(seed->target, seed->target_ns, source->name,
+                              source->id, &head, ps_backup_collection_parts,
+                              parts, e);
+  ps_backup_collections_close(converted);
+  return convert ? close_workspace(seed->workspace, workspace, ns, &io, rc, e)
+                 : rc;
+}
+
 static int seed_namespace(void *arg, const ps_backup_namespace *ns,
                           lc_error *e) {
   seed_root *seed = arg;
   const lc_pouch_retention_work *work = ps_backup_namespace_retention(ns);
   const ps_backup_collection *collection;
-  lc_collection_disk_head head;
   int rc = ps_root_namespace_acquire(ps_pouch_state_root(seed->target),
                                      ps_backup_namespace_name(ns), 1,
                                      &seed->target_ns, e);
@@ -612,22 +664,20 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
     rc = ps_namespace_work_ensure(seed->target_ns,
                                   LC_POUCH_STORAGE_WORK_TERMINAL, 0, e);
   for (collection = ps_backup_namespace_collections(ns);
-       rc == LC_OK && collection; collection = collection->next) {
-    head = collection->head;
-    reset_collection_lease(&head);
-    rc = ps_collection_import(seed->target, seed->target_ns, collection->name,
-                              collection->id, &head, ps_backup_collection_parts,
-                              (ps_backup_collection *)collection, e);
-  }
+       rc == LC_OK && collection; collection = collection->next)
+    rc = seed_collection(seed, (ps_backup_collection *)collection, e);
   ps_namespace_release(seed->target_ns);
   seed->target_ns = NULL;
   return rc;
 }
 
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *view,
-                        lc_pouch *candidate, lc_error *e) {
+                        lc_pouch *candidate, const char *workspace,
+                        int preserve_leases, lc_error *e) {
   seed_root seed = {0};
   seed.source = source;
   seed.target = candidate;
+  seed.workspace = workspace;
+  seed.preserve_leases = preserve_leases;
   return ps_backup_view_visit(view, seed_namespace, &seed, e);
 }

@@ -186,11 +186,14 @@ static int restore_candidate(lc_pouch *pouch, ps_backup_stage *stage,
   config.logical.compression = pouch->compression;
   config.logical.segment_target_bytes = pouch->segment_target_bytes;
   config.crypto_source = pouch->crypto;
+  config.seal_metadata =
+      ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(pouch)));
   config.grow_on_write = 1;
   config.defer_workers = 1;
   rc = ps_pouch_state_open(path, 1, &pouch->allocator, &config, &candidate, e);
   if (rc == LC_OK && merge)
-    rc = ps_backup_root_seed(pouch, view, candidate, e);
+    rc = ps_backup_root_seed(pouch, view, candidate,
+                             ps_backup_stage_workspace(stage), 0, e);
   if (rc == LC_OK)
     rc = ps_backup_root_import(fd, candidate, key,
                                ps_backup_stage_workspace(stage), merge, e);

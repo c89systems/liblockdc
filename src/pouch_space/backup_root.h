@@ -17,6 +17,7 @@ int ps_backup_root_import(int fd, lc_pouch *candidate,
 /* Seed the private candidate from the pinned destination before an overlay.
  * A caller presents the view's cut again before installing the result. */
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *,
-                        lc_pouch *candidate, lc_error *);
+                        lc_pouch *candidate, const char *workspace,
+                        int preserve_leases, lc_error *);
 
 #endif

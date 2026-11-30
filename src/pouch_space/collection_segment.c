@@ -1,11 +1,14 @@
 #include "collection_segment.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
+#include "record_io.h"
+#include "wire.h"
 #include <pthread.h>
 #include <string.h>
 
 struct ps_collection_segment {
   ps_space *space;
+  ps_space *metadata_space;
   ps_owned_head *head;
   pthread_mutex_t mutex;
   ps_owned_mapping *runs;
@@ -199,15 +202,32 @@ static int cs_suffix_dirty(ps_collection_segment *s, uint64_t at, int *dirty,
 static int cs_read(void *context, uint64_t at, const struct iovec *parts,
                    int count, lc_error *e) {
   ps_collection_segment *s = context;
-  uint64_t limit;
+  uint64_t limit, end = at;
+  unsigned char bytes[2048];
+  size_t copied;
   int i, rc = LC_OK;
   pthread_mutex_lock(&s->mutex);
   limit = s->recovering ? s->capacity : s->tail;
   pthread_mutex_unlock(&s->mutex);
-  for (i = 0; i < count && rc == LC_OK; ++i) {
-    if (at > limit || (uint64_t)parts[i].iov_len > limit - at)
+  for (i = 0; i < count; ++i) {
+    if (end > limit || (uint64_t)parts[i].iov_len > limit - end)
       return cs_error(e, LC_ERR_PROTOCOL,
                       "collection read exceeds its captured canonical range");
+    end += parts[i].iov_len;
+  }
+  /* Small metadata/body pairs normally fit in one physical read. Larger
+   * payload vectors still go directly to the caller's buffers. */
+  if (count > 1 && end - at <= sizeof(bytes)) {
+    rc = cs_transfer(s, at, bytes, (size_t)(end - at), CS_READ, e);
+    copied = 0;
+    for (i = 0; rc == LC_OK && i < count; ++i) {
+      if (parts[i].iov_len)
+        memcpy(parts[i].iov_base, bytes + copied, parts[i].iov_len);
+      copied += parts[i].iov_len;
+    }
+    return rc;
+  }
+  for (i = 0; i < count && rc == LC_OK; ++i) {
     rc = cs_transfer(s, at, parts[i].iov_base, parts[i].iov_len, CS_READ, e);
     at += parts[i].iov_len;
   }
@@ -253,7 +273,8 @@ static int cs_tail(void *context, uint64_t *tail, lc_error *e) {
 
 static int cs_append_at_tail(ps_collection_segment *s,
                              const struct iovec *parts, int count,
-                             enum cs_access access, lc_error *e) {
+                             enum cs_access access, int reserve_only,
+                             lc_error *e) {
   uint64_t end, at;
   int i, rc;
   pthread_mutex_lock(&s->mutex);
@@ -282,18 +303,26 @@ static int cs_append_at_tail(ps_collection_segment *s,
   pthread_mutex_unlock(&s->mutex);
   /* Logical append authority excludes other appenders. Mapping capture and
    * private range writes remain independent of this bounded metadata append. */
-  return rc == LC_OK ? cs_write_parts(s, at, parts, count, end - at, access, e)
-                     : rc;
+  return rc == LC_OK && !reserve_only
+             ? cs_write_parts(s, at, parts, count, end - at, access, e)
+             : rc;
 }
 
 static int cs_append(void *context, const struct iovec *parts, int count,
                      lc_error *e) {
-  return cs_append_at_tail(context, parts, count, CS_WRITE, e);
+  return cs_append_at_tail(context, parts, count, CS_WRITE, 0, e);
 }
 
 static int cs_retention_append(void *context, const struct iovec *parts,
                                int count, lc_error *e) {
-  return cs_append_at_tail(context, parts, count, CS_SUFFIX_WRITE, e);
+  return cs_append_at_tail(context, parts, count, CS_SUFFIX_WRITE, 0, e);
+}
+
+static int cs_reserve_pending(void *context, size_t bytes, lc_error *e) {
+  struct iovec span;
+  span.iov_base = NULL;
+  span.iov_len = bytes;
+  return cs_append_at_tail(context, &span, 1, CS_WRITE, 1, e);
 }
 
 static void cs_discard(void *context, uint64_t at) {
@@ -303,12 +332,85 @@ static void cs_discard(void *context, uint64_t at) {
   lc_error_cleanup(&e);
 }
 
-static const lc_pouch_record_io_ops cs_ops = {cs_read, cs_append, cs_patch,
-                                              cs_tail, cs_discard};
+static void cs_protection(void *context, lc_pouch_record_protection *out) {
+  ps_collection_segment *segment = context;
+  ps_record_protection(segment->metadata_space, out);
+}
+static void cs_write_protection(void *context,
+                                lc_pouch_record_protection *out) {
+  ps_collection_segment *segment = context;
+  cs_protection(context, out);
+  /* The exclusive owner's discarded suffix is cleared before reuse. Leave
+   * the header absent until finalization writes the authenticated record. */
+  if (out->transform && !segment->shared)
+    out->reserve_pending = cs_reserve_pending;
+}
+void ps_collection_segment_metadata_scope(ps_collection_segment *segment,
+                                          ps_space *space) {
+  segment->metadata_space = space;
+}
+static int identity_transform(lc_pouch_record_protection *protection,
+                              uint64_t owner, unsigned char *bytes, int write,
+                              lc_error *e) {
+  unsigned char binding[16] = "LCPSNAME";
+  struct iovec part;
+  ps_wire_put64(binding + 8, owner);
+  part.iov_base = bytes;
+  part.iov_len = LC_COLLECTION_CATALOG_BYTES;
+  return protection->transform(protection->context, write, binding,
+                               sizeof(binding), &part, 1,
+                               bytes + LC_COLLECTION_CATALOG_BYTES, e);
+}
+
+int ps_collection_identity_write(ps_collection_segment *segment, uint64_t owner,
+                                 const char *id, const char *name,
+                                 lc_error *e) {
+  unsigned char
+      bytes[LC_COLLECTION_CATALOG_BYTES + LC_POUCH_METADATA_ENVELOPE_BYTES];
+  struct iovec part;
+  lc_pouch_record_io io = ps_collection_segment_io(segment);
+  lc_pouch_record_protection protection;
+  int sealed = lc_pouch_record_io_protection(io, &protection);
+  int rc = lc_collection_catalog_encode(id, name, bytes, e);
+  if (rc == LC_OK && sealed)
+    rc = identity_transform(&protection, owner, bytes, 1, e);
+  part.iov_base = bytes;
+  part.iov_len = sealed ? sizeof(bytes) : LC_COLLECTION_CATALOG_BYTES;
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_append(io, &part, 1, e);
+  return rc;
+}
+
+int ps_collection_identity_read(ps_collection_segment *segment, uint64_t owner,
+                                char *id, char *name, lc_error *e) {
+  unsigned char
+      bytes[LC_COLLECTION_CATALOG_BYTES + LC_POUCH_METADATA_ENVELOPE_BYTES];
+  struct iovec part;
+  lc_pouch_record_io io = ps_collection_segment_io(segment);
+  lc_pouch_record_protection protection;
+  int sealed = lc_pouch_record_io_protection(io, &protection);
+  uint64_t tail;
+  int rc = lc_pouch_record_io_tail(io, &tail, e);
+  part.iov_base = bytes;
+  part.iov_len = sealed ? sizeof(bytes) : LC_COLLECTION_CATALOG_BYTES;
+  if (rc == LC_OK && tail != part.iov_len)
+    rc = cs_error(e, LC_ERR_PROTOCOL,
+                  "collection catalog identity is incomplete");
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_read(io, 0, &part, 1, e);
+  if (rc == LC_OK && sealed)
+    rc = identity_transform(&protection, owner, bytes, 0, e);
+  if (rc == LC_OK)
+    rc = lc_collection_catalog_decode(bytes, id, name, e);
+  return rc;
+}
+static const lc_pouch_record_io_ops cs_ops = {
+    cs_read, cs_append, cs_patch, cs_tail, cs_discard, cs_write_protection};
 static const lc_pouch_record_io_ops cs_retention_ops = {
-    NULL, cs_retention_append, cs_retention_patch, cs_tail, cs_discard};
-static const lc_pouch_record_io_ops cs_view_ops = {cs_read, NULL, NULL, cs_tail,
-                                                   NULL};
+    NULL,    cs_retention_append, cs_retention_patch,
+    cs_tail, cs_discard,          cs_protection};
+static const lc_pouch_record_io_ops cs_view_ops = {
+    cs_read, NULL, NULL, cs_tail, NULL, cs_protection};
 
 lc_pouch_record_io ps_collection_segment_io(ps_collection_segment *s) {
   lc_pouch_record_io io;
@@ -339,6 +441,7 @@ static int cs_new(ps_space *space, int writable, ps_collection_segment **out,
   }
   s->preferred = PS_PAGE;
   s->space = space;
+  s->metadata_space = space;
   s->shared = ps_coordination_shared(ps_space_coordination(space));
   s->references = 1UL;
   *out = s;
@@ -393,12 +496,15 @@ static int cs_recover(ps_collection_segment *s, const ps_owned_status *status,
                       ps_collection_segment_recover_fn recover, void *context,
                       lc_error *e) {
   uint64_t accepted = status->tail;
+  lc_pouch_record_read_cache cache;
+  lc_pouch_record_io input;
   int rc, dirty = s->shared;
   pthread_mutex_lock(&s->mutex);
   s->recovering = 1;
   pthread_mutex_unlock(&s->mutex);
-  rc = recover(ps_collection_segment_io(s), status->tail, status->capacity,
-               &accepted, context, e);
+  input = lc_pouch_record_read_ahead(&cache, ps_collection_segment_io(s),
+                                     status->capacity, s->zero, PS_CHUNK);
+  rc = recover(input, status->tail, status->capacity, &accepted, context, e);
   pthread_mutex_lock(&s->mutex);
   s->recovering = 0;
   pthread_mutex_unlock(&s->mutex);

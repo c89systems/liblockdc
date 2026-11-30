@@ -212,6 +212,7 @@ static void canonical(const char *directory, const char *key, int codec,
   options.storage.initial_capacity = 10U * PS_MIB;
   options.crypto.key_string = codec & 1 ? key : NULL;
   options.crypto.compression_enabled = (codec & 2) != 0;
+  options.seal_metadata = (codec & 4) != 0;
   options.compression_explicit = 1;
   ok(ps_root_open(path, 1, &options, &root, &e), &e);
   logical.background_compaction_enabled_set = 1;
@@ -263,6 +264,17 @@ static void canonical(const char *directory, const char *key, int codec,
                                   4, NULL, 0, 0, 0,
                                   LC_POUCH_RECORD_FLAG_PENDING, &e),
      &e);
+  if (codec & 4) {
+    unsigned char prefix[LC_POUCH_RECORD_HEADER_BYTES],
+        zeros[sizeof(prefix)] = {0};
+    unsigned char abandoned[] = {0x84, 0x12, 0xf7};
+    struct iovec part = {prefix, sizeof(prefix)};
+    ok(lc_pouch_record_io_read(input, next, &part, 1, &e), &e);
+    REQUIRE(!memcmp(prefix, zeros, sizeof(prefix)));
+    part.iov_base = abandoned;
+    part.iov_len = sizeof(abandoned);
+    ok(lc_pouch_record_io_append(input, &part, 1, &e), &e);
+  }
   ok(ps_collection_segment_sync(segment, &e), &e);
   ps_collection_segment_close(segment);
   segment = NULL;
@@ -719,7 +731,10 @@ int main(int argc, char **argv) {
   REQUIRE(lc_test_tmp_mkdtemp(path, directory, sizeof(directory), argv[1]));
   lc_error_init(&e);
   ok(lc_pouch_crypto_generate_key_string(&key, &e), &e);
-  if (argc >= 3) {
+  if (argc == 3 && !strcmp(argv[2], "sealed-canonical")) {
+    canonical(directory, key, 5, 0);
+    canonical(directory, key, 7, 1);
+  } else if (argc >= 3) {
     REQUIRE(!strcmp(argv[2], "units") || !strcmp(argv[2], "unit-faults") ||
             !strcmp(argv[2], "unit-concurrency") ||
             !strcmp(argv[2], "records") || !strcmp(argv[2], "record-faults") ||

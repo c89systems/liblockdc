@@ -172,6 +172,7 @@ typedef struct ps_options {
   const struct ps_coordination_io *coordination_io;
   int shared; /* zero selects exclusive lifetime ownership */
   int grow_on_write;
+  const struct lc_pouch_crypto *metadata_crypto;
 } ps_options;
 
 /* create != 0 requires a new pathname; open never creates or truncates. */
@@ -181,6 +182,7 @@ int ps_open(const char *, int create, const ps_options *, ps_space **,
  * does not implicitly checkpoint or make NoSync publications durable.
  * Error leaves the handle. */
 int ps_close(ps_space *, lc_error *);
+int ps_space_metadata_sealed(const ps_space *);
 /* Reconcile certified journal frames or adopt a newer checkpoint and its
  * certified application tail while retaining captures, producers and budgets.
  * Adoption stabilizes obsolete-root retirement before reusing its space.

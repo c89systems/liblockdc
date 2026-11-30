@@ -3,8 +3,32 @@
 #include "frame.h"
 #include "lc_api_internal.h"
 #include "lc_intcompat.h"
+#include "space_internal.h"
 #include <string.h>
 #include <zlib.h>
+
+static int record_transform(void *context, int write,
+                            const unsigned char *header, size_t bytes,
+                            const struct iovec *parts, size_t count,
+                            unsigned char *envelope, lc_error *e) {
+  enum { RECORD_DOMAIN = 6 };
+  ps_space *space = context;
+  ps_metadata_codec *codec = NULL;
+  int rc = ps_internal_metadata_borrow(space, &codec, e);
+  if (rc == LC_OK)
+    rc = write ? ps_metadata_seal(codec, RECORD_DOMAIN, header, bytes, parts,
+                                  count, envelope, e)
+               : ps_metadata_unseal(codec, RECORD_DOMAIN, header, bytes, parts,
+                                    count, envelope, e);
+  ps_internal_metadata_return(space, codec);
+  return rc;
+}
+void ps_record_protection(ps_space *space, lc_pouch_record_protection *out) {
+  if (space && space->sealed_metadata) {
+    out->context = space;
+    out->transform = record_transform;
+  }
+}
 
 static int record_error(lc_error *e, const char *message) {
   return lc_error_set(e, LC_ERR_INVALID, 0, message, NULL, NULL,
@@ -15,6 +39,7 @@ int ps_record_begin(ps_stream *stream, ps_record_writer *out, lc_error *e) {
   if (!out)
     return record_error(e, "canonical append requires output");
   memset(out, 0, sizeof(*out));
+  out->space = ps_stream_space(stream);
   rc = ps_stream_begin(stream, &out->writer, e);
   if (rc == LC_OK)
     out->start = out->tail = ps_stream_writer_start(out->writer);
@@ -64,7 +89,10 @@ static int streaming_frame_crc(ps_record_writer *out, uint64_t length,
     if (rc != LC_OK)
       return rc;
     prefix = sizeof(bytes) + (uint64_t)h.key_len + h.meta_len;
-    if (h.flags || h.type == PS_FRAME_TYPE || prefix > end - offset ||
+    if (h.flags & LC_POUCH_RECORD_FLAG_SEALED_META)
+      prefix += LC_POUCH_METADATA_ENVELOPE_BYTES;
+    if ((h.flags & ~LC_POUCH_RECORD_FLAG_SEALED_META) ||
+        h.type == PS_FRAME_TYPE || prefix > end - offset ||
         h.payload_len > end - offset - prefix || h.payload_len > LC_I64_MAX)
       return record_error(e, "streamed frame has an invalid record span");
     rc = ps_stream_writer_crc(out->writer, offset, prefix, &prefix_crc, e);
@@ -116,6 +144,45 @@ int ps_record_commit(ps_record_writer *out, enum ps_commit_mode mode,
   ps_record_abort(out);
   return rc;
 }
+static uint64_t prefix_bytes(const lc_pouch_record_header *header) {
+  return LC_POUCH_RECORD_HEADER_BYTES + (uint64_t)header->key_len +
+         header->meta_len +
+         ((header->flags & LC_POUCH_RECORD_FLAG_SEALED_META)
+              ? LC_POUCH_METADATA_ENVELOPE_BYTES
+              : 0U);
+}
+static int admit_record(ps_record_writer *writer,
+                        const lc_pouch_record_header *header, const void *key,
+                        const void *metadata, lc_error *e) {
+  uint64_t prefix = prefix_bytes(header);
+  int rc;
+  if ((header->flags &
+       ~(LC_POUCH_RECORD_FLAG_PENDING | LC_POUCH_RECORD_FLAG_SEALED_META)) ||
+      writer->tail > (uint64_t)LC_I64_MAX - prefix ||
+      header->payload_len > (uint64_t)LC_I64_MAX - writer->tail - prefix)
+    rc = record_error(e, "canonical admission prefix exceeds its bounds");
+  else
+    rc = writer->admit(writer->admission_context, header, key, metadata, e);
+  if (rc != LC_OK) {
+    writer->failed = 1;
+    return rc;
+  }
+  writer->record_start = writer->tail;
+  writer->record_end = header->flags & LC_POUCH_RECORD_FLAG_PENDING
+                           ? LC_U64_MAX
+                           : writer->tail + prefix + header->payload_len;
+  return LC_OK;
+}
+static int admit_sealed(void *context, const unsigned char *encoded,
+                        const void *key, const void *metadata, lc_error *e) {
+  ps_record_writer *writer = context;
+  lc_pouch_record_header header;
+  int rc;
+  if (!writer->writer || writer->failed || writer->tail != writer->record_end)
+    return record_error(e, "canonical admission requires a record boundary");
+  rc = lc_pouch_record_header_decode(encoded, &header, e);
+  return rc == LC_OK ? admit_record(writer, &header, key, metadata, e) : rc;
+}
 static int append(void *context, const struct iovec *parts, int count,
                   lc_error *e) {
   ps_record_writer *out = context;
@@ -145,32 +212,16 @@ static int append(void *context, const struct iovec *parts, int count,
     if (count < 3 || parts[0].iov_len != LC_POUCH_RECORD_HEADER_BYTES)
       return record_error(e, "canonical admission requires a complete prefix");
     rc = lc_pouch_record_header_decode(parts[0].iov_base, &header, e);
-    if (rc == LC_OK &&
-        ((header.flags & ~LC_POUCH_RECORD_FLAG_PENDING) ||
-         header.key_len != parts[1].iov_len ||
-         header.meta_len != parts[2].iov_len ||
-         out->tail > (uint64_t)LC_I64_MAX - LC_POUCH_RECORD_HEADER_BYTES ||
-         header.key_len >
-             (uint64_t)LC_I64_MAX - out->tail - LC_POUCH_RECORD_HEADER_BYTES ||
-         header.meta_len > (uint64_t)LC_I64_MAX - out->tail -
-                               LC_POUCH_RECORD_HEADER_BYTES - header.key_len ||
-         header.payload_len > (uint64_t)LC_I64_MAX - out->tail -
-                                  LC_POUCH_RECORD_HEADER_BYTES -
-                                  header.key_len - header.meta_len))
-      rc = record_error(e, "canonical admission prefix exceeds its bounds");
+    if (rc == LC_OK && ((header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) ||
+                        header.key_len != parts[1].iov_len ||
+                        header.meta_len != parts[2].iov_len))
+      rc = record_error(e, "canonical prefix differs from its record shape");
     if (rc == LC_OK)
-      rc = out->admit(out->admission_context, &header, parts[1].iov_base,
-                      parts[2].iov_base, e);
+      rc = admit_record(out, &header, parts[1].iov_base, parts[2].iov_base, e);
     if (rc != LC_OK) {
       out->failed = 1;
       return rc;
     }
-    out->record_start = out->tail;
-    out->record_end = header.flags & LC_POUCH_RECORD_FLAG_PENDING
-                          ? LC_U64_MAX
-                          : out->tail + LC_POUCH_RECORD_HEADER_BYTES +
-                                header.key_len + header.meta_len +
-                                header.payload_len;
   }
   for (i = 0; i < count && rc == LC_OK; ++i) {
     if (parts[i].iov_len > LC_U64_MAX - out->tail)
@@ -210,21 +261,16 @@ static int patch(void *context, uint64_t offset, const struct iovec *parts,
     lc_pouch_record_header header;
     rc = lc_pouch_record_header_decode(parts[0].iov_base, &header, e);
     if (rc == LC_OK &&
-        ((header.flags & ~LC_POUCH_RECORD_FLAG_PENDING) ||
-         LC_POUCH_RECORD_HEADER_BYTES > out->tail - offset ||
-         header.key_len > out->tail - offset - LC_POUCH_RECORD_HEADER_BYTES ||
-         header.meta_len > out->tail - offset - LC_POUCH_RECORD_HEADER_BYTES -
-                               header.key_len ||
-         header.payload_len > out->tail - offset -
-                                  LC_POUCH_RECORD_HEADER_BYTES -
-                                  header.key_len - header.meta_len))
+        ((header.flags &
+          ~(LC_POUCH_RECORD_FLAG_PENDING | LC_POUCH_RECORD_FLAG_SEALED_META)) ||
+         prefix_bytes(&header) > out->tail - offset ||
+         header.payload_len > out->tail - offset - prefix_bytes(&header)))
       rc = record_error(e, "canonical fixup exceeds its private record");
     if (rc != LC_OK)
       return rc;
     record_end = header.flags & LC_POUCH_RECORD_FLAG_PENDING
                      ? LC_U64_MAX
-                     : offset + LC_POUCH_RECORD_HEADER_BYTES + header.key_len +
-                           header.meta_len + header.payload_len;
+                     : offset + prefix_bytes(&header) + header.payload_len;
   }
   for (i = 0; i < count && rc == LC_OK; ++i) {
     if (out->frame_length && parts[i].iov_len)
@@ -281,9 +327,15 @@ static int private_read(void *context, uint64_t offset,
   }
   return rc;
 }
+static void writer_protection(void *context, lc_pouch_record_protection *out) {
+  ps_record_writer *writer = context;
+  ps_record_protection(writer ? writer->space : NULL, out);
+  if (out->transform && writer->admit)
+    out->admit = admit_sealed;
+}
 lc_pouch_record_io ps_record_output(ps_record_writer *out) {
-  static const lc_pouch_record_io_ops ops = {private_read, append, patch, tail,
-                                             discard};
+  static const lc_pouch_record_io_ops ops = {
+      private_read, append, patch, tail, discard, writer_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = out;
@@ -299,9 +351,12 @@ static int read_parts(void *context, uint64_t offset, const struct iovec *parts,
   }
   return rc;
 }
+static void reader_protection(void *context, lc_pouch_record_protection *out) {
+  ps_record_protection(ps_stream_reader_space(context), out);
+}
 lc_pouch_record_io ps_record_input(ps_stream_reader *reader) {
-  static const lc_pouch_record_io_ops ops = {read_parts, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      read_parts, NULL, NULL, NULL, NULL, reader_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = reader;
@@ -327,16 +382,19 @@ static int value_parts(void *context, uint64_t offset,
   return rc;
 }
 lc_pouch_record_io ps_record_value_input(ps_reader *reader) {
-  static const lc_pouch_record_io_ops ops = {value_parts, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {value_parts, NULL, NULL,
+                                             NULL,        NULL, NULL};
   lc_pouch_record_io io;
   io.ops = reader ? &ops : NULL;
   io.context = reader;
   return io;
 }
+static void window_protection(void *context, lc_pouch_record_protection *out) {
+  ps_record_protection(ps_stream_window_space(context), out);
+}
 lc_pouch_record_io ps_record_window_input(ps_stream_window *window) {
-  static const lc_pouch_record_io_ops ops = {window_parts, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      window_parts, NULL, NULL, NULL, NULL, window_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = window;
@@ -352,9 +410,13 @@ static int recovery_parts(void *context, uint64_t offset,
   }
   return rc;
 }
+static void recovery_protection(void *context,
+                                lc_pouch_record_protection *out) {
+  ps_record_protection(ps_stream_space(context), out);
+}
 lc_pouch_record_io ps_record_recovery_input(ps_stream *stream) {
-  static const lc_pouch_record_io_ops ops = {recovery_parts, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      recovery_parts, NULL, NULL, NULL, NULL, recovery_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = stream;

@@ -21,6 +21,8 @@ int ps_collection_head_store(ps_space *, uint64_t collection,
  * so the collection owner can enforce its existing admission policy. */
 int ps_collection_head_load(ps_space *, uint64_t collection, const ps_ref *,
                             lc_collection_disk_head *, lc_error *);
+int ps_collection_head_select(ps_space *, uint64_t collection, ps_ref *,
+                              lc_collection_disk_head *, lc_error *);
 
 /* The collection owner retains one decoded value for its immutable identity.
  * The space mutex protects the cache, which is specific to that owner. */

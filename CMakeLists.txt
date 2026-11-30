@@ -661,7 +661,7 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
         coordination.c readiness.c crc.c migration_state.c migration_collection.c
         migration.c migration_inventory.c application_guard.c backup_archive.c backup_cut.c
         backup_state.c backup_view.c backup_root.c backup_collection.c backup.c
-        history_snapshot.c
+        history_snapshot.c metadata_codec.c metadata_value.c workspace_io.c
     )
     list(TRANSFORM lc_pouch_container_sources PREPEND "${lc_pouch_container_dir}/")
     list(APPEND lc_sources ${lc_pouch_container_sources})
