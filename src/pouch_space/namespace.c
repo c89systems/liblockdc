@@ -1685,7 +1685,9 @@ static int window_read(void *context, uint64_t offset,
 static void namespace_window_protection(void *context,
                                         lc_pouch_record_protection *out) {
   ps_namespace_window *window = context;
-  if (window)
+  /* A checkpoint value authenticates its own envelope before exposing its
+   * decoded record. Only a canonical stream has per-record envelopes here. */
+  if (window && !window->value)
     ps_record_protection(window->ns->root->space, out);
 }
 lc_pouch_record_io ps_namespace_read_input(ps_namespace_window *window) {

@@ -172,6 +172,7 @@ typedef struct ps_options {
   const struct ps_coordination_io *coordination_io;
   int shared; /* zero selects exclusive lifetime ownership */
   int grow_on_write;
+  /* Borrowed during open to derive the container's independent metadata key. */
   const struct lc_pouch_crypto *metadata_crypto;
 } ps_options;
 

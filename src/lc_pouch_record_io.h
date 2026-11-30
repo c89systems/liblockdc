@@ -52,6 +52,11 @@ lc_pouch_record_io lc_pouch_record_read_ahead(lc_pouch_record_read_cache *,
                                               void *, size_t);
 int lc_pouch_record_io_protection(lc_pouch_record_io,
                                   lc_pouch_record_protection *);
+/* Check the canonical metadata prefix against its byte owner's policy.
+ * Structural collection records have their own format and bypass this check. */
+int lc_pouch_record_check_protection(lc_pouch_record_io,
+                                     const lc_pouch_record_header *,
+                                     lc_pouch_record_protection *, lc_error *);
 /* Bound the extra wire bytes on a record with a key or metadata. The legacy
  * shape of an empty prefix remains unchanged. */
 size_t lc_pouch_record_metadata_extra(lc_pouch_record_io);

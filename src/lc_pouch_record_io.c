@@ -182,6 +182,19 @@ int lc_pouch_record_io_protection(lc_pouch_record_io io,
     io.ops->protection(io.context, out);
   return out->transform != NULL;
 }
+int lc_pouch_record_check_protection(lc_pouch_record_io io,
+                                     const lc_pouch_record_header *header,
+                                     lc_pouch_record_protection *out,
+                                     lc_error *error) {
+  int sealed = (header->flags & LC_POUCH_RECORD_FLAG_SEALED_META) != 0;
+  int required = (header->key_len || header->meta_len) &&
+                 lc_pouch_record_io_protection(io, out);
+  if (sealed == required)
+    return LC_OK;
+  return io_error(error, LC_ERR_PROTOCOL,
+                  sealed ? "sealed record requires its Pouch metadata key"
+                         : "protected Pouch record requires sealed metadata");
+}
 size_t lc_pouch_record_metadata_extra(lc_pouch_record_io io) {
   lc_pouch_record_protection protection;
   return lc_pouch_record_io_protection(io, &protection)

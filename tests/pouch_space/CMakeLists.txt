@@ -94,6 +94,13 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_checkpoint_shared
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --checkpoint-shared)
+    foreach(mode IN ITEMS checkpoint-torn checkpoint-bad-tag compression-conversion)
+      string(REPLACE "-" "_" test_suffix "${mode}")
+      add_test(NAME pouch_space_metadata_${test_suffix}
+        COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --${mode})
+      set_tests_properties(pouch_space_metadata_${test_suffix} PROPERTIES
+        TIMEOUT 30 LABELS "unit;local;pouch-space")
+    endforeach()
     add_test(NAME pouch_space_metadata_workspace
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --workspace)

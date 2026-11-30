@@ -215,7 +215,7 @@ struct ps_space {
   int locks_initialized, syncing;
   ps_io io;
   unsigned char identity[16];
-  const lc_pouch_crypto *metadata_crypto;
+  unsigned char metadata_key[PS_METADATA_KEY_BYTES];
   ps_metadata_codec *metadata_codec;
   ps_metadata_codec *metadata_cache[METADATA_CODEC_SLOTS];
   int sealed_metadata;

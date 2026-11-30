@@ -10,6 +10,7 @@
 #include "lc_collection_unit.h"
 #include "lc_pouch_crypto.h"
 #include "lc_pouch_internal.h"
+#include "lc_pouch_state_record.h"
 #include "lc_pouch_storage.h"
 #include "root.h"
 #include "space_internal.h"
@@ -339,6 +340,42 @@ static void canonical(const char *directory, const char *key, int codec,
   REQUIRE(ps_collection_segment_truncate(destination, 0U, &e) ==
           LC_ERR_INVALID);
   clear(&e);
+  if (options.seal_metadata) {
+    lc_pouch_state_entry state = {0};
+    uint64_t state_start;
+    int found, truncated;
+
+    ps_collection_segment_metadata_scope(destination, NULL);
+    ok(lc_pouch_collection_record_delete(pouch, output, &copied, 4, &deleted,
+                                         &e),
+       &e);
+    ok(lc_pouch_record_io_tail(output, &state_start, &e), &e);
+    ok(lc_pouch_state_record_write_high_water(&pouch->allocator, output, 4, 4,
+                                              &e),
+       &e);
+    ok(lc_pouch_record_io_tail(output, &end, &e), &e);
+    ok(lc_pouch_collection_record_read(output, deleted.record_offset,
+                                       state_start, copy_leaf, &loaded, &e),
+       &e);
+    REQUIRE(loaded.deleted && loaded.generation == 4);
+    ok(lc_pouch_state_record_read(output, &pouch->allocator, copy_leaf,
+                                  state_start, end, 0, 0, NULL, &state, &next,
+                                  &found, &truncated, &e),
+       &e);
+    REQUIRE(found && !truncated && state.version == 4);
+    lc_pouch_state_entry_cleanup(&pouch->allocator, &state);
+
+    ps_collection_segment_metadata_scope(destination, ps_root_space(root));
+    int collection_rc = lc_pouch_collection_record_read(
+        output, deleted.record_offset, state_start, copy_leaf, &loaded, &e);
+    clear(&e);
+    int state_rc = lc_pouch_state_record_read(
+        output, &pouch->allocator, copy_leaf, state_start, end, 0, 0, NULL,
+        &state, &next, &found, &truncated, &e);
+    lc_pouch_state_entry_cleanup(&pouch->allocator, &state);
+    REQUIRE(collection_rc == LC_ERR_PROTOCOL && state_rc == LC_ERR_PROTOCOL);
+    clear(&e);
+  }
   ps_collection_segment_close(destination);
   ps_collection_segment_close(segment);
   pouch->crypto = NULL;

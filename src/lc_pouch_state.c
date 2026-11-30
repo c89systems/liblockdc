@@ -8586,6 +8586,7 @@ int lc_pouch_state_record_read_with_crc(
     int short_index_trailer, lc_pouch_state_entry *entry, uint64_t *next,
     int *found, int *truncated_tail, lc_error *error) {
   lc_pouch_record_header header;
+  lc_pouch_record_protection protection;
   unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
   unsigned char *key = NULL, *meta = NULL;
   unsigned char envelope[LC_POUCH_METADATA_ENVELOPE_BYTES];
@@ -8613,16 +8614,12 @@ int lc_pouch_state_record_read_with_crc(
     return rc;
   rc = lc_pouch_state_record_fields(encoded, end - start, &header, &payload,
                                     error);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_check_protection(io, &header, &protection, error);
   if (rc != LC_OK)
     return rc;
-  if (!payload) {
-    if ((header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) &&
-        !lc_pouch_record_metadata_extra(io))
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "sealed record requires its Pouch metadata key", NULL,
-                          NULL, "pouch");
+  if (!payload)
     goto truncated;
-  }
   payload += start;
   legacy_trailer =
       short_index_trailer && header.type != LC_POUCH_STATE_RECORD_HIGH_WATER;
@@ -8653,8 +8650,8 @@ int lc_pouch_state_record_read_with_crc(
     parts[2].iov_len = sizeof(envelope);
     rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 3, error);
     if (rc == LC_OK)
-      rc =
-          lc_pouch_record_metadata_open(io, encoded, parts, 2, envelope, error);
+      rc = protection.transform(protection.context, 0, encoded, sizeof(encoded),
+                                parts, 2, envelope, error);
   } else
     rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 2, error);
   if (rc == LC_OK && verify_payload && checksum)
@@ -19973,6 +19970,7 @@ static int lc_pouch_collection_record_read_internal(
   const unsigned char *meta;
   const unsigned char *cursor;
   lc_pouch_record_header header;
+  lc_pouch_record_protection protection;
   size_t content_type_length;
   size_t etag_length;
   size_t descriptor_length;
@@ -20072,6 +20070,9 @@ static int lc_pouch_collection_record_read_internal(
        header.type != LC_POUCH_COLLECTION_EDIT)) {
     goto corrupt;
   }
+  rc = lc_pouch_record_check_protection(input, &header, &protection, error);
+  if (rc != LC_OK)
+    return rc;
   meta_wire_bytes = (size_t)header.key_len + header.meta_len;
   if (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META)
     meta_wire_bytes += LC_POUCH_METADATA_ENVELOPE_BYTES;
@@ -20097,8 +20098,9 @@ static int lc_pouch_collection_record_read_internal(
   if (rc == LC_OK && (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META)) {
     private_meta.iov_base = bytes;
     private_meta.iov_len = (size_t)header.key_len + header.meta_len;
-    rc = lc_pouch_record_metadata_open(input, prefix, &private_meta, 1,
-                                       bytes + private_meta.iov_len, error);
+    rc = protection.transform(protection.context, 0, prefix, sizeof(prefix),
+                              &private_meta, 1, bytes + private_meta.iov_len,
+                              error);
   }
   if (rc != LC_OK) {
     return rc;
@@ -20872,14 +20874,15 @@ static int lc_pouch_collection_record_recode_inner(
   rc = lc_ps_recode_meta(&pouch->allocator, &modified, &span,
                          converted.descriptor, 1, &meta, &length, error);
   if (rc == LC_OK && !current.metadata_only) {
-    if (start > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) ||
-        length > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) - start)
+    size_t prefix_bytes = LC_POUCH_RECORD_HEADER_BYTES + strlen(entry.key) +
+                          lc_pouch_record_metadata_extra(output);
+    if (start > (lc_u64)LC_I64_MAX - prefix_bytes ||
+        length > (lc_u64)LC_I64_MAX - prefix_bytes - start)
       rc = lc_error_set(error, LC_ERR_INVALID, 0,
                         "converted collection metadata exceeds offset range",
                         NULL, NULL, "pouch");
     else
-      lc_pouch_state_put64(meta + 40U,
-                           start + 32U + strlen(entry.key) + length);
+      lc_pouch_state_put64(meta + 40U, start + prefix_bytes + length);
   }
   if (rc == LC_OK) {
     started = 1;

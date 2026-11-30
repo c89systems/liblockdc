@@ -5,6 +5,7 @@
 #include <sys/uio.h>
 
 #define PS_METADATA_ENVELOPE_BYTES LC_POUCH_METADATA_ENVELOPE_BYTES
+#define PS_METADATA_KEY_BYTES 32U
 
 typedef struct ps_metadata_codec ps_metadata_codec;
 
@@ -13,6 +14,8 @@ typedef struct ps_metadata_codec ps_metadata_codec;
 int ps_metadata_codec_open(const lc_pouch_crypto *,
                            const unsigned char root_identity[16],
                            ps_metadata_codec **, lc_error *);
+int ps_metadata_codec_from_key(const unsigned char key[PS_METADATA_KEY_BYTES],
+                               ps_metadata_codec **, lc_error *);
 void ps_metadata_codec_close(ps_metadata_codec *);
 
 /* Seal bounded caller-owned metadata in place. The AAD binds its logical

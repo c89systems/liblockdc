@@ -75,11 +75,16 @@ static int import_certified_journal(ps_space *,
 static int apply_journal_event(ps_space *, ps_entry *, int, uint64_t, uint64_t,
                                lc_error *);
 static ps_entry *selected_value(ps_space *, ps_entry *, uint64_t);
+enum {
+  ROOT_RECORD_DOMAIN = 3,
+  ROOT_SEALED_CHECKSUM = PS_ROOT_BYTES + PS_METADATA_ENVELOPE_BYTES,
+  ROOT_SEALED_BYTES = ROOT_SEALED_CHECKSUM + 4U
+};
 typedef struct checkpoint_preview {
   ps_readiness_certificate certificate;
   ps_space *view;
   lc_error error;
-  unsigned char roots[2 * PS_ROOT_BYTES];
+  unsigned char roots[2 * ROOT_SEALED_BYTES];
   int result;
 } checkpoint_preview;
 static void preview_checkpoint(ps_space *, checkpoint_preview *);
@@ -3585,8 +3590,7 @@ static uint32_t metadata_crc(const unsigned char *page) {
 static int metadata_codec_require(ps_space *s, lc_error *error) {
   if (s->metadata_codec)
     return LC_OK;
-  return ps_metadata_codec_open(s->metadata_crypto, s->identity,
-                                &s->metadata_codec, error);
+  return ps_metadata_codec_from_key(s->metadata_key, &s->metadata_codec, error);
 }
 int ps_internal_metadata_borrow(ps_space *s, ps_metadata_codec **out,
                                 lc_error *error) {
@@ -3598,7 +3602,7 @@ int ps_internal_metadata_borrow(ps_space *s, ps_metadata_codec **out,
         return LC_OK;
     }
   }
-  return ps_metadata_codec_open(s->metadata_crypto, s->identity, out, error);
+  return ps_metadata_codec_from_key(s->metadata_key, out, error);
 }
 void ps_internal_metadata_return(ps_space *s, ps_metadata_codec *codec) {
   ps_metadata_codec *empty;
@@ -3613,11 +3617,6 @@ void ps_internal_metadata_return(ps_space *s, ps_metadata_codec *codec) {
   }
   ps_metadata_codec_close(codec);
 }
-enum {
-  ROOT_RECORD_DOMAIN = 3,
-  ROOT_SEALED_CHECKSUM = PS_ROOT_BYTES + PS_METADATA_ENVELOPE_BYTES,
-  ROOT_SEALED_BYTES = ROOT_SEALED_CHECKSUM + 4U
-};
 static int open_root_record(ps_space *s, const unsigned char *root,
                             lc_error *error) {
   struct iovec empty = {0};
@@ -4888,6 +4887,7 @@ static void destroy(ps_space *s) {
   ps_metadata_codec_close(s->metadata_codec);
   for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
     ps_metadata_codec_close(s->metadata_cache[i]);
+  OPENSSL_cleanse(s->metadata_key, sizeof(s->metadata_key));
   if (s->credit_record) {
     ps_unmap_page(&s->credit_mapping);
     lc_free_with_allocator(NULL, s->credit_record);
@@ -4960,6 +4960,22 @@ static int recovery_root_valid(const unsigned char *root) {
                               checksum(root, ROOT_SEALED_CHECKSUM) ==
                                   ps_wire_get32(root + ROOT_SEALED_CHECKSUM));
 }
+static size_t checkpoint_root_bytes(const ps_space *s) {
+  return s->sealed_metadata ? ROOT_SEALED_BYTES : PS_ROOT_BYTES;
+}
+static int live_root_valid(const ps_space *s, const unsigned char *root) {
+  int sealed = (ps_wire_get32(root + ROOT_LAYOUT_OFFSET) &
+                ROOT_LAYOUT_SEALED_METADATA) != 0;
+  return sealed == s->sealed_metadata && recovery_root_valid(root);
+}
+static int read_checkpoint_roots(ps_space *s, unsigned char *roots,
+                                 lc_error *error) {
+  size_t bytes = checkpoint_root_bytes(s);
+  int rc = transfer(s, roots, bytes, 0, 0, error);
+  if (rc == LC_OK)
+    rc = transfer(s, roots + bytes, bytes, PS_PAGE, 0, error);
+  return rc;
+}
 static int checkpoint_retirement(const ps_readiness_certificate *certificate,
                                  uint64_t generation, uint64_t sequence,
                                  lc_error *error) {
@@ -4989,8 +5005,9 @@ static int canonical_certificate(ps_space *s, ps_readiness_certificate *out,
   return rc;
 }
 static int canonical_observe(ps_space *s, lc_error *error) {
-  unsigned char roots[2 * PS_ROOT_BYTES];
+  unsigned char roots[2 * ROOT_SEALED_BYTES];
   const unsigned char *root;
+  size_t bytes = checkpoint_root_bytes(s);
   ps_readiness_certificate certificate;
   int rc, a, b;
   if (!s->journal_image)
@@ -5003,23 +5020,26 @@ static int canonical_observe(ps_space *s, lc_error *error) {
     return canonical_journal(s, &certificate, 0,
                              (certificate.pending & PS_READINESS_JOURNAL) != 0,
                              error);
-  rc = transfer(s, roots, PS_ROOT_BYTES, 0, 0, error);
-  if (rc == LC_OK)
-    rc = transfer(s, roots + PS_ROOT_BYTES, PS_ROOT_BYTES, PS_PAGE, 0, error);
+  rc = read_checkpoint_roots(s, roots, error);
   if (rc != LC_OK)
     return rc;
-  a = root_valid(roots);
-  b = root_valid(roots + PS_ROOT_BYTES);
-  root = b && (!a || ps_wire_get64(roots + PS_ROOT_BYTES + 8) >
-                         ps_wire_get64(roots + 8))
-             ? roots + PS_ROOT_BYTES
-             : roots;
+  a = live_root_valid(s, roots);
+  b = live_root_valid(s, roots + bytes);
+  root =
+      b && (!a || ps_wire_get64(roots + bytes + 8) > ps_wire_get64(roots + 8))
+          ? roots + bytes
+          : roots;
   if ((!a && !b) || ps_wire_get64(root + 8) != s->generation ||
       memcmp(root + 56, s->identity, 16)) {
     if (certificate.root == s->generation)
       ps_readiness_begin(s, PS_READINESS_ROOT);
     return err(error, LC_ERR_PENDING,
                "container checkpoint view needs refresh");
+  }
+  if (s->sealed_metadata) {
+    rc = open_root_record(s, root, error);
+    if (rc != LC_OK)
+      return rc;
   }
   return canonical_journal(s, &certificate, 0, 1, error);
 }
@@ -6788,8 +6808,8 @@ static int recover_live_directory(ps_space *s, ps_coordination_guard **guard,
   projection_destroy(draft);
   return rc;
 }
-static int recover(ps_space *s, ps_coordination_guard **guard,
-                   lc_error *error) {
+static int recover(ps_space *s, const lc_pouch_crypto *metadata_crypto,
+                   ps_coordination_guard **guard, lc_error *error) {
   unsigned char zero[PS_ROOT_BYTES] = {0};
   unsigned char superblocks[RECOVERY_HEADERS], *wire = NULL;
   recovery_values *values = NULL;
@@ -6824,13 +6844,19 @@ restart:
     goto done;
   }
   projection_select(s, root, s->root);
-  if (s->sealed_metadata && !lc_pouch_crypto_enabled(s->metadata_crypto)) {
+  if (s->sealed_metadata && !lc_pouch_crypto_enabled(metadata_crypto)) {
     rc = lc_error_set(error, LC_ERR_INVALID, 0,
                       "encrypted container metadata requires its Pouch key",
                       NULL, "pouch_root_crypto_mismatch", "pouch-space");
     goto done;
   }
   if (s->sealed_metadata) {
+    if (!s->metadata_codec) {
+      rc = lc_pouch_crypto_metadata_key(metadata_crypto, s->identity,
+                                        s->metadata_key, error);
+      if (rc != LC_OK)
+        goto done;
+    }
     rc = open_root_record(s, root, error);
     if (rc == LC_ERR_PROTOCOL && s->managed_root) {
       lc_error_cleanup(error);
@@ -7570,7 +7596,8 @@ static ps_space *projection_new(ps_space *s, lc_error *error) {
   v->fd = s->fd;
   v->coordination = s->coordination;
   v->io = s->io;
-  v->metadata_crypto = s->metadata_crypto;
+  v->sealed_metadata = s->sealed_metadata;
+  memcpy(v->metadata_key, s->metadata_key, sizeof(v->metadata_key));
   return v;
 }
 static void projection_destroy(ps_space *v) {
@@ -7606,18 +7633,13 @@ static int projection_load(ps_space *s, ps_space *v, const unsigned char *root,
                "cannot allocate projection control buffer");
   return projection_stage(s, v, certificate, reuse, error);
 }
-static int read_checkpoint_roots(ps_space *s, unsigned char *roots,
-                                 lc_error *error) {
-  int rc = transfer(s, roots, PS_ROOT_BYTES, 0, 0, error);
-  if (rc == LC_OK)
-    rc = transfer(s, roots + PS_ROOT_BYTES, PS_ROOT_BYTES, PS_PAGE, 0, error);
-  return rc;
-}
 static void preview_checkpoint(ps_space *s, checkpoint_preview *preview) {
   const unsigned char zero[PS_ROOT_BYTES] = {0};
   const unsigned char *root;
+  size_t bytes = checkpoint_root_bytes(s);
   int selected;
   lc_error_init(&preview->error);
+  memset(preview->roots, 0, sizeof(preview->roots));
   preview->view = projection_new(s, &preview->error);
   preview->result = preview->view
                         ? read_checkpoint_roots(preview->view, preview->roots,
@@ -7625,26 +7647,30 @@ static void preview_checkpoint(ps_space *s, checkpoint_preview *preview) {
                         : LC_ERR_NOMEM;
   if (preview->result != LC_OK)
     return;
-  selected = ps_wire_get64(preview->roots + PS_ROOT_BYTES + 8) ==
-             preview->certificate.root;
-  root = preview->roots + selected * PS_ROOT_BYTES;
-  if (root_valid(root) &&
+  selected =
+      ps_wire_get64(preview->roots + bytes + 8) == preview->certificate.root;
+  root = preview->roots + selected * bytes;
+  if (live_root_valid(s, root) &&
       ps_wire_get64(root + 8) == preview->certificate.root &&
       !memcmp(root + 56, s->identity, 16) &&
-      !memcmp(preview->roots + (1 - selected) * PS_ROOT_BYTES, zero,
-              sizeof(zero)) &&
+      !memcmp(preview->roots + (1 - selected) * bytes, zero, sizeof(zero)) &&
       ps_wire_get64(root + 16) >= s->capacity &&
       ps_wire_get64(root + 24) >= s->sequence &&
       ps_wire_get64(root + 48) <= preview->certificate.grant_limit &&
-      (!s->maximum || ps_wire_get64(root + 16) <= s->maximum))
-    preview->result =
-        projection_load(s, preview->view, root, selected, &preview->certificate,
-                        1, &preview->error);
+      (!s->maximum || ps_wire_get64(root + 16) <= s->maximum)) {
+    if (s->sealed_metadata)
+      preview->result = open_root_record(preview->view, root, &preview->error);
+    if (preview->result == LC_OK)
+      preview->result =
+          projection_load(s, preview->view, root, selected,
+                          &preview->certificate, 1, &preview->error);
+  }
 }
 static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
                              int verify_disk, lc_error *error) {
-  unsigned char roots[2 * PS_ROOT_BYTES], zero[PS_ROOT_BYTES] = {0};
+  unsigned char roots[2 * ROOT_SEALED_BYTES], zero[PS_ROOT_BYTES] = {0};
   const unsigned char *root;
+  size_t bytes = checkpoint_root_bytes(s);
   ps_space *v = NULL;
   struct stat st;
   int a, b, selected, rc;
@@ -7664,21 +7690,28 @@ static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
   rc = read_checkpoint_roots(s, roots, error);
   if (rc != LC_OK)
     return rc;
-  a = root_valid(roots);
-  b = root_valid(roots + PS_ROOT_BYTES);
-  selected = b && (!a || ps_wire_get64(roots + PS_ROOT_BYTES + 8) >
-                             ps_wire_get64(roots + 8));
-  root = roots + selected * PS_ROOT_BYTES;
+  a = live_root_valid(s, roots);
+  b = live_root_valid(s, roots + bytes);
+  selected =
+      b && (!a || ps_wire_get64(roots + bytes + 8) > ps_wire_get64(roots + 8));
+  root = roots + selected * bytes;
   if ((!a && !b) || memcmp(root + 56, s->identity, 16) ||
-      (a && b && !root_follows(root, roots + (1 - selected) * PS_ROOT_BYTES))) {
+      (a && b && !root_follows(root, roots + (1 - selected) * bytes))) {
     ps_readiness_begin(s, PS_READINESS_ROOT);
     return err(error, LC_ERR_PROTOCOL,
                "conflicting checkpoint projection roots");
   }
+  if (s->sealed_metadata) {
+    rc = open_root_record(s, root, error);
+    if (rc == LC_OK && a && b)
+      rc = open_root_record(s, roots + (1 - selected) * bytes, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   discard_successor = a && b && checkpoint_select_prior(root, &certificate);
   if (discard_successor) {
     selected = 1 - selected;
-    root = roots + selected * PS_ROOT_BYTES;
+    root = roots + selected * bytes;
   }
   if (ps_wire_get64(root + 8) != certificate.root)
     ps_readiness_begin(s, PS_READINESS_ROOT);
@@ -7698,7 +7731,7 @@ static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
     rc = canonical_journal(s, &certificate, 1, 1, error);
     if (rc == LC_OK && certificate.root == s->generation &&
         (discard_successor || (certificate.pending & PS_READINESS_ROOT))) {
-      if (memcmp(roots + (1 - selected) * PS_ROOT_BYTES, zero, sizeof(zero))) {
+      if (memcmp(roots + (1 - selected) * bytes, zero, sizeof(zero))) {
         rc = transfer(s, zero, sizeof(zero), (uint64_t)(1 - selected) * PS_PAGE,
                       1, error);
         if (rc == LC_OK)
@@ -7729,10 +7762,9 @@ static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
   if (preview && !certificate.pending &&
       certificate.root == preview->certificate.root &&
       certificate.origin == preview->certificate.origin &&
-      certificate.root == ps_wire_get64(root + 8) &&
-      (preview->result != LC_OK ||
-       (preview->view && preview->view->generation &&
-        !memcmp(preview->roots, roots, sizeof(roots))))) {
+      certificate.root == ps_wire_get64(root + 8) && preview->view &&
+      !memcmp(preview->roots, roots, 2 * bytes) &&
+      (preview->result != LC_OK || preview->view->generation)) {
     v = preview->view;
     preview->view = NULL;
     rc = preview->result;
@@ -7928,8 +7960,8 @@ int ps_internal_open(const char *path, int create, const ps_options *options,
   }
   s->durable = options->durable_sync;
   s->managed_root = hold_initialization != 0;
-  s->metadata_crypto = options->metadata_crypto;
-  s->sealed_metadata = create && lc_pouch_crypto_enabled(s->metadata_crypto);
+  s->sealed_metadata =
+      create && lc_pouch_crypto_enabled(options->metadata_crypto);
   s->grow_on_write = options->grow_on_write;
   s->maximum = options->maximum_capacity;
   s->capacity = options->initial_capacity ? options->initial_capacity
@@ -7982,6 +8014,9 @@ int ps_internal_open(const char *path, int create, const ps_options *options,
       rc = ps_readiness_attach(s, error);
     if (rc == LC_OK)
       rc = random_identity(s->identity, error);
+    if (rc == LC_OK && s->sealed_metadata)
+      rc = lc_pouch_crypto_metadata_key(options->metadata_crypto, s->identity,
+                                        s->metadata_key, error);
     s->token_next = 1;
     s->token_limit = opening ? TOKEN_POOL : TOKEN_RANGE;
     s->token_end = TOKEN_RANGE;
@@ -7999,7 +8034,7 @@ int ps_internal_open(const char *path, int create, const ps_options *options,
       rc = ps_internal_sync_published_root(s, error);
 #endif
   } else if (rc == LC_OK)
-    rc = recover(s, &opening, error);
+    rc = recover(s, options->metadata_crypto, &opening, error);
   if (rc == LC_OK && s->maximum && s->capacity > s->maximum)
     rc = err(error, LC_ERR_INVALID,
              "committed capacity exceeds configured maximum");

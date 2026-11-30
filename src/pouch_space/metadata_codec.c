@@ -25,7 +25,7 @@ typedef struct metadata_cipher {
 
 struct ps_metadata_codec {
   metadata_cipher read, write;
-  unsigned char key[32];
+  unsigned char key[PS_METADATA_KEY_BYTES];
 };
 
 static int failure(lc_error *e, int code, const char *detail) {
@@ -35,20 +35,28 @@ static int failure(lc_error *e, int code, const char *detail) {
 int ps_metadata_codec_open(const lc_pouch_crypto *crypto,
                            const unsigned char root_identity[16],
                            ps_metadata_codec **out, lc_error *e) {
-  ps_metadata_codec *codec;
+  unsigned char key[PS_METADATA_KEY_BYTES];
   int rc;
   if (!out)
     return failure(e, LC_ERR_INVALID, "Pouch metadata codec requires output");
   *out = NULL;
+  rc = lc_pouch_crypto_metadata_key(crypto, root_identity, key, e);
+  if (rc == LC_OK)
+    rc = ps_metadata_codec_from_key(key, out, e);
+  OPENSSL_cleanse(key, sizeof(key));
+  return rc;
+}
+
+int ps_metadata_codec_from_key(const unsigned char key[PS_METADATA_KEY_BYTES],
+                               ps_metadata_codec **out, lc_error *e) {
+  ps_metadata_codec *codec;
+  *out = NULL;
   codec = lc_calloc_with_allocator(NULL, 1, sizeof(*codec));
   if (!codec)
     return failure(e, LC_ERR_NOMEM, "cannot allocate Pouch metadata codec");
-  rc = lc_pouch_crypto_metadata_key(crypto, root_identity, codec->key, e);
-  if (rc == LC_OK)
-    *out = codec;
-  else
-    ps_metadata_codec_close(codec);
-  return rc;
+  memcpy(codec->key, key, sizeof(codec->key));
+  *out = codec;
+  return LC_OK;
 }
 
 void ps_metadata_codec_close(ps_metadata_codec *codec) {

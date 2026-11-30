@@ -18,12 +18,14 @@
 #include "space_internal.h"
 #include "wire.h"
 #include "workspace_io.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 static const char ns[] = "pouch-crypto-private-namespace";
 static const char key[] = "pouch-crypto-private-key";
@@ -84,7 +86,8 @@ static lc_client *open_store(const char *endpoint, const char *crypto_key,
   return client;
 }
 
-static void write_or_verify(lc_client *client, int write, lc_error *e) {
+static void write_or_verify(lc_client *client, int write, int staged,
+                            lc_error *e) {
   lc_acquire_req acquire;
   lc_release_req release;
   lc_collection_config config;
@@ -127,9 +130,30 @@ static void write_or_verify(lc_client *client, int write, lc_error *e) {
   lc_collection_append_req_init(&append);
   append.append_id = append_id;
   check(lc_source_from_memory(body, sizeof(body) - 1, &source, e), e);
-  check(lc_collection_append(collection, &append, source, &receipt, e), e);
-  require(receipt.position == 1, "Collection append receipt changed");
+  check(staged ? collection->append_staged(collection, &append, source,
+                                           &receipt, e)
+               : collection->append(collection, &append, source, &receipt, e),
+        e);
+  require(receipt.position == 1 && receipt.duplicate == !write,
+          "Collection append receipt changed");
   lc_source_close(source);
+  if (!write && staged) {
+    lc_collection_read_opts options;
+    lc_collection_read_res result = {0};
+    lc_sink *sink = NULL;
+    const void *bytes;
+    size_t size;
+    lc_collection_read_opts_init(&options);
+    check(lc_sink_to_memory(&sink, e), e);
+    check(collection->read(collection, &options, sink, &result, e), e);
+    check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
+    require(result.completed_records == 1 && size == sizeof(body) &&
+                !memcmp(bytes, body, sizeof(body) - 1) &&
+                ((const char *)bytes)[size - 1] == '\n',
+            "Migrated staged entry changed");
+    lc_collection_read_res_cleanup(&result);
+    lc_sink_close(sink);
+  }
   lc_collection_close(collection);
 }
 
@@ -315,6 +339,126 @@ static void verify_slot(ps_space *space, ps_key slot, lc_error *e) {
   require(size == sizeof(owner) && !memcmp(bytes, owner, size),
           "Recovered slot did not match the published revision");
   ps_reader_close(reader);
+}
+
+typedef struct checkpoint_fault {
+  int armed, bad_tag, hit;
+} checkpoint_fault;
+
+static ssize_t checkpoint_write(void *arg, int fd, const void *bytes,
+                                size_t count, off_t offset) {
+  checkpoint_fault *fault = arg;
+  unsigned char root[PS_ROOT_BYTES + PS_METADATA_ENVELOPE_BYTES + 4];
+  if (!fault->armed || (offset != 0 && offset != PS_PAGE) ||
+      count != sizeof(root))
+    return pwrite(fd, bytes, count, offset);
+  ++fault->hit;
+  if (fault->bad_tag) {
+    size_t checksum = sizeof(root) - 4;
+    memcpy(root, bytes, sizeof(root));
+    root[checksum - 1] ^= 1;
+    ps_wire_put32(root + checksum, (uint32_t)crc32(0, root, (uInt)checksum));
+    require(pwrite(fd, root, sizeof(root), offset) == (ssize_t)sizeof(root),
+            "Cannot persist a checkpoint with an invalid tag");
+  } else {
+    require(pwrite(fd, bytes, PS_ROOT_BYTES, offset) == PS_ROOT_BYTES,
+            "Cannot persist a partial checkpoint selector");
+  }
+  errno = EIO;
+  return -1;
+}
+
+static void verify_checkpoint_fault(const char *store, const char *key_string,
+                                    int bad_tag, lc_error *e) {
+  lc_pouch_crypto_open_options crypto_options = {0};
+  ps_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  checkpoint_fault fault = {0};
+  ps_io io = ps_native_io;
+  ps_space *writer = NULL, *peer = NULL;
+  ps_catalog_info created;
+  unsigned char before[PS_ROOT_BYTES], after[PS_ROOT_BYTES];
+  uint64_t generation;
+  off_t prior;
+  int fd, rc;
+
+  crypto_options.key_string = key_string;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &crypto, NULL, e), e);
+  options.metadata_crypto = crypto;
+  options.shared = 1;
+  io.context = &fault;
+  io.write = checkpoint_write;
+  options.io = &io;
+  check(ps_open(store, 1, &options, &writer, e), e);
+  options.io = NULL;
+  check(ps_open(store, 0, &options, &peer, e), e);
+  check(ps_catalog_create_namespace(writer, ns, strlen(ns), &created, e), e);
+  check(ps_refresh(peer, e), e);
+  generation = peer->generation;
+  prior = (off_t)peer->root * PS_PAGE;
+  fd = open(store, O_RDONLY);
+  require(fd >= 0 && pread(fd, before, sizeof(before), prior) ==
+                         (ssize_t)sizeof(before),
+          "Cannot capture the valid predecessor selector");
+  fault.armed = 1;
+  fault.bad_tag = bad_tag;
+  require(ps_checkpoint(writer, e) == LC_ERR_TRANSPORT && fault.hit == 1,
+          "Checkpoint fault did not reach the selector write");
+  lc_error_cleanup(e);
+  rc = ps_refresh(peer, e);
+  require(rc == (bad_tag ? LC_ERR_PROTOCOL : LC_OK) &&
+              peer->generation == generation,
+          "Live refresh adopted an invalid checkpoint selector");
+  lc_error_cleanup(e);
+  require(pread(fd, after, sizeof(after), prior) == (ssize_t)sizeof(after) &&
+              !memcmp(before, after, sizeof(before)) && close(fd) == 0,
+          "Live refresh retired the valid predecessor");
+  check(ps_close(writer, e), e);
+  check(ps_close(peer, e), e);
+  if (!bad_tag) {
+    ps_catalog_view *view = NULL;
+    check(ps_open(store, 0, &options, &peer, e), e);
+    check(
+        ps_catalog_get(peer, 0, PS_CATALOG_NAMESPACE, ns, strlen(ns), &view, e),
+        e);
+    require(view != NULL, "Cold open lost the original namespace");
+    ps_catalog_view_close(view);
+    check(ps_close(peer, e), e);
+  }
+  lc_pouch_crypto_close(crypto);
+}
+
+static void verify_compression_conversion(const char *endpoint,
+                                          const char *key_string, lc_error *e) {
+  lc_client_config config;
+  lc_client *client = open_store(endpoint, key_string, 0, 1, e);
+  lc_client_handle *runtime = NULL;
+  ps_metadata_codec *held[METADATA_CODEC_SLOTS];
+  ps_space *space;
+  size_t i;
+  write_or_verify(client, 1, 0, e);
+  client->close(client);
+  lc_client_config_init(&config);
+  config.endpoints = &endpoint;
+  config.endpoint_count = 1;
+  config.default_namespace = ns;
+  config.pouch_crypto_key = key_string;
+  config.pouch_compression = "zlib";
+  check(lc_client_open(&config, &client, e), e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  require(!strcmp(lc_pouch_compression_mode(runtime->pouch), "zlib"),
+          "Compression conversion did not select zlib");
+  space = ps_root_space(ps_pouch_state_root(runtime->pouch));
+  /* Keep every cached codec checked out so the next operation derives a fresh
+   * codec after the compression conversion has released its old payload key. */
+  for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
+    check(ps_internal_metadata_borrow(space, &held[i], e), e);
+  large_metadata(client, 1, e);
+  write_or_verify(client, 0, 0, e);
+  for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
+    ps_internal_metadata_return(space, held[i]);
+  lc_client_handle_release(runtime);
+  client->close(client);
 }
 
 static void verify_head(ps_space *space, uint64_t collection, lc_error *e) {
@@ -609,10 +753,13 @@ int main(int argc, char **argv) {
   int upgrade = !strcmp(mode, "--upgrade-format");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
+  int torn = !strcmp(mode, "--checkpoint-torn");
+  int bad_tag = !strcmp(mode, "--checkpoint-bad-tag");
+  int convert = !strcmp(mode, "--compression-conversion");
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || workspace ||
-              codec,
+              codec || torn || bad_tag || convert,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -628,9 +775,13 @@ int main(int argc, char **argv) {
   require(n > 0 && (size_t)n < sizeof(endpoint), "Fixture endpoint too long");
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
-  if (checkpoint || workspace) {
+  if (checkpoint || workspace || torn || bad_tag || convert) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
+    else if (torn || bad_tag)
+      verify_checkpoint_fault(store, crypto_key, bad_tag, &e);
+    else if (convert)
+      verify_compression_conversion(endpoint, crypto_key, &e);
     else
       verify_checkpoint(store, crypto_key, shared, &e);
     lc_pouch_crypto_key_string_free(crypto_key);
@@ -640,13 +791,13 @@ int main(int argc, char **argv) {
   }
   client =
       open_store(endpoint, crypto_key, upgrade ? 2 : private_format, 1, &e);
-  write_or_verify(client, 1, &e);
+  write_or_verify(client, 1, upgrade, &e);
   large_metadata(client, 1, &e);
   client->close(client);
   if (upgrade)
     upgrade_store(endpoint, store, crypto_key, &e);
   client = open_store(endpoint, crypto_key, private_format, 0, &e);
-  write_or_verify(client, 0, &e);
+  write_or_verify(client, 0, upgrade, &e);
   large_metadata(client, 0, &e);
   client->close(client);
   for (i = 0; i < sizeof(markers) / sizeof(markers[0]); ++i) {

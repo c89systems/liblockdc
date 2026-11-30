@@ -216,8 +216,9 @@ static size_t json_read(void *arg, void *buffer, size_t capacity, lc_error *e) {
   return count;
 }
 
-static lc_collection_append_res append(lc_collection *col, const char *id,
-                                       size_t size, char value, lc_error *e) {
+static lc_collection_append_res append_using(lc_collection *col, const char *id,
+                                             size_t size, char value,
+                                             int staged, lc_error *e) {
   json contents = {size, 0, value};
   lc_source *source = NULL;
   lc_collection_append_req request;
@@ -226,9 +227,15 @@ static lc_collection_append_res append(lc_collection *col, const char *id,
   request.append_id = id;
   check(lc_source_from_callbacks(json_read, NULL, NULL, &contents, &source, e),
         e);
-  check(lc_collection_append(col, &request, source, &receipt, e), e);
+  check(staged ? col->append_staged(col, &request, source, &receipt, e)
+               : col->append(col, &request, source, &receipt, e),
+        e);
   lc_source_close(source);
   return receipt;
+}
+static lc_collection_append_res append(lc_collection *col, const char *id,
+                                       size_t size, char value, lc_error *e) {
+  return append_using(col, id, size, value, 0, e);
 }
 
 static void verify_document(lc_collection *collection, uint64_t after,
@@ -701,6 +708,7 @@ static void restore_through_faults(lc_client *client, const char *directory,
 }
 
 int main(int argc, char **argv) {
+  const size_t staged_bytes = 9U * 1024U * 1024U;
   char directory[4096], from[4096], to[4096], fresh[4096], archive[4096];
   char faulted[4096];
   char *from_key = NULL, *to_key = NULL, *archive_key = NULL;
@@ -716,7 +724,7 @@ int main(int argc, char **argv) {
   ps_namespace_view *history = NULL;
   ps_namespace *ns;
   unsigned int versions = 0;
-  lc_collection_append_res first, second, retry;
+  lc_collection_append_res first, second, staged, retry;
   lc_pouch_backup_options backup_options = {0};
   lc_pouch_restore_options restore_options = {0};
   lc_error e;
@@ -752,6 +760,7 @@ int main(int argc, char **argv) {
   col = get(source, "events", 1, &e);
   first = append(col, "first", 40, 'a', &e);
   second = append(col, "second", 455401, 'b', &e);
+  staged = append_using(col, "staged", staged_bytes, 'c', 1, &e);
   lc_collection_close(col);
   col = get(target, "events", 1, &e);
   (void)append(col, "old-events", 24, 'o', &e);
@@ -811,7 +820,7 @@ int main(int argc, char **argv) {
   origin_reader = NULL;
   lc_client_close(source);
   col = get(peer, "events", 0, &e);
-  verify_document(col, first.position, 455401, 'b', &e);
+  verify_document(col, second.position, staged_bytes, 'c', &e);
   lc_collection_close(col);
   lc_client_close(peer);
   held = claim(target, "restored-owner", &e);
@@ -823,7 +832,11 @@ int main(int argc, char **argv) {
   retry = append(col, "second", 455401, 'b', &e);
   REQUIRE(retry.duplicate && retry.position == second.position &&
           !strcmp(retry.etag, second.etag));
+  retry = append_using(col, "staged", staged_bytes, 'c', 1, &e);
+  REQUIRE(retry.duplicate && retry.position == staged.position &&
+          !strcmp(retry.etag, staged.etag));
   verify_document(col, first.position, 455401, 'b', &e);
+  verify_document(col, second.position, staged_bytes, 'c', &e);
   lc_collection_close(col);
   col = get(target, "survivor", 0, &e);
   REQUIRE(append(col, "keep", 41, 'p', &e).duplicate);

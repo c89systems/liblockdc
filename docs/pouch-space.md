@@ -76,9 +76,12 @@ Each revision batch has one checksum and one starting sequence. Its members
 retain typed ownership, extent checksums, and explicit lengths. The required
 root layout bits identify these encodings before journal replay.
 On encrypted roots an authenticated layout bit also selects sealed metadata.
-Root authentication precedes journal recovery. The journal, packed descriptor
+Root authentication precedes journal recovery, including when a live shared
+client adopts a new checkpoint. The journal, packed descriptor
 pages, external metadata values, and canonical record prefixes authenticate
 separately under metadata keys derived from the store key and root identity.
+Canonical streams in a sealed store require a sealed key and metadata prefix
+wherever the record carries logical metadata.
 Physical routing fields remain available to the allocator, and bodies retain
 their existing streaming codec. Collection backup and restore protect the
 private collection workspace with a memory-only key scope when either
