@@ -1,6 +1,6 @@
+#include "../support/lc_test_barrier.h"
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -28,6 +28,7 @@
 #include "lc_pouch_path.h"
 #include "lc_pouch_query_index.h"
 #include "lc_pouch_record.h"
+#include "lc_pouch_storage.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -3926,7 +3927,7 @@ static void append_state_decision_record_with_index(
     lc_pouch_generation index_seq, int include_index_trailer) {
   lc_pouch_record_header record_header;
   unsigned char header[32];
-  unsigned char meta[19 + 128 + 12];
+  unsigned char meta[19 + 128 + 20];
   FILE *fp;
   size_t key_len;
   size_t etag_len;
@@ -3942,7 +3943,7 @@ static void append_state_decision_record_with_index(
     assert_string_equal(decision, "discarded");
     decision_code = 2U;
   }
-  meta_len = 19U + etag_len + (include_index_trailer ? 12U : 0U);
+  meta_len = 19U + etag_len + (include_index_trailer ? 20U : 0U);
   memset(&record_header, 0, sizeof(record_header));
   memset(header, 0, sizeof(header));
   memset(meta, 0, sizeof(meta));
@@ -3958,8 +3959,8 @@ static void append_state_decision_record_with_index(
   meta[18] = decision_code;
   memcpy(meta + 19, etag, etag_len);
   if (include_index_trailer) {
-    pouch_test_put32(meta + 19U + etag_len, 0x4c435349UL);
-    pouch_test_put64(meta + 23U + etag_len, (uint64_t)index_seq);
+    pouch_test_put32(meta + 27U + etag_len, 0x4c435349UL);
+    pouch_test_put64(meta + 31U + etag_len, (uint64_t)index_seq);
   }
   fp = fopen(path, "ab");
   assert_non_null(fp);
@@ -4743,12 +4744,12 @@ static void assert_query_index_manifest_current_segment(
   char segment_id[64];
   unsigned long base_index_seq;
   unsigned long index_seq;
-  unsigned long row_count;
+  unsigned long row_count = 0UL;
   unsigned long row_hash;
   unsigned long delete_count;
   unsigned long delete_hash;
-  unsigned long term_index_complete;
-  unsigned long presence_index_complete;
+  unsigned long term_index_complete = 0UL;
+  unsigned long presence_index_complete = 0UL;
   int found;
   int written;
 
@@ -5399,6 +5400,13 @@ test_marker_refresh_uses_directory_fast_path_and_force(void **state) {
   make_peer_marker_path(root, "default", "writer-000000000009.marker",
                         peer_path, sizeof(peer_path));
   write_text_file(peer_path, "writer_pid=9\nsequence=1\n");
+  /* Give the directory a distinct seconds-resolution timestamp even when
+   * the filesystem leaves its directory size unchanged across creations. */
+  char *markers = lc_pouch_path_join(NULL, namespace_path, "markers");
+  struct timespec updated[] = {{0, UTIME_OMIT}, {before_dir.mtime + 1, 0}};
+  assert_non_null(markers);
+  assert_int_equal(utimensat(AT_FDCWD, markers, updated, 0), 0);
+  lc_free_with_allocator(NULL, markers);
   rc = lc_pouch_namespace_marker_directory_snapshot_read(NULL, namespace_path,
                                                          &after_dir, &error);
   assert_int_equal(rc, LC_OK);
@@ -6270,7 +6278,7 @@ static void test_pouch_disk_runtime_controls(void **state) {
                                     pouch_write_queue_notification, &write),
                      0);
     assert_int_equal(
-        lc_pouch_queue_watch_wait(writer, "default", "jobs", 1000U), 1);
+        lc_pouch_queue_watch_wait(writer, "default", "jobs", 0, 1000U), 1);
     assert_int_equal(pthread_join(writer_thread, NULL), 0);
     assert_int_equal(write.rc, LC_OK);
     lc_free_with_allocator(NULL, notify_path);
@@ -6854,6 +6862,136 @@ static void *pouch_doc_table_cache_rows_query(void *context) {
       overlap->pouch, "default", pouch_doc_table_cache_capture_row, overlap,
       &overlap->index_seq, &overlap->query_error);
   return NULL;
+}
+
+typedef struct pouch_generation_cache_query {
+  lc_pouch *pouch;
+  const char *ns;
+  size_t iterations, rows;
+  int rc;
+} pouch_generation_cache_query;
+
+static int
+pouch_generation_cache_count_key(const lc_pouch_query_index_key_view *key,
+                                 void *context, lc_error *error) {
+  size_t *rows = context;
+  (void)error;
+  if (strcmp(key->key, "doc/initial"))
+    return LC_ERR_INVALID;
+  ++*rows;
+  return LC_OK;
+}
+
+static void *pouch_generation_cache_query_run(void *context) {
+  pouch_generation_cache_query *query = context;
+  lc_error error;
+  lc_pouch_generation sequence;
+  size_t i;
+  lc_error_init(&error);
+  query->rc = LC_OK;
+  for (i = 0U; i < query->iterations && query->rc == LC_OK; ++i) {
+    sequence = 0;
+    query->rows = 0;
+    query->rc = lc_pouch_query_index_visit_exists(
+        query->pouch, query->ns, "/kind", pouch_generation_cache_count_key,
+        &query->rows, &sequence, &error);
+    if (query->rc == LC_OK && (query->rows != 1U || !sequence))
+      query->rc = LC_ERR_INVALID;
+  }
+  lc_error_cleanup(&error);
+  return NULL;
+}
+
+static int pouch_generation_cache_hold_first(void *context, lc_error *error) {
+  pouch_doc_table_cache_borrow_overlap *overlap = context;
+  (void)error;
+  pthread_mutex_lock(&overlap->mutex);
+  if (!overlap->borrowed) {
+    overlap->borrowed = 1;
+    pthread_cond_broadcast(&overlap->cond);
+    while (!overlap->release_borrow)
+      pthread_cond_wait(&overlap->cond, &overlap->mutex);
+  }
+  pthread_mutex_unlock(&overlap->mutex);
+  return LC_OK;
+}
+
+static void
+test_query_generation_cache_survives_parallel_eviction(void **state) {
+  const char *names[] = {"default", "peer-a", "peer-b", "peer-c"};
+  pouch_generation_cache_query queries[4];
+  pouch_doc_table_cache_borrow_overlap overlap;
+  lc_pouch_query_index_flush_result flushed;
+  pthread_t threads[4];
+  lc_pouch_generation sequence;
+  lc_pouch *pouch = NULL;
+  lc_error error;
+  char root[512];
+  size_t i;
+  (void)state;
+  lc_error_init(&error);
+  memset(&overlap, 0, sizeof(overlap));
+  memset(&flushed, 0, sizeof(flushed));
+  memset(queries, 0, sizeof(queries));
+  make_root("query-generation-cache-eviction", root, sizeof(root));
+  cleanup_root(root);
+  assert_int_equal(lc_pouch_open(root, NULL, NULL, &pouch, &error), LC_OK);
+  for (i = 0U; i < 4U; ++i) {
+    pouch_write_json_state(pouch, names[i], "doc/initial", "{\"kind\":\"old\"}",
+                           NULL, &error);
+    sequence = 0;
+    assert_int_equal(
+        lc_pouch_state_index_seq(pouch, names[i], &sequence, &error), LC_OK);
+    assert_int_equal(
+        lc_pouch_query_index_flush(pouch, names[i], sequence, &flushed, &error),
+        LC_OK);
+    queries[i].pouch = pouch;
+    queries[i].ns = names[i];
+    queries[i].iterations = 1U;
+  }
+  lc_pouch_test_generation_cache_capacity = 2U;
+  assert_int_equal(pthread_mutex_init(&overlap.mutex, NULL), 0);
+  assert_int_equal(pthread_cond_init(&overlap.cond, NULL), 0);
+  lc_pouch_test_after_generation_cache_borrow_context = &overlap;
+  lc_pouch_test_after_generation_cache_borrow_hook =
+      pouch_generation_cache_hold_first;
+  assert_int_equal(pthread_create(&threads[0], NULL,
+                                  pouch_generation_cache_query_run,
+                                  &queries[0]),
+                   0);
+  assert_true(pouch_doc_table_cache_borrow_wait(&overlap));
+  /* Peer lookups exceed capacity and finish while the first query retains
+   * its generation. Its posting bytes must survive until that query resumes. */
+  for (i = 1U; i < 4U; ++i) {
+    pouch_generation_cache_query_run(&queries[i]);
+    assert_int_equal(queries[i].rc, LC_OK);
+  }
+  pthread_mutex_lock(&overlap.mutex);
+  overlap.release_borrow = 1;
+  pthread_cond_broadcast(&overlap.cond);
+  pthread_mutex_unlock(&overlap.mutex);
+  assert_int_equal(pthread_join(threads[0], NULL), 0);
+  assert_int_equal(queries[0].rc, LC_OK);
+  lc_pouch_test_after_generation_cache_borrow_hook = NULL;
+  lc_pouch_test_after_generation_cache_borrow_context = NULL;
+  /* Concurrent cold misses, resident promotions and evictions share a root. */
+  for (i = 0U; i < 4U; ++i) {
+    queries[i].iterations = 32U;
+    assert_int_equal(pthread_create(&threads[i], NULL,
+                                    pouch_generation_cache_query_run,
+                                    &queries[i]),
+                     0);
+  }
+  for (i = 0U; i < 4U; ++i) {
+    assert_int_equal(pthread_join(threads[i], NULL), 0);
+    assert_int_equal(queries[i].rc, LC_OK);
+  }
+  lc_pouch_test_generation_cache_capacity = 0U;
+  assert_int_equal(pthread_cond_destroy(&overlap.cond), 0);
+  assert_int_equal(pthread_mutex_destroy(&overlap.mutex), 0);
+  lc_pouch_close(pouch);
+  cleanup_root(root);
+  lc_error_cleanup(&error);
 }
 
 static void
@@ -7731,7 +7869,7 @@ static void test_pouch_typed_settings_override_endpoint_options(void **state) {
   config.endpoint_count = 1U;
   config.pouch_settings = &settings;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   handle = (lc_client_handle *)client;
   rc = lc_pouch_status_read(handle->pouch, &status, &error);
@@ -7776,7 +7914,7 @@ test_pouch_typed_settings_validate_backend_and_values(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.pouch_settings = &settings;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_null(client);
   assert_string_equal(error.message,
@@ -7787,7 +7925,7 @@ test_pouch_typed_settings_validate_backend_and_values(void **state) {
   settings.set_mask = LC_POUCH_SETTING_QUERY_INDEXING;
   settings.query_indexing_enabled = 2;
   endpoints[0] = "pouch:///tmp/liblockdc-invalid-pouch-settings";
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_null(client);
   assert_string_equal(error.message,
@@ -7796,7 +7934,7 @@ test_pouch_typed_settings_validate_backend_and_values(void **state) {
   lc_error_init(&error);
 
   settings.set_mask = UINT64_C(1) << 63;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_null(client);
   assert_string_equal(error.message,
@@ -7841,7 +7979,7 @@ static void test_pouch_typed_settings_override_crypto_options(void **state) {
   config.endpoint_count = 1U;
   config.pouch_settings = &settings;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   handle = (lc_client_handle *)client;
   rc = lc_pouch_status_read(handle->pouch, &status, &error);
@@ -7891,7 +8029,7 @@ test_pouch_typed_settings_override_crypto_file_generation(void **state) {
   config.endpoint_count = 1U;
   config.pouch_settings = &settings;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_TRANSPORT);
   assert_null(client);
   assert_int_equal(access(key_path, F_OK), -1);
@@ -9212,7 +9350,7 @@ static int pouch_shared_process_open_client(const char *root, lc_client **out,
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, out, error);
+  rc = lc_pouch_legacy_client_open(&config, out, error);
   return rc;
 }
 
@@ -10287,7 +10425,7 @@ static void open_pouch_client(const char *root, lc_client **out,
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, out, error);
+  rc = lc_pouch_legacy_client_open(&config, out, error);
   assert_int_equal(rc, LC_OK);
   assert_non_null(*out);
 }
@@ -10313,7 +10451,7 @@ static void open_pouch_client_endpoint(const char *endpoint, lc_client **out,
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, out, error);
+  rc = lc_pouch_legacy_client_open(&config, out, error);
   assert_int_equal(rc, LC_OK);
   assert_non_null(*out);
 }
@@ -13657,7 +13795,7 @@ static void test_open_creates_segmented_root_layout(void **state) {
   assert_int_equal(rc, LC_OK);
   assert_string_equal(status.root_path, root);
   assert_string_equal(status.layout_name, "pouch-segmented");
-  assert_int_equal(status.layout_version, 1UL);
+  assert_int_equal(status.layout_version, 2UL);
   assert_int_equal(status.segment_target_bytes, 4096UL);
   assert_int_equal(status.compaction_min_segment_count, 2UL);
   assert_int_equal(status.compaction_min_reclaimable_bytes,
@@ -14023,7 +14161,7 @@ test_pouch_endpoint_opens_new_backend_without_http_engine(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   assert_non_null(client);
   assert_int_equal(((lc_client_handle *)client)->disable_mtls, 1);
@@ -14118,14 +14256,14 @@ static void test_pouch_endpoint_build_and_option_presence(void **state) {
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   lc_client_close(client);
   client = NULL;
   assert_true(snprintf(invalid_endpoint, sizeof(invalid_endpoint),
                        "pouch://%s?pouch_single_writer=false", root) > 0);
   endpoints[0] = invalid_endpoint;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_string_equal(error.message, "unsupported pouch endpoint query option");
   lc_error_cleanup(&error);
@@ -14171,7 +14309,7 @@ test_pouch_endpoint_option_presence_selects_crypto_default(void **state) {
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   lc_client_close(client);
   client = NULL;
@@ -14187,7 +14325,7 @@ test_pouch_endpoint_option_presence_selects_crypto_default(void **state) {
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   lc_client_close(client);
   client = NULL;
@@ -14204,7 +14342,7 @@ test_pouch_endpoint_option_presence_selects_crypto_default(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.pouch_crypto_key = crypto_key;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   lc_client_close(client);
 
@@ -14236,7 +14374,7 @@ static void test_pouch_endpoint_rejects_unix_socket_mix(void **state) {
   config.endpoint_count = 1U;
   config.unix_socket_path = "/tmp/lockd.sock";
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_null(client);
   assert_string_equal(error.message,
@@ -14849,7 +14987,7 @@ test_pouch_crypto_endpoint_key_is_not_retained_in_endpoint_copy(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   assert_non_null(client);
   handle = (lc_client_handle *)client;
@@ -16118,20 +16256,27 @@ test_state_stream_failure_keeps_published_projection_and_replay(void **state) {
   lc_source_close(body);
   body = NULL;
 
-  failing.bytes = (const unsigned char *)"unpublished";
-  failing.length = strlen((const char *)failing.bytes);
-  rc = lc_source_from_callbacks(pouch_failing_source_read, NULL, NULL, &failing,
-                                &body, &error);
-  assert_int_equal(rc, LC_OK);
-  rc = lc_pouch_state_write(pouch, "default", "state/current", body, NULL,
-                            &failed, &error);
-  assert_int_equal(rc, LC_ERR_TRANSPORT);
-  assert_true(failing.failed);
-  assert_string_equal(error.message, "pouch test source failed");
-  lc_source_close(body);
-  body = NULL;
-  lc_error_cleanup(&error);
-  lc_error_init(&error);
+  for (int diagnostics = 0; diagnostics < 2; ++diagnostics) {
+    failing.bytes = (const unsigned char *)"unpublished";
+    failing.length = strlen((const char *)failing.bytes);
+    failing.offset = 0;
+    failing.failed = 0;
+    rc = lc_source_from_callbacks(pouch_failing_source_read, NULL, NULL,
+                                  &failing, &body, &error);
+    assert_int_equal(rc, LC_OK);
+    rc = lc_pouch_state_write(pouch, "default", "state/current", body, NULL,
+                              &failed, diagnostics ? &error : NULL);
+    assert_int_equal(rc, LC_ERR_TRANSPORT);
+    assert_true(failing.failed);
+    assert_int_equal(failed.version, 0);
+    assert_null(failed.etag);
+    if (diagnostics)
+      assert_string_equal(error.message, "pouch test source failed");
+    lc_source_close(body);
+    body = NULL;
+    lc_error_cleanup(&error);
+    lc_error_init(&error);
+  }
 
   rc = lc_pouch_state_read(pouch, "default", "state/current", &read_result,
                            &error);
@@ -20258,6 +20403,189 @@ static void test_clean_reopen_recovers_live_staged_decision(void **state) {
   lc_error_cleanup(&error);
 }
 
+static int pouch_recovered_stage_prepare(
+    const lc_pouch_state_metadata_view *committed,
+    const lc_pouch_state_metadata_view *staged,
+    const lc_pouch_state_metadata_view *lease, void *context,
+    lc_pouch_state_write_options *options, int *apply, lc_error *error) {
+  int *calls = context;
+  (void)options;
+  (void)error;
+  ++*calls;
+  assert_true(committed->found && committed->version == 99UL);
+  assert_true(lease->found);
+  assert_false(staged->found);
+  *apply = 0;
+  return LC_OK;
+}
+
+static void pouch_recreated_stage_recovery(int scenario) {
+  lc_error error;
+  char *crypto_key = NULL;
+  int crypto, sync, shared;
+
+  lc_error_init(&error);
+  assert_int_equal(lc_pouch_crypto_generate_key_string(&crypto_key, &error),
+                   LC_OK);
+  for (crypto = 0; crypto < 4; ++crypto)
+    for (sync = 0; sync < 2; ++sync)
+      for (shared = 0; shared < 2; ++shared) {
+        lc_pouch *pouch = NULL;
+        lc_source *source = NULL;
+        lc_pouch_open_options open_options;
+        lc_pouch_state_write_options options;
+        lc_pouch_state_write_result staged, result;
+        lc_pouch_state_read_result read_result;
+        lc_pouch_generation index, query, observed;
+        char root[512], segment_path[1024], body[64];
+        const char *key = "state/recover";
+        const char *staged_key = "state/recover/.staging/attempt";
+        int calls = 0, reopened;
+
+        memset(&open_options, 0, sizeof(open_options));
+        memset(&options, 0, sizeof(options));
+        memset(&staged, 0, sizeof(staged));
+        memset(&result, 0, sizeof(result));
+        memset(&read_result, 0, sizeof(read_result));
+        open_options.query_indexing_enabled_set = 1;
+        open_options.background_compaction_enabled_set = 1;
+        open_options.single_writer_set = 1;
+        open_options.single_writer = !shared;
+        open_options.durable_sync = sync;
+        open_options.crypto_key = crypto & 1 ? crypto_key : NULL;
+        open_options.compression = crypto & 2 ? "zlib" : "none";
+        open_options.segment_target_bytes = 8UL * 1024UL * 1024UL;
+        make_root("state-stage-recreation", root, sizeof(root));
+        cleanup_root(root);
+        assert_int_equal(
+            lc_pouch_open(root, NULL, &open_options, &pouch, &error), LC_OK);
+        options.has_logical_version = 1;
+        options.logical_version = 99UL;
+        options.has_retention = 1;
+        options.retention = -3600;
+        assert_int_equal(lc_source_from_memory("old", 3U, &source, &error),
+                         LC_OK);
+        assert_int_equal(lc_pouch_state_stage_write(pouch, "team/alpha", key,
+                                                    "attempt", source, &options,
+                                                    &result, &error),
+                         LC_OK);
+        lc_source_close(source);
+        source = NULL;
+        lc_pouch_state_write_result_cleanup(NULL, &result);
+        assert_int_equal(lc_pouch_state_commit_staged(pouch, "team/alpha", key,
+                                                      "attempt", &result,
+                                                      &error),
+                         LC_OK);
+        assert_int_equal(result.version, 99UL);
+        lc_pouch_state_write_result_cleanup(NULL, &result);
+        /* This stage is a new key lifetime, with an earlier public generation
+         * than the historical decision it follows. */
+        options.logical_version = 1UL;
+        assert_int_equal(lc_source_from_memory("new", 3U, &source, &error),
+                         LC_OK);
+        assert_int_equal(lc_pouch_state_stage_write(pouch, "team/alpha", key,
+                                                    "attempt", source, &options,
+                                                    &staged, &error),
+                         LC_OK);
+        lc_source_close(source);
+        source = NULL;
+        assert_int_equal(lc_source_from_memory("pending", 7U, &source, &error),
+                         LC_OK);
+        assert_int_equal(lc_pouch_state_stage_write(pouch, "team/alpha", key,
+                                                    "pending", source, &options,
+                                                    &result, &error),
+                         LC_OK);
+        lc_source_close(source);
+        source = NULL;
+        index = result.index_seq;
+        lc_pouch_state_write_result_cleanup(NULL, &result);
+        assert_int_equal(
+            lc_pouch_state_query_index_seq(pouch, "team/alpha", &query, &error),
+            LC_OK);
+        lc_pouch_close(pouch);
+        pouch = NULL;
+        if (scenario) {
+          /* The new generation-2 decision must supersede the historical
+           * generation-100 decision. Its tombstone has not been written. */
+          pouch_state_segment_path(root, "team/alpha", 1UL, segment_path,
+                                   sizeof(segment_path));
+          append_state_decision_record(segment_path, staged_key, staged.etag,
+                                       "discarded", 2UL, index + 1UL);
+        }
+        assert_int_equal(
+            lc_pouch_open(root, NULL, &open_options, &pouch, &error), LC_OK);
+        for (reopened = 0; reopened < 2; ++reopened) {
+          if (reopened)
+            assert_int_equal(
+                lc_pouch_open(root, NULL, &open_options, &pouch, &error),
+                LC_OK);
+          if (scenario == 2 && !reopened) {
+            assert_int_equal(lc_pouch_state_stage_metadata_prepared(
+                                 pouch, "team/alpha", key, "attempt", key,
+                                 &options, pouch_recovered_stage_prepare,
+                                 &calls, &result, &error),
+                             LC_OK);
+            assert_int_equal(calls, 1);
+            assert_null(result.etag);
+            lc_pouch_state_write_result_cleanup(NULL, &result);
+          }
+          assert_int_equal(lc_pouch_state_read(pouch, "team/alpha", staged_key,
+                                               &read_result, &error),
+                           LC_OK);
+          assert_int_equal(read_result.found, !scenario);
+          if (!scenario) {
+            assert_int_equal(read_result.version, 1UL);
+            assert_int_equal(read_result.retention, -3600);
+            read_source_to_string(read_result.body, body, sizeof(body));
+            assert_string_equal(body, "new");
+          }
+          lc_pouch_state_read_result_cleanup(NULL, &read_result);
+          assert_int_equal(lc_pouch_state_read(pouch, "team/alpha", key,
+                                               &read_result, &error),
+                           LC_OK);
+          assert_int_equal(read_result.version, 99UL);
+          read_source_to_string(read_result.body, body, sizeof(body));
+          assert_string_equal(body, "old");
+          lc_pouch_state_read_result_cleanup(NULL, &read_result);
+          assert_int_equal(lc_pouch_state_read(pouch, "team/alpha",
+                                               "state/recover/.staging/pending",
+                                               &read_result, &error),
+                           LC_OK);
+          assert_true(read_result.found);
+          read_source_to_string(read_result.body, body, sizeof(body));
+          assert_string_equal(body, "pending");
+          lc_pouch_state_read_result_cleanup(NULL, &read_result);
+          assert_int_equal(lc_pouch_state_query_index_seq(pouch, "team/alpha",
+                                                          &observed, &error),
+                           LC_OK);
+          assert_int_equal(observed, query);
+          assert_int_equal(
+              lc_pouch_state_index_seq(pouch, "team/alpha", &observed, &error),
+              LC_OK);
+          assert_int_equal(observed, index + (scenario ? 2UL : 0UL));
+          lc_pouch_close(pouch);
+          pouch = NULL;
+        }
+        lc_pouch_state_write_result_cleanup(NULL, &staged);
+        cleanup_root(root);
+      }
+  lc_pouch_crypto_key_string_free(crypto_key);
+  lc_error_cleanup(&error);
+}
+
+static void test_staged_recovery_preserves_recreated_attempt(void **state) {
+  (void)state;
+  pouch_recreated_stage_recovery(0);
+}
+static void test_staged_recovery_uses_newest_decision_index(void **state) {
+  (void)state;
+  pouch_recreated_stage_recovery(1);
+}
+static void test_prepared_staging_recovers_before_callback(void **state) {
+  (void)state;
+  pouch_recreated_stage_recovery(2);
+}
+
 static void test_client_update_get_load_roundtrips_state(void **state) {
   lc_client *client;
   lc_client *reader;
@@ -21892,7 +22220,7 @@ static void test_pouch_compression_public_config_is_retained(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.pouch_compression = "zlib";
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
   handle = (lc_client_handle *)client;
   assert_string_equal(handle->pouch_compression, "zlib");
@@ -22433,7 +22761,7 @@ static void test_pouch_crypto_mode_is_root_invariant(void **state) {
 
   written = snprintf(manifest_path, sizeof(manifest_path), "%s/manifest", root);
   assert_true(written > 0 && (size_t)written < sizeof(manifest_path));
-  write_text_file(manifest_path, "layout=pouch-segmented\nversion=1\n");
+  write_text_file(manifest_path, "layout=pouch-segmented\nversion=2\n");
 
   rc = lc_pouch_open(root, NULL, NULL, &pouch, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
@@ -22457,7 +22785,7 @@ static void test_pouch_crypto_mode_is_root_invariant(void **state) {
   assert_int_equal(mkdir(root, 0700), 0);
   written = snprintf(manifest_path, sizeof(manifest_path), "%s/manifest", root);
   assert_true(written > 0 && (size_t)written < sizeof(manifest_path));
-  write_text_file(manifest_path, "layout=pouch-segmented\nversion=1\n");
+  write_text_file(manifest_path, "layout=pouch-segmented\nversion=2\n");
 
   rc = lc_pouch_open(root, NULL, &options, &pouch, &error);
   assert_int_equal(rc, LC_OK);
@@ -22836,7 +23164,7 @@ static void test_pouch_crypto_public_config_false_overrides_endpoint_generation(
   config.pouch_crypto_generate_key_file = 0;
   config.pouch_crypto_generate_key_file_set = 1;
 
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_ERR_TRANSPORT);
   assert_null(client);
   assert_int_equal(access(key_path, F_OK), -1);
@@ -22988,7 +23316,7 @@ static void test_pouch_crypto_rejects_wrong_key(void **state) {
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, &reader, &error);
+  rc = lc_pouch_legacy_client_open(&config, &reader, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
   assert_null(reader);
   assert_string_equal(
@@ -24017,8 +24345,10 @@ test_client_queue_mutations_touch_notification_marker(void **state) {
   char root[512];
   char endpoint[560];
   char marker_path[1024];
+#ifdef __linux__
   uint64_t enqueue_sequence;
   uint64_t dequeue_sequence;
+#endif
   int rc;
 
   (void)state;
@@ -24047,9 +24377,14 @@ test_client_queue_mutations_touch_notification_marker(void **state) {
 
   make_queue_notify_path(root, "team/notify", "jobs-main", marker_path,
                          sizeof(marker_path));
+#ifdef __linux__
   assert_file_contains(marker_path, "queue=jobs-main");
   enqueue_sequence = read_marker_sequence(marker_path, NULL);
   assert_true(enqueue_sequence > (uint64_t)0U);
+#else
+  assert_int_equal(access(marker_path, F_OK), -1);
+  assert_int_equal(errno, ENOENT);
+#endif
 
   dequeue_req.ns = "team/notify";
   dequeue_req.queue = "jobs-main";
@@ -24058,8 +24393,13 @@ test_client_queue_mutations_touch_notification_marker(void **state) {
   rc = client->dequeue(client, &dequeue_req, &message, &error);
   assert_int_equal(rc, LC_OK);
   assert_non_null(message);
+#ifdef __linux__
   dequeue_sequence = read_marker_sequence(marker_path, NULL);
   assert_true(dequeue_sequence > enqueue_sequence);
+#else
+  assert_int_equal(access(marker_path, F_OK), -1);
+  assert_int_equal(errno, ENOENT);
+#endif
 
   message->close(message);
   lc_enqueue_res_cleanup(&enqueue_res);
@@ -24524,7 +24864,7 @@ test_client_queue_dequeue_with_state_rolls_back_partial_delivery(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.allocator = allocator;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
 
   enqueue_req.queue = "jobs";
@@ -25578,7 +25918,7 @@ static int pouch_watch_commit_txn_ack_child(const char *root, const char *queue,
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   if (rc == LC_OK) {
     rc = pouch_watch_commit_txn_ack_with_client(client, queue, txn_id, &error);
   }
@@ -26999,7 +27339,7 @@ static void test_acquire_allocation_failure_rolls_back_claim(void **state) {
   config.allocator = allocator;
   client = NULL;
   lease = NULL;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
 
   acquire_req.key = key;
@@ -28002,7 +28342,7 @@ static void test_release_closes_state_bound_lease(void **state) {
   config.allocator = allocator;
   client = NULL;
   lease = NULL;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
 
   acquire_req.key = key;
@@ -30445,6 +30785,7 @@ static void test_query_keys_scan_uses_liblql_and_query_hidden(void **state) {
   pouch_query_key_capture first_page;
   pouch_query_key_capture second_page;
   pouch_query_key_capture lql_page;
+  pouch_query_key_capture keys_page;
   pouch_query_key_capture conflict_page;
   lc_pouch_state_write_options options;
   lc_pouch_state_write_result write_result;
@@ -30464,6 +30805,7 @@ static void test_query_keys_scan_uses_liblql_and_query_hidden(void **state) {
   memset(&first_page, 0, sizeof(first_page));
   memset(&second_page, 0, sizeof(second_page));
   memset(&lql_page, 0, sizeof(lql_page));
+  memset(&keys_page, 0, sizeof(keys_page));
   memset(&conflict_page, 0, sizeof(conflict_page));
   memset(&options, 0, sizeof(options));
   memset(&write_result, 0, sizeof(write_result));
@@ -30608,6 +30950,32 @@ static void test_query_keys_scan_uses_liblql_and_query_hidden(void **state) {
   assert_true(pouch_query_capture_has(&lql_page, "doc/b"));
   assert_false(pouch_query_capture_has(&lql_page, "doc/hidden"));
   assert_false(pouch_query_capture_has(&lql_page, "doc/staged"));
+  lc_query_res_cleanup(&query_res);
+
+  lc_query_req_init(&query_req);
+  query_req.ns = "docs/query";
+  query_req.engine = "scan";
+  query_req.limit = 2L;
+  rc = client->query_keys(client, &query_req, &handler, &keys_page, &query_res,
+                          &error);
+  assert_int_equal(rc, LC_OK);
+  assert_int_equal(keys_page.count, 2U);
+  assert_string_equal(keys_page.keys[0], "doc/0");
+  assert_string_equal(keys_page.keys[1], "doc/a");
+  assert_non_null(query_res.cursor);
+  assert_string_equal(query_res.cursor, "doc/a");
+  snprintf(cursor, sizeof(cursor), "%s", query_res.cursor);
+  lc_query_res_cleanup(&query_res);
+
+  memset(&keys_page, 0, sizeof(keys_page));
+  query_req.cursor = cursor;
+  rc = client->query_keys(client, &query_req, &handler, &keys_page, &query_res,
+                          &error);
+  assert_int_equal(rc, LC_OK);
+  assert_int_equal(keys_page.count, 2U);
+  assert_string_equal(keys_page.keys[0], "doc/b");
+  assert_string_equal(keys_page.keys[1], "doc/c");
+  assert_null(query_res.cursor);
   lc_query_res_cleanup(&query_res);
 
   lc_query_req_init(&query_req);
@@ -33572,7 +33940,7 @@ test_query_scan_body_cache_warms_only_full_consumption(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.allocator = allocator;
-  rc = lc_client_open(&config, &client, &error);
+  rc = lc_pouch_legacy_client_open(&config, &client, &error);
   assert_int_equal(rc, LC_OK);
 
   /* A scan with a discard sink decides at /status and must not allocate a
@@ -37286,6 +37654,9 @@ int main(int argc, char **argv) {
       cmocka_unit_test(test_staged_state_writes_durable_decision_records),
       cmocka_unit_test(test_state_replay_preserves_all_binary_record_families),
       cmocka_unit_test(test_clean_reopen_recovers_live_staged_decision),
+      cmocka_unit_test(test_staged_recovery_preserves_recreated_attempt),
+      cmocka_unit_test(test_staged_recovery_uses_newest_decision_index),
+      cmocka_unit_test(test_prepared_staging_recovers_before_callback),
       cmocka_unit_test(test_client_update_get_load_roundtrips_state),
       cmocka_unit_test(test_exclusive_indexer_publishes_at_document_threshold),
       cmocka_unit_test(
@@ -37437,6 +37808,7 @@ int main(int argc, char **argv) {
       cmocka_unit_test(
           test_parallel_state_writes_keep_query_projection_consistent),
       cmocka_unit_test(test_query_doc_table_cache_borrow_survives_publication),
+      cmocka_unit_test(test_query_generation_cache_survives_parallel_eviction),
       cmocka_unit_test(
           test_query_doc_table_cache_rows_survive_concurrent_eviction),
       cmocka_unit_test(

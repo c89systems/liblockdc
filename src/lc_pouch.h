@@ -78,6 +78,7 @@ typedef struct lc_pouch_open_options {
    * none/zlib requests offline conversion when it differs; active writers
    * prevent conversion and the open adopts the stored mode. */
   const char *compression;
+  int disable_migration;
   pslog_logger *logger;
   /**
    * Wait for a durable root-scoped fsync group commit at each public mutation.
@@ -160,6 +161,8 @@ typedef struct lc_pouch_maintenance_options {
   /** Explicit namespace age sweep using the last update time. This is distinct
    * from per-object expiry and is never enabled automatically. */
   lc_pouch_unix_seconds retention_updated_before_unix;
+  /** Set by the worker for storage-specific background selection. */
+  int background;
 } lc_pouch_maintenance_options;
 
 typedef struct lc_pouch_maintenance_result {
@@ -247,6 +250,15 @@ typedef struct lc_pouch_state_write_options {
    * Public content types remain ordinary content types unless this field is
    * set by the delete path. */
   int staged_delete_marker;
+  /* Validated maintenance completion can spend protected capacity for metadata
+   * or a bounded already-materialized control body and its checkpoint plan.
+   * This grants neither mutation nor durability authority. Ordinary mutations
+   * leave this clear; arbitrary application producers keep streaming admission.
+   */
+  int maintenance_completion;
+  /* Plaintext size of a repeatable internal control stream. The native
+   * appender reserves a codec bound while the source remains streamed. */
+  uint64_t maintenance_stream_bytes;
 } lc_pouch_state_write_options;
 
 typedef struct lc_pouch_state_write_result {
@@ -347,6 +359,9 @@ typedef int (*lc_pouch_state_read_many_fn)(
 int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
                   const lc_pouch_open_options *options, lc_pouch **out,
                   lc_error *error);
+int lc_pouch_open_managed(const char *root_path, const lc_allocator *allocator,
+                          const lc_pouch_open_options *options, lc_pouch **out,
+                          lc_error *error);
 void lc_pouch_close(lc_pouch *pouch);
 /**
  * Stops Pouch-owned worker loops, closes resident descriptor and derived-cache
@@ -452,6 +467,13 @@ int lc_pouch_state_visit_prefix(lc_pouch *pouch, const char *ns,
                                 const char *prefix,
                                 lc_pouch_state_visit_fn visitor, void *context,
                                 lc_error *error);
+/* Caller holds namespace mutation authority. Copy at most limit live payload
+ * keys into the caller's array, in lexical order after the cursor. No body or
+ * metadata field is copied. Output keys use pouch's allocator. */
+#define LC_POUCH_STATE_KEY_WINDOW 16U
+int lc_pouch_state_payload_keys_locked(lc_pouch *, const char *, const char *,
+                                       const char *, char **, size_t, size_t *,
+                                       lc_error *);
 int lc_pouch_state_index_seq(lc_pouch *pouch, const char *ns,
                              lc_pouch_generation *out, lc_error *error);
 /* Returns the durable sequence that can change indexed query candidates.

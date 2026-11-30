@@ -24,8 +24,8 @@ This cutover splits those roles:
 
 The dispatcher cutover shipped in ABI generation 4 after ABI 3. The terminal
 retention configuration and statistics introduced ABI generation 5, followed
-by per-object state retention in ABI 6. Current collection layouts use ABI 9;
-see [ABI compatibility](c-api.md#abi-and-storage-compatibility). Future
+by per-object state retention in ABI 6. Atomic collection edits advanced to
+ABI 9. See [current ABI compatibility](c-api.md#abi-and-storage-compatibility). Future
 incompatible public C layout changes require a new ABI generation. There is no
 compatibility constructor and no legacy implicit-thread mode.
 
@@ -137,9 +137,12 @@ State is retained across retry, expiry recovery, and dead-letter replay. A
 stateful handoff persistently marks the envelope as having a possible
 checkpoint before the handler receives it. That fact survives every retry, so
 even a later ordinary `next()` claimant retires the exact sidecar on
-completion. A successful completion does not need the private job state for
-another delivery: durable terminal command results belong in the command
-receipt and compact completion evidence belongs in `lc_outbox_completion`.
+completion. On coordinated Pouch the durable claim records this possibility
+before opening the sidecar. An interrupted handoff can therefore leave the
+cleanup obligation even when no sidecar was created. A successful completion
+does not need the private job state for another delivery: durable terminal
+command results belong in the command receipt and compact completion evidence
+belongs in `lc_outbox_completion`.
 Completion first writes one fsynced private cleanup marker, then publishes the
 terminal parent, then removes the sidecar and its attachments while it still
 owns the parent claim. This also handles a valid handler-side `state:remove()`:
@@ -148,7 +151,16 @@ The parent decision is committed before that irreversible cleanup. Therefore a
 cleanup I/O failure cannot make a completed foreign effect redeliver without
 its checkpoint: completion remains successful, leaves the marker durable, and
 a later bounded stateful pull completes the exact cleanup. Failures before the
-parent decision remains durable leave the job retryable as usual.
+parent decision is durable leave the job retryable as usual.
+
+On the durable single-file backend, checkpoint cleanup and claim release share
+a durability barrier while the outbox namespace is held. Either change can
+survive an interrupted cleanup phase. The marker remains until the barrier
+succeeds, so recovery can still finish cleanup if any change was lost. This
+uses the same ordering principle as retaining SQLite's rollback journal until
+the writes it protects are durable. [SQLite atomic commit][sqlite-commit]
+
+[sqlite-commit]: https://www.sqlite.org/atomiccommit.html#flushing_changes_to_mass_storage
 
 The marker closes the power-loss gap between terminal publication and sidecar
 removal. Every later stateful pull checks at most one marker, loads only its

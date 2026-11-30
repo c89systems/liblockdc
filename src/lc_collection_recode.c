@@ -1,5 +1,7 @@
 #include "lc_collection_recode.h"
 #include "lc_collection_chunks.h"
+#include "lc_collection_record_recode.h"
+#include "lc_collection_unit_recode.h"
 #include "lc_pouch_path.h"
 #include "lc_pouch_record.h"
 
@@ -12,8 +14,6 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#define CR_CHUNK 65536U
-
 typedef struct cr_visit {
   lc_pouch_recode *work;
   const char *scope;
@@ -22,69 +22,19 @@ typedef struct cr_visit {
 typedef struct cr_output {
   lc_pouch_recode *work;
   lc_pouch_recode_file *file;
-  lc_pouch_crypto_reader *reader;
-  lc_pouch_crypto_writer *writer;
-  lc_collection_unit unit;
-  lc_source input;
-  lc_sink sink;
-  unsigned char *buffer;
-  lc_u64 first, current, parts, bytes, input_start, input_offset,
-      input_remaining;
-  unsigned long input_crc;
+  lc_collection_unit_recode *codec;
+  lc_u64 first, current, parts, bytes;
   unsigned int mode;
   int source_fd, fd, hold;
   char leaf[64];
 } cr_output;
 
-static lc_u64 cr_get(const unsigned char *p) {
-  lc_u64 n = 0;
-  size_t i;
-  for (i = 0; i < 8U; ++i)
-    n |= (lc_u64)p[i] << (8U * i);
-  return n;
-}
-static void cr_put(unsigned char *p, lc_u64 n) {
-  size_t i;
-  for (i = 0; i < 8U; ++i)
-    p[i] = (unsigned char)(n >> (8U * i));
-}
 static int cr_error(lc_error *e, const char *message) {
   return lc_collection_failure(e, LC_ERR_TRANSPORT, NULL, message);
 }
 static int cr_corrupt(lc_error *e, const char *message) {
   return lc_collection_failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
                                message);
-}
-static int cr_read(int fd, void *bytes, size_t count, lc_u64 offset,
-                   lc_error *e) {
-  unsigned char *p = bytes;
-  ssize_t n;
-  while (count) {
-    n = pread(fd, p, count, (off_t)offset);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return n < 0 ? cr_error(e, "failed to read collection conversion source")
-                   : cr_corrupt(e, "collection conversion source is truncated");
-    p += (size_t)n;
-    offset += (size_t)n;
-    count -= (size_t)n;
-  }
-  return LC_OK;
-}
-static int cr_write(int fd, const void *bytes, size_t count, lc_error *e) {
-  const unsigned char *p = bytes;
-  ssize_t n;
-  while (count) {
-    n = write(fd, p, count);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return cr_error(e, "failed to write converted collection part");
-    p += (size_t)n;
-    count -= (size_t)n;
-  }
-  return LC_OK;
 }
 static lc_pouch_recode_file *cr_file(lc_pouch_recode *work, const char *scope,
                                      lc_u64 segment, lc_error *e) {
@@ -173,9 +123,9 @@ static int cr_alias(lc_pouch_recode *work, lc_pouch_recode_file *file,
   if (rc == LC_OK && (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0))
     rc = cr_error(e, "failed to inspect collection conversion reference");
   if (rc == LC_OK)
-    rc = lc_pouch_collection_record_read(fd, record->payload_record_offset,
-                                         (lc_u64)st.st_size,
-                                         record->payload_container, &body, e);
+    rc = lc_pouch_collection_record_read(
+        lc_pouch_record_file_io(fd), record->payload_record_offset,
+        (lc_u64)st.st_size, record->payload_container, &body, e);
   if (rc == LC_OK)
     rc = lc_pouch_collection_record_check_body(record, &body, e);
   if (fd >= 0)
@@ -203,7 +153,8 @@ static int cr_scan(lc_pouch_recode *work, lc_pouch_recode_file *file,
   while (rc == LC_OK && at < limit) {
     if (limit - at < LC_POUCH_RECORD_HEADER_BYTES && file->active)
       break;
-    rc = lc_pouch_collection_record_read(fd, at, limit, file->leaf, &record, e);
+    rc = lc_pouch_collection_record_read(lc_pouch_record_file_io(fd), at, limit,
+                                         file->leaf, &record, e);
     if (rc == LC_ERR_PENDING && file->active) {
       lc_error_cleanup(e);
       lc_error_init(e);
@@ -214,9 +165,11 @@ static int cr_scan(lc_pouch_recode *work, lc_pouch_recode_file *file,
       break;
     if (collect) {
       if (record.kind == LC_POUCH_COLLECTION_STREAM) {
-        rc = lc_collection_chunks_open(&reader, &work->pouch->allocator,
-                                       work->pouch->crypto, file->collection_id,
-                                       file->scope, fd, &record, e);
+        rc = lc_collection_chunks_open(
+            &reader, &work->pouch->allocator, work->pouch->crypto,
+            file->collection_id,
+            lc_collection_chunks_file_access(&reader, file->scope),
+            lc_pouch_record_file_io(fd), &record, e);
         if (rc == LC_OK)
           rc = lc_collection_chunks_visit(&reader, cr_mark, &visit, e);
       } else if (record.metadata_only)
@@ -442,169 +395,65 @@ static int cr_place(cr_output *out, lc_u64 *offset, lc_error *e) {
   *offset = (lc_u64)end;
   return rc;
 }
-static size_t cr_input(lc_source *source, void *bytes, size_t capacity,
-                       lc_error *e) {
-  cr_output *out = source->impl;
-  size_t take =
-      out->input_remaining < capacity ? (size_t)out->input_remaining : capacity;
-  if (take &&
-      cr_read(out->source_fd, bytes, take, out->input_offset, e) != LC_OK)
-    return 0;
-  out->input_crc =
-      (unsigned long)crc32((uLong)out->input_crc, bytes, (uInt)take);
-  out->input_offset += take;
-  out->input_remaining -= take;
-  return take;
-}
-static int cr_input_reset(lc_source *source, lc_error *e) {
-  cr_output *out = source->impl;
-  (void)e;
-  out->input_offset = out->input_start;
-  out->input_remaining = out->unit.stored;
-  out->input_crc = (unsigned long)crc32(0L, Z_NULL, 0);
-  return LC_OK;
-}
-static int cr_encoded(lc_sink *sink, const void *bytes, size_t count,
-                      lc_error *e) {
-  cr_output *out = sink->impl;
-  return cr_write(out->fd, bytes, count, e) == LC_OK;
-}
 static int cr_unit(cr_output *out, const lc_pouch_recode_reference *ref,
                    lc_pouch_recode_offset *map, lc_error *e) {
-  lc_source *source = NULL;
-  lc_sink *sink;
-  lc_pouch_record_header header;
-  unsigned char prefix[LC_COLLECTION_UNIT_HEADER];
-  const char *descriptor = NULL;
-  lc_u64 plain, stored, decoded = 0;
-  unsigned long crc;
-  size_t got;
-  int rc = lc_collection_unit_read(out->source_fd, ref->offset, ref->bytes,
-                                   &out->unit, e);
-  if (rc != LC_OK)
-    return rc;
-  out->input_start = out->input_offset =
-      ref->offset + LC_COLLECTION_UNIT_HEADER;
-  out->input_remaining = out->unit.stored;
-  out->input_crc = (unsigned long)crc32(0L, Z_NULL, 0);
-  out->input.read = cr_input;
-  out->input.reset = cr_input_reset;
-  out->input.impl = out;
-  out->sink.write = cr_encoded;
-  out->sink.impl = out;
-  if (!out->reader)
-    rc = lc_pouch_crypto_reader_open(out->work->pouch->crypto, &out->reader, e);
+  lc_collection_unit unit;
+  lc_u64 offset;
+  int rc = LC_OK;
+  if (!out->codec)
+    rc = lc_collection_unit_recode_open(
+        &out->work->pouch->allocator, out->work->pouch->crypto, &out->codec, e);
   if (rc == LC_OK)
-    rc = lc_pouch_crypto_reader_bind_source(
-        out->reader, out->unit.context, out->unit.context, &out->input,
-        out->unit.stored, out->unit.descriptor, &source, e);
+    rc = lc_collection_unit_recode_run(
+        out->codec, lc_collection_unit_file_io(out->source_fd), ref->offset,
+        ref->bytes, lc_collection_unit_file_io(out->fd), &offset, &unit, e);
+  if (rc == LC_OK && offset != map->after)
+    rc = cr_corrupt(e, "converted collection unit moved outside its placement");
   if (rc == LC_OK) {
-    if (!out->writer)
-      rc = lc_pouch_crypto_writer_open_sink(out->work->pouch->crypto,
-                                            out->unit.context, &out->sink,
-                                            &out->writer, e);
-    else
-      rc = lc_pouch_crypto_writer_restart(out->writer, out->unit.context, e);
-  }
-  memset(&header, 0, sizeof(header));
-  memset(prefix, 0, sizeof(prefix));
-  header.type = LC_POUCH_COLLECTION_CHUNK;
-  header.meta_len = LC_COLLECTION_UNIT_META;
-  header.flags = LC_POUCH_RECORD_FLAG_PENDING;
-  lc_pouch_record_header_encode(&header, prefix);
-  if (rc == LC_OK)
-    rc = cr_write(out->fd, prefix, sizeof(prefix), e);
-  sink = lc_pouch_crypto_writer_sink(out->writer);
-  while (rc == LC_OK) {
-    got = source->read(source, out->buffer, CR_CHUNK, e);
-    if (e && e->code != LC_OK) {
-      rc = e->code;
-      break;
-    }
-    if (!got)
-      break;
-    if (got > CR_CHUNK || got > out->unit.plain - decoded) {
-      rc = cr_corrupt(e,
-                      "converted collection unit exceeds its published length");
-      break;
-    }
-    decoded += got;
-    if (!sink->write(sink, out->buffer, got, e))
-      rc = e && e->code != LC_OK ? e->code : LC_ERR_TRANSPORT;
-  }
-  if (rc == LC_OK && (decoded != out->unit.plain || out->input_remaining ||
-                      out->input_crc != out->unit.crc))
-    rc = cr_corrupt(e, "collection conversion unit integrity check failed");
-  if (rc == LC_OK)
-    rc = lc_pouch_crypto_writer_finish_borrowed(out->writer, &plain, &stored,
-                                                &crc, &descriptor, e);
-  if (rc == LC_OK && plain != out->unit.plain)
-    rc = cr_corrupt(e, "converted collection unit length changed");
-  if (rc == LC_OK) {
-    out->unit.stored = stored;
-    out->unit.crc = crc;
-    out->unit.descriptor[0] = 0;
-    if (descriptor)
-      strcpy(out->unit.descriptor, descriptor);
-    rc = lc_collection_unit_write_meta(out->fd, map->after, &out->unit, e);
-    map->stored = stored;
+    map->stored = unit.stored;
     map->units = 1;
     map->first_segment = map->segment;
     map->first_offset = map->after;
   }
-  lc_pouch_crypto_reader_clear(out->reader);
+  return rc;
+}
+
+static int cr_resolve(void *context, const lc_collection_chunk_ref *ref,
+                      unsigned int height, lc_collection_recode_tree *result,
+                      lc_error *e) {
+  cr_output *out = context;
+  lc_pouch_recode_offset *child;
+  lc_pouch_recode_file *owner;
+  char leaf[64];
+  int rc = lc_collection_record_leaf(ref->segment, leaf, e);
+  if (rc == LC_OK)
+    rc = lc_pouch_recode_lookup(out->work, out->file->scope, leaf, ref->offset,
+                                &owner, &child, e);
+  if (rc == LC_OK) {
+    memset(result, 0, sizeof(*result));
+    result->root.segment = child->segment;
+    result->root.offset = child->after;
+    result->root.bytes = height ? ref->bytes : child->stored;
+    result->stored = child->stored;
+    result->units = child->units;
+    result->first.segment = child->first_segment;
+    result->first.offset = child->first_offset;
+  }
   return rc;
 }
 static int cr_node(cr_output *out, const lc_pouch_recode_reference *ref,
                    lc_pouch_recode_offset *map, lc_error *e) {
-  lc_collection_chunk_ref result;
-  lc_pouch_record_header header;
-  unsigned char prefix[40];
-  lc_pouch_recode_offset *child;
-  lc_pouch_recode_file *owner;
-  size_t at;
-  char leaf[64];
-  int rc = cr_read(out->source_fd, prefix, sizeof(prefix), ref->offset, e);
-  if (rc == LC_OK)
-    rc = lc_pouch_record_header_decode(prefix, &header, e);
-  if (rc == LC_OK)
-    rc = cr_read(out->source_fd, out->buffer, (size_t)ref->bytes,
-                 ref->offset + 40U, e);
-  if (rc == LC_OK &&
-      (header.type != LC_POUCH_COLLECTION_NODE || header.flags ||
-       header.key_len || header.meta_len != 8U ||
-       header.payload_len != ref->bytes ||
-       cr_get(prefix + 32U) != ref->height - 1U ||
-       header.payload_crc !=
-           (unsigned long)crc32(0L, out->buffer, (uInt)ref->bytes)))
-    rc = cr_corrupt(e, "collection conversion index checksum is invalid");
-  for (at = 0; rc == LC_OK && at < ref->bytes; at += 24U) {
-    unsigned char *tuple = out->buffer + at;
-    rc = lc_collection_record_leaf(cr_get(tuple), leaf, e);
-    if (rc == LC_OK)
-      rc = lc_pouch_recode_lookup(out->work, out->file->scope, leaf,
-                                  cr_get(tuple + 8U), &owner, &child, e);
-    if (rc != LC_OK)
-      break;
-    if (!child->segment || !child->units || !child->first_segment ||
-        child->stored > LC_U64_MAX - map->stored ||
-        child->units > LC_U64_MAX - map->units)
-      return cr_corrupt(e, "converted collection node has an invalid child");
-    if (!at) {
-      map->first_segment = child->first_segment;
-      map->first_offset = child->first_offset;
-    }
-    map->stored += child->stored;
-    map->units += child->units;
-    cr_put(tuple, child->segment);
-    cr_put(tuple + 8U, child->after);
-    cr_put(tuple + 16U,
-           ref->height == 1U ? child->stored : cr_get(tuple + 16U));
+  lc_collection_recode_tree result;
+  int rc = lc_collection_index_recode(
+      lc_collection_unit_file_io(out->source_fd), ref->offset, ref->bytes,
+      (unsigned int)ref->height, cr_resolve, out,
+      lc_collection_unit_file_io(out->fd), map->segment, &result, e);
+  if (rc == LC_OK) {
+    map->stored = result.stored;
+    map->units = result.units;
+    map->first_segment = result.first.segment;
+    map->first_offset = result.first.offset;
   }
-  if (rc == LC_OK)
-    rc = lc_collection_chunks_write_index(
-        out->fd, map->segment, (unsigned int)ref->height - 1U, out->buffer,
-        (size_t)ref->bytes, &result, e);
   return rc;
 }
 static int cr_extent(cr_output *out, const lc_pouch_recode_reference *ref,
@@ -620,6 +469,112 @@ static int cr_extent(cr_output *out, const lc_pouch_recode_reference *ref,
   map = &out->file->offsets[out->file->count - 1U];
   map->segment = out->current;
   return ref->height ? cr_node(out, ref, map, e) : cr_unit(out, ref, map, e);
+}
+
+static int cr_record(lc_pouch_recode *work, lc_pouch_recode_file *file,
+                     int source_fd, lc_u64 offset, lc_u64 limit, int fd,
+                     const char *destination_leaf, lc_error *error) {
+  lc_pouch_collection_record current, body, converted;
+  lc_collection_recode_stream stream;
+  lc_collection_recode_links links;
+  lc_pouch_recode_file *owner;
+  lc_pouch_recode_offset *location, *root;
+  lc_pouch_record_header header;
+  unsigned char prefix[32];
+  struct iovec part;
+  struct stat st;
+  char leaf[64], previous_leaf[64], *path = NULL;
+  int body_fd = -1, rc;
+  memset(&stream, 0, sizeof(stream));
+  memset(&links, 0, sizeof(links));
+  rc = lc_pouch_collection_record_read(lc_pouch_record_file_io(source_fd),
+                                       offset, limit, file->leaf, &current,
+                                       error);
+  if (rc != LC_OK)
+    return rc;
+  if (current.metadata_only) {
+    rc = lc_pouch_recode_lookup(work, file->scope, current.payload_container,
+                                current.payload_record_offset, &owner,
+                                &location, error);
+    if (rc == LC_OK)
+      path =
+          lc_pouch_recode_location(work, owner, location->segment, leaf, error);
+    if (rc == LC_OK && !path)
+      rc = LC_ERR_NOMEM;
+    if (rc == LC_OK) {
+      body_fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (body_fd < 0 || fstat(body_fd, &st) != 0 || st.st_size < 0)
+        rc = cr_error(error, "failed to inspect converted collection body");
+    }
+    if (rc == LC_OK)
+      rc = lc_pouch_collection_record_read(lc_pouch_record_file_io(body_fd),
+                                           location->after, (lc_u64)st.st_size,
+                                           leaf, &body, error);
+    if (rc == LC_OK)
+      links.body = &body;
+    if (rc == LC_OK && current.previous_segment) {
+      rc = lc_collection_record_leaf(current.previous_segment, previous_leaf,
+                                     error);
+      if (rc == LC_OK)
+        rc = lc_pouch_recode_lookup(work, file->scope, previous_leaf,
+                                    current.previous_offset, &owner, &location,
+                                    error);
+      if (rc == LC_OK) {
+        links.previous_segment = location->segment;
+        links.previous_offset = location->after;
+      }
+    }
+  } else if (current.stream_extents) {
+    rc = lc_collection_record_leaf(current.stream_segment, leaf, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_recode_lookup(work, file->scope, leaf,
+                                  current.stream_offset, &owner, &root, error);
+    if (rc == LC_OK && (root->units != current.stream_extents ||
+                        !root->first_segment || !root->stored))
+      rc = cr_corrupt(error,
+                      "converted collection index changed its unit count");
+    if (rc == LC_OK)
+      path = lc_pouch_recode_location(work, owner, root->first_segment, leaf,
+                                      error);
+    if (rc == LC_OK && !path)
+      rc = LC_ERR_NOMEM;
+    if (rc == LC_OK) {
+      body_fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (body_fd < 0)
+        rc = cr_error(error,
+                      "failed to open converted collection manifest unit");
+    }
+    part.iov_base = prefix;
+    part.iov_len = sizeof(prefix);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_io_read(lc_collection_unit_file_io(body_fd),
+                                   root->first_offset, &part, 1, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_header_decode(prefix, &header, error);
+    if (rc == LC_OK)
+      rc = lc_collection_unit_read(lc_collection_unit_file_io(body_fd),
+                                   root->first_offset, header.payload_len,
+                                   &stream.first, error);
+    if (rc == LC_OK) {
+      stream.root.segment = root->segment;
+      stream.root.offset = root->after;
+      stream.root.bytes =
+          current.stream_height ? current.stream_root_bytes : root->stored;
+      stream.units = root->units;
+      stream.stored = root->stored;
+      stream.height = current.stream_height;
+      links.stream = &stream;
+    }
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_collection_record_recode(
+        work->pouch, work->pouch->crypto, file->collection_id,
+        lc_pouch_record_file_io(source_fd), file->leaf, offset, limit, &links,
+        lc_pouch_record_file_io(fd), destination_leaf, &converted, error);
+  if (body_fd >= 0)
+    (void)close(body_fd);
+  lc_free_with_allocator(&work->pouch->allocator, path);
+  return rc;
 }
 
 static int cr_convert(cr_output *out, lc_error *e) {
@@ -638,8 +593,9 @@ static int cr_convert(cr_output *out, lc_error *e) {
   while (rc == LC_OK && at < limit) {
     if (limit - at < 32U && out->file->active)
       break;
-    rc = lc_pouch_collection_record_read(out->source_fd, at, limit,
-                                         out->file->leaf, &record, e);
+    rc =
+        lc_pouch_collection_record_read(lc_pouch_record_file_io(out->source_fd),
+                                        at, limit, out->file->leaf, &record, e);
     if (rc == LC_ERR_PENDING && out->file->active) {
       lc_error_cleanup(e);
       lc_error_init(e);
@@ -666,9 +622,8 @@ static int cr_convert(cr_output *out, lc_error *e) {
           rc = cr_extent(out, &out->file->references[next++], e);
       } else if (rc == LC_OK && record.kind != LC_POUCH_COLLECTION_CHUNK &&
                  record.kind != LC_POUCH_COLLECTION_NODE) {
-        rc = lc_pouch_collection_recode_record(out->work, out->file,
-                                               out->source_fd, at, limit,
-                                               out->fd, out->leaf, e);
+        rc = cr_record(out->work, out->file, out->source_fd, at, limit, out->fd,
+                       out->leaf, e);
         /* A provisional edit body and its control are one publication. Keep
          * them adjacent even when this source pair crosses the soft target. */
         out->hold = record.kind == LC_POUCH_COLLECTION_EDIT_BODY;
@@ -892,9 +847,6 @@ int lc_collection_recode_segment(lc_pouch_recode *work, size_t index,
     out.work = work;
     out.file = file;
     out.current = out.first = first;
-    out.buffer = lc_alloc_with_allocator(&work->pouch->allocator, CR_CHUNK);
-    if (rc == LC_OK && !out.buffer)
-      rc = LC_ERR_NOMEM;
     if (rc == LC_OK)
       rc = cr_convert(&out, e);
     if (rc == LC_OK) {
@@ -925,9 +877,7 @@ done:
     (void)close(out.fd);
   if (out.source_fd >= 0)
     (void)close(out.source_fd);
-  lc_pouch_crypto_reader_close(out.reader);
-  lc_pouch_crypto_writer_close(out.writer);
-  lc_free_with_allocator(&work->pouch->allocator, out.buffer);
+  lc_collection_unit_recode_close(out.codec);
   lc_free_with_allocator(&work->pouch->allocator, map_path);
   return rc;
 }

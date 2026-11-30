@@ -317,6 +317,20 @@ int lc_client_new_history_consumer(lc_client *client,
   return client->new_history_consumer(client, config, out, error);
 }
 
+int lc_client_new_history_consumer_with_rescan(
+    lc_client *client, const lc_history_consumer_config *config,
+    lc_history_rescan_fn rescan, void *context, lc_history_consumer **out,
+    lc_error *error) {
+  if (out)
+    *out = NULL;
+  if (!client || !client->new_history_consumer_with_rescan)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "history rescan requires a supporting client", NULL,
+                        NULL, NULL);
+  return client->new_history_consumer_with_rescan(client, config, rescan,
+                                                  context, out, error);
+}
+
 int lc_outbox_append(lc_outbox *outbox, const lc_outbox_entry *entry,
                      lc_source *payload, lc_outbox_transaction **out_txn,
                      lc_outbox_receipt *receipt, lc_error *error) {
@@ -862,10 +876,37 @@ void lc_message_close(lc_message *message) {
   }
 }
 
+size_t lc_source_read(lc_source *source, void *buffer, size_t count,
+                      lc_error *error) {
+  if (!source || !source->read) {
+    lc_error_set(error, LC_ERR_INVALID, 0L, "source read requires a reader",
+                 NULL, NULL, NULL);
+    return 0U;
+  }
+  return source->read(source, buffer, count, error);
+}
+
+int lc_source_reset(lc_source *source, lc_error *error) {
+  if (!source || !source->reset)
+    return lc_error_set(error, LC_ERR_INVALID, 0L, "source is not resettable",
+                        NULL, NULL, NULL);
+  return source->reset(source, error);
+}
+
 void lc_source_close(lc_source *source) {
   if (source != NULL) {
     source->close(source);
   }
+}
+
+int lc_sink_write(lc_sink *sink, const void *bytes, size_t count,
+                  lc_error *error) {
+  if (!sink || !sink->write) {
+    lc_error_set(error, LC_ERR_INVALID, 0L, "sink write requires a writer",
+                 NULL, NULL, NULL);
+    return 0;
+  }
+  return sink->write(sink, bytes, count, error);
 }
 
 void lc_sink_close(lc_sink *sink) {

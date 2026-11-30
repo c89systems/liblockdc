@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pslog.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -19,12 +20,14 @@
 #include "../support/lc_test_tmp.h"
 #include "lc_api_internal.h"
 #include "lc_collection_internal.h"
+#include "lc_intcompat.h"
 #include "lc_pouch.h"
 #include "lc_pouch_crypto.h"
 #include "lc_pouch_namespace.h"
 #include "lc_pouch_path.h"
 #include "lc_pouch_recode.h"
 #include "lc_pouch_record.h"
+#include "lc_pouch_storage.h"
 
 #define PREFIX LC_COLLECTION_TMP_PARENT "/liblockdc-compression-"
 typedef struct unit_sync_probe {
@@ -103,7 +106,7 @@ static int open_client(fixture *f, const char *mode, lc_client **out) {
     config.allocator.free_fn = fixture_free;
     config.allocator.context = f;
   }
-  return lc_client_open(&config, out, &f->error);
+  return lc_pouch_legacy_client_open(&config, out, &f->error);
 }
 static void expect_mode(fixture *f, lc_client *client, const char *mode) {
   lc_pouch_status status = {0};
@@ -456,6 +459,119 @@ static int fail_before_publication(void *context, int phase, lc_error *error) {
                         "injected conversion I/O failure", NULL, NULL, "pouch");
   return LC_OK;
 }
+static void test_conversion_preserves_edit_body_and_receipt(void **state) {
+  fixture *f = *state;
+  const char *modes[] = {"none", "zlib"};
+  for (int encrypted = 0; encrypted < 2; ++encrypted) {
+    if (encrypted)
+      check(f, lc_pouch_crypto_generate_key_string(&f->key, &f->error));
+    for (int initial = 0; initial < 2; ++initial) {
+      snprintf(f->endpoint, sizeof(f->endpoint), "pouch://%s/edit-%d-%d",
+               f->root, encrypted, initial);
+      check(f, open_client(f, modes[initial], &f->client));
+      lc_collection_config config = {0};
+      config.name = "edits";
+      lc_collection *collection = NULL;
+      check(f, lc_client_create_collection(f->client, &config, &collection,
+                                           &f->error));
+      lc_collection_append_req request = {"original"},
+                               replacement = {"replacement"};
+      lc_collection_append_res appended;
+      lc_source *source = NULL;
+      check(f, lc_source_from_memory("{\"v\":1}", 7, &source, &f->error));
+      check(f, lc_collection_append(collection, &request, source, &appended,
+                                    &f->error));
+      lc_source_close(source);
+      lc_collection_head_res before, expected;
+      check(f, lc_collection_head(collection, &before, &f->error));
+      lc_collection_edit_range range = {0, 1};
+      lc_collection_edit_req edit = {0};
+      edit.operation_id = "edit-once";
+      edit.expected_head = before.etag;
+      edit.ranges = &range;
+      edit.range_count = 1;
+      edit.replacement = &replacement;
+      lc_collection_edit_res outcome, retried;
+      check(f, lc_source_from_memory("{\"v\":2}", 7, &source, &f->error));
+      check(f,
+            lc_collection_edit(collection, &edit, source, &outcome, &f->error));
+      lc_source_close(source);
+      assert_true(outcome.published && outcome.has_replacement);
+      assert_int_equal(outcome.deleted_count, 1);
+      assert_int_equal(outcome.replacement.position, 2);
+      lc_collection_metadata_req metadata = {0};
+      metadata.has_retention_seconds = 1;
+      metadata.retention_seconds = 7776000;
+      check(f, lc_collection_entry_metadata(collection, 2, &metadata, &appended,
+                                            &f->error));
+      lc_collection_head_res delete_before;
+      check(f, lc_collection_head(collection, &delete_before, &f->error));
+      lc_collection_edit_range delete_range = {1, 2};
+      lc_collection_edit_req remove = {0};
+      remove.operation_id = "delete-once";
+      remove.expected_head = delete_before.etag;
+      remove.ranges = &delete_range;
+      remove.range_count = 1;
+      lc_collection_edit_res removed;
+      check(f,
+            lc_collection_edit(collection, &remove, NULL, &removed, &f->error));
+      assert_true(removed.published && !removed.has_replacement);
+      assert_int_equal(removed.deleted_count, 1);
+      request.append_id = "tail";
+      check(f, lc_source_from_memory("{\"v\":3}", 7, &source, &f->error));
+      check(f, lc_collection_append(collection, &request, source, &appended,
+                                    &f->error));
+      lc_source_close(source);
+      check(f, lc_collection_head(collection, &expected, &f->error));
+      lc_collection_close(collection);
+      close_client(f);
+      for (int direction = 0; direction < 2; ++direction) {
+        check(f, open_client(f, modes[initial ^ 1 ^ direction], &f->client));
+        check(f, lc_client_open_collection(f->client, &config, &collection,
+                                           &f->error));
+        lc_collection_head_res observed;
+        check(f, lc_collection_head(collection, &observed, &f->error));
+        assert_string_equal(observed.etag, expected.etag);
+        assert_int_equal(observed.upper_position, 3);
+        assert_int_equal(observed.live_count, 1);
+        lc_collection_edit_status_res receipt;
+        check(f, lc_collection_edit_status(collection, edit.operation_id,
+                                           &receipt, &f->error));
+        assert_true(receipt.found && receipt.result.has_replacement);
+        assert_string_equal(receipt.result.head_etag, outcome.head_etag);
+        assert_string_equal(receipt.result.replacement.etag,
+                            outcome.replacement.etag);
+        assert_int_equal(receipt.result.replacement.position, 2);
+        assert_int_equal(receipt.result.deleted_count, 1);
+        check(f, lc_source_from_memory("{\"v\":2}", 7, &source, &f->error));
+        check(f, lc_collection_edit(collection, &edit, source, &retried,
+                                    &f->error));
+        lc_source_close(source);
+        assert_true(retried.duplicate && retried.published);
+        assert_string_equal(retried.head_etag, outcome.head_etag);
+        assert_int_equal(retried.replacement.position, 2);
+        check(f, lc_collection_edit_status(collection, remove.operation_id,
+                                           &receipt, &f->error));
+        assert_true(receipt.found && !receipt.result.has_replacement);
+        assert_string_equal(receipt.result.head_etag, removed.head_etag);
+        assert_int_equal(receipt.result.deleted_count, 1);
+        check(f, lc_collection_edit(collection, &remove, NULL, &retried,
+                                    &f->error));
+        assert_true(retried.duplicate && retried.published &&
+                    !retried.has_replacement);
+        assert_string_equal(retried.head_etag, removed.head_etag);
+        expect_json(f, collection, NULL, "{\"v\":3}\n", NULL);
+        lc_collection_close(collection);
+        close_client(f);
+      }
+    }
+    if (encrypted) {
+      lc_pouch_crypto_key_string_free(f->key);
+      f->key = NULL;
+    }
+  }
+}
+
 static void test_failed_build_keeps_source_and_retry_succeeds(void **state) {
   fixture *f = *state;
   char etag[65] = {0};
@@ -1886,7 +2002,9 @@ static void test_partial_output_write_failure_resumes(void **state) {
     assert_true(WIFEXITED(status) && WEXITSTATUS(status) == 41);
     privacy_path(path, sizeof(path), p.stage, "payload");
     assert_int_equal(stat(path, &st), 0);
-    assert_true(st.st_size > 0 && st.st_size <= 16384);
+    /* The canonical writer may discard an incomplete private record entirely;
+     * either empty or partial output must resume correctly. */
+    assert_true(st.st_size <= 16384);
     check(f, open_client(f, NULL, &f->client));
     verify_conversion(f, &p, modes[1 - direction]);
     close_client(f);
@@ -2631,6 +2749,12 @@ static void test_stream_unit_output_sync_and_power_loss(void **state) {
           unit_sync_watch = watch;
           rc = open_client(f, modes[1 - direction], &f->client);
           unit_sync_watch = NULL;
+          if (rc != LC_ERR_TRANSPORT)
+            print_error("unit conversion encrypted=%d direction=%d "
+                        "sync_calls=%d rc=%d: %s [%s]\n",
+                        encrypted, direction, watch->calls, rc,
+                        f->error.message ? f->error.message : "?",
+                        f->error.detail ? f->error.detail : "");
           assert_int_equal(rc, LC_ERR_TRANSPORT);
           assert_null(f->client);
           assert_int_equal(watch->calls, 1);
@@ -2695,8 +2819,82 @@ static void test_stream_unit_output_sync_and_power_loss(void **state) {
   free(watch);
 }
 
+static void test_plaintext_recode_bound_preserves_large_lengths(void **state) {
+  static const uint64_t sizes[] = {(uint64_t)INT32_MAX - 16U,
+                                   (uint64_t)UINT32_MAX + 1U};
+  static const char leaf[] = "seg-00000000000000000001.log";
+  lc_pouch_state_entry entry = {0};
+  lc_pouch_state_recode_bounds bounds;
+  lc_allocator allocator;
+  lc_error error = {0};
+  size_t i;
+  (void)state;
+
+  lc_allocator_init(&allocator);
+  entry.key = "value";
+  entry.content_type = "application/octet-stream";
+  entry.etag =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  entry.version = entry.index_seq = entry.lifetime = 1;
+  entry.found = entry.payload_span.present = 1;
+  entry.record_type = LC_POUCH_STATE_RECORD_STATE_PUT;
+  /* Supply the lengths of valid legacy plaintext records without bodies. */
+  for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+    entry.bytes = entry.cipher_bytes = entry.payload_span.payload_length =
+        sizes[i];
+    assert_int_equal(lc_pouch_state_record_recode_bound(
+                         &allocator, NULL, leaf, &entry, &bounds, &error),
+                     LC_OK);
+    assert_true(bounds.metadata_bytes > LC_POUCH_RECORD_HEADER_BYTES);
+    assert_true(bounds.record_bytes == sizes[i] + bounds.metadata_bytes);
+  }
+  entry.bytes = entry.cipher_bytes = entry.payload_span.payload_length =
+      (uint64_t)LC_I64_MAX;
+  assert_int_equal(lc_pouch_state_record_recode_bound(&allocator, NULL, leaf,
+                                                      &entry, &bounds, &error),
+                   LC_ERR_INVALID);
+  assert_true(!bounds.record_bytes && !bounds.metadata_bytes);
+  lc_error_cleanup(&error);
+}
+
+static void test_stream_bound_checks_only_the_active_codec(void **state) {
+  lc_pouch_crypto_open_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  lc_error error = {0};
+  uint64_t past_zlib_bound = ((uint64_t)ULONG_MAX - 64U) / 2U + 1U;
+  uint64_t large = (uint64_t)UINT32_MAX + 1U;
+  uint64_t skipped, compressed, framed, overflow;
+  (void)state;
+
+  options.compression_enabled = 1;
+  assert_int_equal(lc_pouch_crypto_open(NULL, &options, &crypto, NULL, &error),
+                   LC_OK);
+  skipped = lc_pouch_crypto_stream_bound(crypto, past_zlib_bound, 0, NULL);
+  compressed = lc_pouch_crypto_stream_bound(crypto, past_zlib_bound, 1, NULL);
+  lc_pouch_crypto_close(crypto);
+  assert_true(skipped == past_zlib_bound);
+  assert_true(compressed == LC_U64_MAX);
+
+  options.compression_enabled = 0;
+  options.key_string =
+      "lc-pouch-key-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  assert_int_equal(lc_pouch_crypto_open(NULL, &options, &crypto, NULL, &error),
+                   LC_OK);
+  framed = lc_pouch_crypto_stream_bound(crypto, large, 1, NULL);
+  overflow = lc_pouch_crypto_stream_bound(crypto, LC_U64_MAX - 1, 1, NULL);
+  lc_pouch_crypto_close(crypto);
+  /* 4 GiB uses one 4 KiB frame, 65,536 subsequent frames and a terminal. */
+  assert_true(framed == large + 65538UL * 24UL);
+  assert_true(overflow == LC_U64_MAX);
+  lc_error_cleanup(&error);
+}
+
 int main(int argc, char **argv) {
   const struct CMUnitTest cases[] = {
+      cmocka_unit_test_setup_teardown(
+          test_plaintext_recode_bound_preserves_large_lengths, NULL, NULL),
+      cmocka_unit_test_setup_teardown(
+          test_stream_bound_checks_only_the_active_codec, NULL, NULL),
       cmocka_unit_test_setup_teardown(
           test_stream_unit_output_sync_and_power_loss, setup, teardown),
       cmocka_unit_test_setup_teardown(
@@ -2715,6 +2913,8 @@ int main(int argc, char **argv) {
       cmocka_unit_test_setup_teardown(
           test_collections_cursors_compaction_and_retry_bindings, setup,
           teardown),
+      cmocka_unit_test_setup_teardown(
+          test_conversion_preserves_edit_body_and_receipt, setup, teardown),
       cmocka_unit_test_setup_teardown(
           test_failed_build_keeps_source_and_retry_succeeds, setup, teardown),
       cmocka_unit_test_setup_teardown(

@@ -10,7 +10,8 @@
 #include "lc_collection_chunks.h"
 #include "lc_collection_json.h"
 #include "lc_collection_maintenance.h"
-#include "lc_collection_recode.h"
+#include "lc_collection_record_recode.h"
+#include "lc_intcompat.h"
 #include "lc_log.h"
 #include "lc_pouch_collection_record.h"
 #include "lc_pouch_crypto.h"
@@ -21,6 +22,7 @@
 #include "lc_pouch_recode.h"
 #include "lc_pouch_record.h"
 #include "lc_pouch_retention.h"
+#include "lc_pouch_state_record.h"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -47,8 +49,6 @@
 #define LC_POUCH_STATE_PAYLOAD_FLAG_STAGED_DELETE 4U
 #define LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK 8U
 #define LC_POUCH_STATE_PAYLOAD_FLAG_RETENTION 16U
-#define LC_POUCH_STATE_RECORD_META_MAX_BYTES (1024U * 1024U)
-#define LC_POUCH_STATE_RECORD_KEY_MAX_BYTES (1024U * 1024U)
 #define LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE 256U
 #define LC_POUCH_STATE_SHARED_FORCE_AFTER_SKIPS 64UL
 #define LC_POUCH_STATE_BODY_CACHE_MAX_BYTES (16U * 1024U * 1024U)
@@ -61,17 +61,18 @@
 #define LC_POUCH_STATE_BODY_APPEND_BATCH_MAX 16U
 #define LC_POUCH_STATE_DECISION_COMMITTED "committed"
 #define LC_POUCH_STATE_DECISION_DISCARDED "discarded"
-#define LC_POUCH_STATE_HIGH_WATER_KEY ".lockd/high-water"
-#define LC_POUCH_STATE_INDEX_TRAILER_BYTES 12U
+#define LC_POUCH_STATE_INDEX_TRAILER_BYTES 20U
 #define LC_POUCH_STATE_INDEX_TRAILER_MAGIC 0x4c435349UL
+#define LC_POUCH_LEGACY_INDEX_TRAILER_BYTES 12U
 /* A capture owns one heap buffer for candidate checksums and payload copying.
  * Keep large I/O chunks without consuming default musl thread stacks or
  * allocating scratch space per record. Never materialize a whole payload. */
 #define LC_POUCH_STATE_FILE_CHUNK_BYTES (128U * 1024U)
-/* Snapshot records retain their per-key query freshness by retaining the
- * legacy trailer and appending a second, distinct trailer. Normal log records
- * keep the compact legacy form and derive freshness as they are applied. */
-#define LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES 24U
+/* Lifetime precedes LCSI/index. The terminal twelve-byte marker/value stays
+ * unambiguous even when an index or lifetime contains marker-shaped bytes.
+ * Snapshots append a distinct query freshness marker/value. */
+#define LC_POUCH_STATE_QUERY_EXTENSION_BYTES 12U
+#define LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES 32U
 #define LC_POUCH_STATE_QUERY_INDEX_TRAILER_MAGIC 0x4c435351UL
 #define LC_POUCH_STATE_CLEAN_INDEX_CHECKPOINT_LEAF "sequence.clean"
 /* The clean projection is intentionally outside the manifest's snapshot
@@ -93,8 +94,6 @@ int lc_pouch_retention_resolve(lc_pouch_unix_seconds retention,
   *out = retention < 0 ? commit_at_unix - retention : retention;
   return LC_OK;
 }
-
-static int lc_pouch_state_key_is_staged(const char *key);
 
 static int lc_pouch_state_retention_prepare(const char *key,
                                             lc_pouch_unix_seconds requested,
@@ -122,8 +121,9 @@ static int lc_pouch_state_retention_publish(lc_pouch *pouch, const char *ns,
                                             lc_pouch_unix_seconds *out,
                                             lc_error *error) {
   int rc = lc_pouch_state_retention_prepare(key, requested, out, error);
-  if (rc == LC_OK && *out > 0 && !lc_pouch_state_key_is_staged(key))
+  if (rc == LC_OK && *out > 0 && !lc_pouch_state_key_is_staged(key)) {
     rc = lc_pouch_retention_hint_ensure(pouch, ns, error);
+  }
   return rc;
 }
 
@@ -166,6 +166,8 @@ void *lc_pouch_test_cleanup_fsync_context = NULL;
 
 typedef struct lc_pouch_state_namespace_lock {
   int fd;
+  void *storage_guard;
+  int projection_current;
   struct lc_pouch_state_process_namespace_mutex *process_mutex;
   struct lc_pouch_state_process_namespace_guard *maintenance_guard;
   struct lc_pouch_state_shared_mutation_guard *shared_mutation;
@@ -178,6 +180,7 @@ typedef struct lc_pouch_state_namespace_lock {
 } lc_pouch_state_namespace_lock;
 
 typedef struct lc_pouch_state_key_lock {
+  lc_pouch_state_namespace_lock storage_scope;
   int fd;
   int maintenance_fd;
   struct lc_pouch_state_process_namespace_mutex *process_mutex;
@@ -296,8 +299,6 @@ static void lc_pouch_state_cleanup_keys(void) {
     (void)pthread_key_delete(lc_pouch_state_body_append_worker_key);
 }
 
-typedef struct lc_pouch_state_entry lc_pouch_state_entry;
-
 static int lc_pouch_state_manifest_leaf_obsolete(
     const lc_pouch_namespace_manifest *manifest, const char *leaf,
     int snapshot);
@@ -363,6 +364,27 @@ static int lc_pouch_state_cache_set_active_segment(
 static int lc_pouch_state_cache_active_append_fd(
     lc_pouch *pouch, lc_pouch_namespace_logstore *cache,
     const lc_pouch_namespace_manifest *manifest, int *out, lc_error *error);
+static int lc_pouch_state_storage_prepare(lc_pouch *, const char *, lc_error *);
+static int lc_pouch_state_namespace_lock_acquire(
+    lc_pouch *, const char *, enum lc_pouch_namespace_lock_policy,
+    lc_pouch_state_namespace_lock *, lc_error *);
+static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *,
+                                                          const char *,
+                                                          lc_error *);
+static int
+lc_pouch_state_cache_manifest_borrow(lc_pouch *,
+                                     const lc_pouch_namespace_logstore *,
+                                     lc_pouch_namespace_manifest *, lc_error *);
+static int lc_pouch_state_storage_append_open(
+    lc_pouch *, lc_pouch_namespace_logstore *, uint64_t,
+    enum lc_pouch_storage_append_mode, const lc_pouch_storage_batch *,
+    lc_pouch_namespace_manifest *, lc_pouch_storage_append *, uint64_t *,
+    lc_error *);
+static void lc_pouch_state_storage_append_publish(lc_pouch *,
+                                                  lc_pouch_namespace_logstore *,
+                                                  lc_pouch_namespace_manifest *,
+                                                  lc_pouch_storage_append *,
+                                                  uint64_t);
 static int
 lc_pouch_state_cache_lookup(lc_pouch *pouch, const char *ns,
                             const lc_pouch_namespace_manifest *manifest,
@@ -386,7 +408,7 @@ lc_pouch_state_manifest_materialize(lc_pouch *pouch, const char *ns,
                                     lc_pouch_namespace_manifest *manifest,
                                     int *from_cache, lc_error *error);
 static int lc_pouch_state_process_namespace_mutex_lock(
-    lc_pouch *pouch, const char *ns,
+    lc_pouch *pouch, const char *ns, int wait,
     lc_pouch_state_process_namespace_mutex **out, lc_error *error);
 static void lc_pouch_state_process_namespace_mutex_unlock(
     lc_pouch_state_process_namespace_mutex **mutex);
@@ -397,7 +419,7 @@ static void lc_pouch_state_shared_mutation_release(
     lc_pouch_state_shared_mutation_guard **guard);
 static int lc_pouch_state_shared_mutation_is_held(const lc_pouch *pouch);
 static int lc_pouch_state_exclusive_append_gate_lock(lc_pouch *pouch,
-                                                     const char *ns,
+                                                     const char *ns, int wait,
                                                      pthread_mutex_t **out,
                                                      lc_error *error);
 static void lc_pouch_state_exclusive_append_gate_unlock(pthread_mutex_t **gate);
@@ -526,23 +548,29 @@ lc_pouch_state_projection_lock_current(lc_pouch *pouch, const char *ns) {
   return lock;
 }
 
-static int lc_pouch_state_namespace_lock_is_held(lc_pouch *pouch,
-                                                 const char *ns) {
+static lc_pouch_state_namespace_lock *
+lc_pouch_state_namespace_lock_current(lc_pouch *pouch, const char *ns) {
   lc_pouch_state_namespace_lock *lock;
 
   pthread_once(&lc_pouch_state_namespace_lock_key_once,
                lc_pouch_state_namespace_lock_key_init);
   if (lc_pouch_state_namespace_lock_key_status != 0) {
-    return 0;
+    return NULL;
   }
   for (lock = (lc_pouch_state_namespace_lock *)pthread_getspecific(
            lc_pouch_state_namespace_lock_key);
        lock != NULL; lock = lock->previous_namespace_lock) {
-    if (lock->pouch == pouch && lock->ns != NULL && strcmp(lock->ns, ns) == 0) {
-      return 1;
+    if (!lock->borrowed && lock->pouch == pouch && lock->ns != NULL &&
+        strcmp(lock->ns, ns) == 0) {
+      return lock;
     }
   }
-  return 0;
+  return NULL;
+}
+
+static int lc_pouch_state_namespace_lock_is_held(lc_pouch *pouch,
+                                                 const char *ns) {
+  return lc_pouch_state_namespace_lock_current(pouch, ns) != NULL;
 }
 
 /* Closing a client from an application source or visitor callback is valid.
@@ -680,6 +708,14 @@ static lc_pouch_state_commit_group *lc_pouch_state_commit_group_current(void) {
       lc_pouch_state_commit_group_key);
 }
 
+static enum lc_pouch_storage_commit_mode
+lc_pouch_state_storage_commit_mode(lc_pouch *pouch) {
+  lc_pouch_state_commit_group *group = lc_pouch_state_commit_group_current();
+  return group != NULL && group->pouch == pouch && group->force_sync
+             ? LC_POUCH_STORAGE_COMMIT_DEFER_SYNC
+             : LC_POUCH_STORAGE_COMMIT_DEFAULT;
+}
+
 static void
 lc_pouch_state_commit_group_set(lc_pouch_state_commit_group *group) {
   pthread_once(&lc_pouch_state_commit_group_key_once,
@@ -804,6 +840,9 @@ int lc_pouch_state_durable_scope_barrier(lc_pouch_state_commit_group *scope,
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch cleanup barrier requires its active scope", NULL,
                         NULL, "pouch");
+  if (scope->pouch->storage.ops != NULL)
+    return scope->pouch->storage.ops->flush(scope->pouch->storage.context,
+                                            error);
   while ((item = scope->head) != NULL) {
     rc = lc_pouch_state_commit_group_sync(scope, item->fd, error);
     if (rc != LC_OK)
@@ -832,7 +871,9 @@ static int lc_pouch_state_commit_group_end(lc_pouch_state_commit_group *group,
   }
   lc_pouch_state_commit_group_set(group->parent);
   rc = LC_OK;
-  for (item = group->head; item != NULL; item = item->next) {
+  if (group->force_sync && group->pouch->storage.ops != NULL)
+    rc = group->pouch->storage.ops->flush(group->pouch->storage.context, error);
+  for (item = group->head; rc == LC_OK && item != NULL; item = item->next) {
     if (item->fd >= 0) {
       rc = lc_pouch_state_commit_group_sync(group, item->fd, error);
       if (rc != LC_OK) {
@@ -1144,7 +1185,7 @@ static int lc_pouch_state_process_mutex_identity(lc_pouch *pouch,
 }
 
 static int lc_pouch_state_process_namespace_mutex_lock(
-    lc_pouch *pouch, const char *ns,
+    lc_pouch *pouch, const char *ns, int wait,
     lc_pouch_state_process_namespace_mutex **out, lc_error *error) {
   lc_pouch_state_process_namespace_mutex *entry;
   lc_pouch_state_process_namespace_mutex *created;
@@ -1204,14 +1245,16 @@ static int lc_pouch_state_process_namespace_mutex_lock(
   entry->refcount += 1UL;
   pthread_mutex_unlock(&lc_pouch_state_process_mutex_registry);
   lc_free_with_allocator(NULL, identity);
-  pthread_rc = pthread_mutex_lock(&entry->mutex);
+  pthread_rc = wait ? pthread_mutex_lock(&entry->mutex)
+                    : pthread_mutex_trylock(&entry->mutex);
   if (pthread_rc != 0) {
     pthread_mutex_lock(&lc_pouch_state_process_mutex_registry);
     entry->refcount -= 1UL;
     pthread_mutex_unlock(&lc_pouch_state_process_mutex_registry);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to lock pouch namespace mutex",
-                        strerror(pthread_rc), NULL, NULL);
+    return lc_error_set(
+        error, !wait && pthread_rc == EBUSY ? LC_ERR_PENDING : LC_ERR_TRANSPORT,
+        0L, "failed to lock pouch namespace mutex", strerror(pthread_rc), NULL,
+        NULL);
   }
   *out = entry;
   return LC_OK;
@@ -1262,7 +1305,7 @@ static int lc_pouch_state_projection_mutex_lock(lc_pouch *pouch, const char *ns,
       return LC_OK;
     }
     return lc_pouch_state_process_namespace_mutex_lock(
-        pouch, ns, &lock->process_mutex, error);
+        pouch, ns, 1, &lock->process_mutex, error);
   }
   pthread_rc = pthread_mutex_lock(&pouch->state_mutation_mutex);
   if (pthread_rc != 0) {
@@ -1274,6 +1317,7 @@ static int lc_pouch_state_projection_mutex_lock(lc_pouch *pouch, const char *ns,
 }
 
 typedef struct lc_pouch_state_cache_guard {
+  lc_pouch_state_namespace_lock storage_scope;
   lc_pouch_state_process_namespace_mutex *namespace_mutex;
   lc_pouch_state_shared_mutation_guard *shared_mutation;
   int shared_projection_locked;
@@ -1295,6 +1339,11 @@ static int lc_pouch_state_cache_guard_lock(lc_pouch *pouch, const char *ns,
                         "pouch");
   }
   memset(guard, 0, sizeof(*guard));
+  if (pouch->storage.ops != NULL) {
+    int rc = pouch->storage.ops->check(pouch->storage.context, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   /* Namespace callbacks and exact-key mutations already own the projection
    * authority for this thread. The shared projection mutex is non-recursive,
    * so a nested lease validation/read must reuse that authority rather than
@@ -1303,9 +1352,19 @@ static int lc_pouch_state_cache_guard_lock(lc_pouch *pouch, const char *ns,
       lc_pouch_state_projection_lock_current(pouch, ns) != NULL) {
     return LC_OK;
   }
+  if (pouch->storage.coordinated_namespaces) {
+    int rc = lc_pouch_state_namespace_lock_acquire(
+        pouch, ns, LC_POUCH_NAMESPACE_FOREGROUND, &guard->storage_scope, error);
+    if (rc == LC_OK) {
+      rc = lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
+      if (rc != LC_OK)
+        lc_pouch_state_namespace_lock_release(&guard->storage_scope);
+    }
+    return rc;
+  }
   if (lc_pouch_single_writer_enabled(pouch)) {
     return lc_pouch_state_process_namespace_mutex_lock(
-        pouch, ns, &guard->namespace_mutex, error);
+        pouch, ns, 1, &guard->namespace_mutex, error);
   }
   /* In shared mode every cache refresh shares the root durable authority with
    * an append, eliminating a reader/writer filesystem lock cycle. */
@@ -1332,6 +1391,8 @@ lc_pouch_state_cache_guard_unlock(lc_pouch *pouch,
   if (guard == NULL) {
     return;
   }
+  if (guard->storage_scope.storage_guard)
+    lc_pouch_state_namespace_lock_release(&guard->storage_scope);
   if (guard->shared_projection_locked) {
     guard->shared_projection_locked = 0;
     (void)pthread_mutex_unlock(&pouch->state_mutation_mutex);
@@ -1341,7 +1402,7 @@ lc_pouch_state_cache_guard_unlock(lc_pouch *pouch,
 }
 
 static int lc_pouch_state_process_namespace_guard_lock(
-    lc_pouch *pouch, const char *ns, int exclusive,
+    lc_pouch *pouch, const char *ns, int exclusive, int wait,
     lc_pouch_state_process_namespace_guard **out, lc_error *error) {
   lc_pouch_state_process_namespace_guard *entry;
   lc_pouch_state_process_namespace_guard *created;
@@ -1430,15 +1491,19 @@ static int lc_pouch_state_process_namespace_guard_lock(
     }
     (void)pthread_mutex_unlock(&entry->writer_mutex);
   }
-  pthread_rc = exclusive ? pthread_rwlock_wrlock(&entry->lock)
-                         : pthread_rwlock_rdlock(&entry->lock);
+  if (exclusive)
+    pthread_rc = wait ? pthread_rwlock_wrlock(&entry->lock)
+                      : pthread_rwlock_trywrlock(&entry->lock);
+  else
+    pthread_rc = pthread_rwlock_rdlock(&entry->lock);
   if (pthread_rc != 0) {
     pthread_mutex_lock(&lc_pouch_state_process_guard_registry);
     entry->refcount -= 1UL;
     pthread_mutex_unlock(&lc_pouch_state_process_guard_registry);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to lock pouch maintenance guard",
-                        strerror(pthread_rc), NULL, "pouch");
+    return lc_error_set(
+        error, !wait && pthread_rc == EBUSY ? LC_ERR_PENDING : LC_ERR_TRANSPORT,
+        0L, "failed to lock pouch maintenance guard", strerror(pthread_rc),
+        NULL, "pouch");
   }
   if (exclusive) {
     pthread_rc = pthread_mutex_lock(&entry->writer_mutex);
@@ -1686,7 +1751,7 @@ int lc_pouch_state_shared_mutation_enter(
                         "pouch shared mutation lock requires output", NULL,
                         NULL, "pouch");
   }
-  if (lc_pouch_single_writer_enabled(pouch)) {
+  if (pouch->storage.ops != NULL || lc_pouch_single_writer_enabled(pouch)) {
     return LC_OK;
   }
   return lc_pouch_state_shared_mutation_acquire(pouch, out, error);
@@ -1696,53 +1761,6 @@ void lc_pouch_state_shared_mutation_leave(
     lc_pouch_state_shared_mutation_guard **guard) {
   lc_pouch_state_shared_mutation_release(guard);
 }
-
-typedef struct lc_pouch_state_payload_span {
-  char *container_leaf;
-  uint64_t record_offset;
-  uint64_t payload_offset;
-  uint64_t payload_length;
-  unsigned long payload_crc;
-  int present;
-} lc_pouch_state_payload_span;
-
-struct lc_pouch_state_entry {
-  char *key;
-  char *content_type;
-  char *etag;
-  lc_pouch_state_payload_span payload_span;
-  char *record_container_leaf;
-  uint64_t record_offset;
-  char *payload_context;
-  char *descriptor;
-  unsigned char *metadata;
-  size_t metadata_length;
-  char *decision;
-  lc_pouch_generation index_seq;
-  /* HIGH_WATER records persist the last public-query mutation independently
-   * from their state sequence so delete-only snapshots retain freshness. */
-  lc_pouch_generation query_index_seq;
-  /* Snapshot records carry the per-key value explicitly. Live records derive
-   * it from their predecessor so ordinary appends retain their compact format.
-   */
-  int has_query_index_seq;
-  lc_pouch_generation version;
-  uint64_t bytes;
-  uint64_t cipher_bytes;
-  lc_pouch_unix_seconds updated_at_unix;
-  /* Zero disables expiry; positive values are Unix deadlines; negative
-   * values are transaction-staged durations pending commit. */
-  lc_pouch_unix_seconds retention;
-  int has_query_hidden;
-  int query_hidden;
-  int staged_delete_marker;
-  int object_link;
-  int seen;
-  int found;
-  int control;
-  int has_record_ref;
-  unsigned char record_type;
-};
 
 static void lc_pouch_state_precondition_view_from_entry(
     const lc_pouch_state_entry *entry, lc_pouch_state_precondition_view *out) {
@@ -1800,23 +1818,12 @@ lc_pouch_state_metadata_view_from_entry(const lc_pouch_state_entry *entry,
   out->is_delete_marker = entry->staged_delete_marker;
 }
 
-typedef enum lc_pouch_state_record_type {
-  LC_POUCH_STATE_RECORD_STATE_PUT = 1,
-  LC_POUCH_STATE_RECORD_STATE_DELETE = 2,
-  LC_POUCH_STATE_RECORD_STATE_LINK = 3,
-  LC_POUCH_STATE_RECORD_STATE_META = 4,
-  LC_POUCH_STATE_RECORD_DECISION = 5,
-  LC_POUCH_STATE_RECORD_HIGH_WATER = 6,
-  LC_POUCH_STATE_RECORD_OBJECT_PUT = 7,
-  LC_POUCH_STATE_RECORD_OBJECT_DELETE = 8
-} lc_pouch_state_record_type;
-
 static int lc_pouch_state_record_type_is_object(unsigned char record_type) {
   return record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT ||
          record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE;
 }
 
-static int lc_pouch_state_key_is_staged(const char *key) {
+int lc_pouch_state_key_is_staged(const char *key) {
   return key != NULL &&
          (strncmp(key, ".staging/", sizeof(".staging/") - 1U) == 0 ||
           strstr(key, "/.staging/") != NULL);
@@ -1838,6 +1845,9 @@ typedef struct lc_pouch_state_binary_append_item {
    * projection or assigned from this batch's reserved state sequence. */
   lc_pouch_generation query_index_seq;
   int query_index_from_index;
+  int lifetime_from_index;
+  int maintenance_completion;
+  int retired;
 } lc_pouch_state_binary_append_item;
 
 typedef struct lc_pouch_state_metadata_append_request {
@@ -1932,11 +1942,13 @@ typedef struct lc_pouch_state_cache_record {
   lc_pouch_state_payload_span payload_span;
   char *record_container_leaf;
   uint64_t record_offset;
+  uint64_t storage_slot;
   char *payload_context;
   char *descriptor;
   unsigned char *metadata;
   size_t metadata_length;
   lc_pouch_generation index_seq;
+  uint64_t lifetime;
   /* Last sequence whose record changed query candidates for this key. Lease
    * metadata may advance index_seq without changing the indexed body. */
   lc_pouch_generation query_index_seq;
@@ -1955,7 +1967,12 @@ typedef struct lc_pouch_state_cache_record {
   int has_record_ref;
   unsigned char record_type;
   struct lc_pouch_state_cache_record *next;
+  struct lc_pouch_state_cache_record **link;
   struct lc_pouch_state_cache_record *bucket_next;
+  /* Intrusive key order shares record/key ownership with the point index. */
+  struct lc_pouch_state_cache_record *ordered_left, *ordered_right;
+  struct lc_pouch_state_cache_record *ordered_parent;
+  unsigned int ordered_height;
 } lc_pouch_state_cache_record;
 
 static lc_pouch_namespace_logstore *
@@ -1964,6 +1981,9 @@ lc_pouch_namespace_logstore_find(lc_pouch *pouch, const char *ns, int create,
 static lc_pouch_state_cache_record *
 lc_pouch_state_cache_record_find(lc_pouch_namespace_logstore *ns,
                                  const char *key);
+static void
+lc_pouch_state_entry_borrow_cache_record(const lc_pouch_state_cache_record *,
+                                         lc_pouch_state_entry *);
 static int lc_pouch_state_compaction_record_ref_matches(
     const lc_pouch_state_cache_record *record, const char *container,
     uint64_t offset);
@@ -2029,6 +2049,7 @@ typedef struct lc_pouch_state_read_many_snapshot {
   char *crypto_context;
   char *binding_context;
   lc_source *body;
+  lc_source *encoded;
   lc_pouch_generation index_seq;
   lc_pouch_generation version;
   uint64_t bytes;
@@ -2055,6 +2076,7 @@ typedef struct lc_pouch_state_scan_body_snapshot {
   unsigned char *metadata;
   size_t metadata_length;
   lc_pouch_state_body_cache_entry *body_cache;
+  lc_source *encoded;
   lc_pouch_generation version;
   uint64_t bytes;
   uint64_t cipher_bytes;
@@ -2092,9 +2114,6 @@ typedef struct lc_pouch_state_body_cache_tee_source {
   int failed;
 } lc_pouch_state_body_cache_tee_source;
 
-static int lc_pouch_state_read_text_file(lc_pouch *pouch, const char *path,
-                                         char **out, size_t *out_length,
-                                         lc_error *error);
 static char *lc_pouch_state_child_path(const lc_allocator *allocator,
                                        const char *namespace_path,
                                        const char *child_dir, const char *leaf);
@@ -2115,17 +2134,13 @@ lc_pouch_state_body_cache_entry_retire(const lc_allocator *allocator,
 static void
 lc_pouch_state_body_cache_entry_destroy(const lc_allocator *allocator,
                                         lc_pouch_state_body_cache_entry *entry);
-static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *pouch,
-                                                          const char *ns,
-                                                          lc_error *error);
 static int
 lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
                              const lc_pouch_state_write_options *options,
                              lc_pouch_state_write_result *out, lc_error *error);
-static int
-lc_pouch_state_lock_namespace_for_mutation(lc_pouch *pouch, const char *ns,
-                                           lc_pouch_state_namespace_lock *lock,
-                                           lc_error *error);
+static int lc_pouch_state_lock_namespace_for_mutation(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy policy,
+    lc_pouch_state_namespace_lock *lock, lc_error *error);
 static int lc_pouch_state_visit_internal(lc_pouch *pouch, const char *ns,
                                          const char *prefix,
                                          lc_pouch_state_visit_fn visitor,
@@ -2139,6 +2154,13 @@ static size_t lc_pouch_state_hash_source_read(lc_source *self, void *buffer,
 
   source = (lc_pouch_state_hash_source *)self->impl;
   got = source->inner->read(source->inner, buffer, count, error);
+  if (got > count) {
+    source->failed = 1;
+    (void)lc_error_set(error, LC_ERR_INVALID, 0L,
+                       "pouch source exceeded requested chunk size", NULL, NULL,
+                       "pouch");
+    return 0U;
+  }
   if (got > 0U &&
       EVP_DigestUpdate(source->ctx, (const unsigned char *)buffer, got) != 1) {
     source->failed = 1;
@@ -2583,15 +2605,16 @@ static char *lc_pouch_state_empty_etag(const lc_allocator *allocator,
   return etag;
 }
 
-static int
-lc_pouch_state_namespace_lock_acquire(lc_pouch *pouch, const char *ns,
-                                      lc_pouch_state_namespace_lock *lock,
-                                      lc_error *error) {
+static int lc_pouch_state_namespace_lock_acquire(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy policy,
+    lc_pouch_state_namespace_lock *lock, lc_error *error) {
   char *namespace_path;
   char *lock_path;
   struct flock fl;
   int fd;
   int single_writer;
+  int wait = policy == LC_POUCH_NAMESPACE_FOREGROUND;
+  int rc;
 
   if (pouch == NULL || ns == NULL || ns[0] == '\0' || lock == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -2599,6 +2622,8 @@ lc_pouch_state_namespace_lock_acquire(lc_pouch *pouch, const char *ns,
                         NULL, NULL, NULL);
   }
   lock->fd = -1;
+  lock->storage_guard = NULL;
+  lock->projection_current = 0;
   lock->process_mutex = NULL;
   lock->maintenance_guard = NULL;
   lock->shared_mutation = NULL;
@@ -2620,6 +2645,19 @@ lc_pouch_state_namespace_lock_acquire(lc_pouch *pouch, const char *ns,
                                                    : LC_ERR_TRANSPORT;
     }
     return LC_OK;
+  }
+  if (pouch->storage.coordinated_namespaces) {
+    rc = pouch->storage.ops->namespace_state_lock(
+        pouch->storage.context, ns, policy, &lock->storage_guard, error);
+    if (rc == LC_OK) {
+      rc = lc_pouch_state_namespace_lock_track(lock, pouch, ns, error);
+      if (rc != LC_OK) {
+        pouch->storage.ops->namespace_state_unlock(pouch->storage.context,
+                                                   lock->storage_guard);
+        lock->storage_guard = NULL;
+      }
+    }
+    return rc;
   }
   if (!single_writer && lc_pouch_state_shared_mutation_acquire(
                             pouch, &lock->shared_mutation, error) != LC_OK) {
@@ -2650,31 +2688,25 @@ lc_pouch_state_namespace_lock_acquire(lc_pouch *pouch, const char *ns,
     }
     return LC_OK;
   }
-  if (lc_pouch_state_process_namespace_guard_lock(
-          pouch, ns, 1, &lock->maintenance_guard, error) != LC_OK) {
+  rc = lc_pouch_state_process_namespace_guard_lock(
+      pouch, ns, 1, wait, &lock->maintenance_guard, error);
+  if (rc != LC_OK) {
     lc_pouch_state_shared_mutation_release(&lock->shared_mutation);
-    return error != NULL && error->code != LC_OK ? error->code
-                                                 : LC_ERR_TRANSPORT;
+    return rc;
   }
   /* Namespace callbacks retain projection authority across multiple writes.
    * Claim the physical gate before that projection so a metadata worker cannot
    * hold the gate while waiting for this callback's namespace mutex. */
-  if (single_writer) {
-    if (lc_pouch_state_exclusive_append_gate_lock(
-            pouch, ns, &lock->exclusive_append_gate, error) != LC_OK) {
-      lc_pouch_state_process_namespace_guard_unlock(&lock->maintenance_guard);
-      lc_pouch_state_shared_mutation_release(&lock->shared_mutation);
-      return error != NULL && error->code != LC_OK ? error->code
-                                                   : LC_ERR_TRANSPORT;
-    }
-  }
-  if (lc_pouch_state_process_namespace_mutex_lock(
-          pouch, ns, &lock->process_mutex, error) != LC_OK) {
+  rc = lc_pouch_state_exclusive_append_gate_lock(
+      pouch, ns, wait, &lock->exclusive_append_gate, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_process_namespace_mutex_lock(
+        pouch, ns, wait, &lock->process_mutex, error);
+  if (rc != LC_OK) {
     lc_pouch_state_exclusive_append_gate_unlock(&lock->exclusive_append_gate);
     lc_pouch_state_process_namespace_guard_unlock(&lock->maintenance_guard);
     lc_pouch_state_shared_mutation_release(&lock->shared_mutation);
-    return error != NULL && error->code != LC_OK ? error->code
-                                                 : LC_ERR_TRANSPORT;
+    return rc;
   }
   if (single_writer) {
     if (lc_pouch_state_namespace_lock_track(lock, pouch, ns, error) != LC_OK) {
@@ -2767,6 +2799,14 @@ lc_pouch_state_namespace_lock_release(lc_pouch_state_namespace_lock *lock) {
     lc_pouch_state_namespace_lock_untrack(lock);
     return;
   }
+  if (lock->storage_guard) {
+    lc_pouch *pouch = lock->pouch;
+    lc_pouch_state_namespace_lock_untrack(lock);
+    pouch->storage.ops->namespace_state_unlock(pouch->storage.context,
+                                               lock->storage_guard);
+    lock->storage_guard = NULL;
+    return;
+  }
   if (lock->shared_projection_locked && lock->pouch != NULL) {
     lock->shared_projection_locked = 0;
     (void)pthread_mutex_unlock(&lock->pouch->state_mutation_mutex);
@@ -2813,13 +2853,15 @@ static int lc_pouch_state_append_lock_acquire(lc_pouch *pouch, const char *ns,
   lock->previous_append_lock = NULL;
   lock->borrowed = 0;
   single_writer = lc_pouch_single_writer_enabled(pouch);
-  if (lc_pouch_state_append_lock_current(pouch, ns) != NULL) {
+  if ((pouch->storage.coordinated_namespaces &&
+       lc_pouch_state_namespace_lock_is_held(pouch, ns)) ||
+      lc_pouch_state_append_lock_current(pouch, ns) != NULL) {
     lock->borrowed = 1;
     return LC_OK;
   }
   if (single_writer) {
     rc = lc_pouch_state_exclusive_append_gate_lock(
-        pouch, ns, &lock->exclusive_gate, error);
+        pouch, ns, 1, &lock->exclusive_gate, error);
     if (rc == LC_OK) {
       rc = lc_pouch_state_append_lock_track(lock, pouch, ns, error);
     }
@@ -2916,6 +2958,7 @@ static int lc_pouch_state_key_lock_acquire(lc_pouch *pouch, const char *ns,
                         "pouch");
   }
   lock->fd = -1;
+  lock->storage_scope.storage_guard = NULL;
   lock->maintenance_fd = -1;
   lock->process_mutex = NULL;
   lock->maintenance_guard = NULL;
@@ -2934,6 +2977,13 @@ static int lc_pouch_state_key_lock_acquire(lc_pouch *pouch, const char *ns,
      * outer projection authority. */
     lock->projection_uses_namespace_mutex = 1;
     return LC_OK;
+  }
+  if (pouch->storage.coordinated_namespaces) {
+    rc = lc_pouch_state_namespace_lock_acquire(
+        pouch, ns, LC_POUCH_NAMESPACE_FOREGROUND, &lock->storage_scope, error);
+    if (rc == LC_OK)
+      lock->projection_uses_namespace_mutex = 1;
+    return rc;
   }
   canonical_key = strstr(key, "/.staging/");
   key_len = canonical_key != NULL ? (size_t)(canonical_key - key) : strlen(key);
@@ -2978,14 +3028,14 @@ static int lc_pouch_state_key_lock_acquire(lc_pouch *pouch, const char *ns,
      * waiting for the read guard.
      */
     rc = lc_pouch_state_process_namespace_guard_lock(
-        pouch, ns, 0, &lock->maintenance_guard, error);
+        pouch, ns, 0, 1, &lock->maintenance_guard, error);
     if (rc != LC_OK) {
       (void)pthread_mutex_unlock(lock->exclusive_key_mutex);
       lock->exclusive_key_mutex = NULL;
       return rc;
     }
     rc = lc_pouch_state_process_namespace_mutex_lock(
-        pouch, ns, &lock->process_mutex, error);
+        pouch, ns, 1, &lock->process_mutex, error);
     if (rc != LC_OK) {
       lc_pouch_state_process_namespace_guard_unlock(&lock->maintenance_guard);
       (void)pthread_mutex_unlock(lock->exclusive_key_mutex);
@@ -3037,6 +3087,8 @@ static void lc_pouch_state_key_lock_release(lc_pouch_state_key_lock *lock) {
     (void)pthread_mutex_unlock(lock->exclusive_key_mutex);
     lock->exclusive_key_mutex = NULL;
   }
+  if (lock->storage_scope.storage_guard)
+    lc_pouch_state_namespace_lock_release(&lock->storage_scope);
   lock->pouch = NULL;
   lock->ns = NULL;
   lock->projection_uses_namespace_mutex = 0;
@@ -3059,7 +3111,7 @@ static int lc_pouch_state_key_mutation_begin(lc_pouch *pouch, const char *ns,
   /* Recovery has its own mutation authority. Complete it first so this
    * operation can pin one writer mode through append and durable completion. */
   namespace_locked = lc_pouch_state_namespace_lock_is_held(pouch, ns);
-  rc = namespace_locked
+  rc = namespace_locked || pouch->storage.coordinated_namespaces
            ? LC_OK
            : lc_pouch_state_recover_staged_decisions(pouch, ns, error);
   if (rc != LC_OK) {
@@ -3085,6 +3137,11 @@ static int lc_pouch_state_key_mutation_begin(lc_pouch *pouch, const char *ns,
   }
   lock->writer_mode_operation_active = writer_mode_operation_active;
   rc = lc_pouch_state_projection_lock_track(lock, error);
+  if (rc == LC_OK && lock->storage_scope.storage_guard) {
+    rc = lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
+    if (rc != LC_OK)
+      lc_pouch_state_projection_lock_untrack(lock);
+  }
   if (rc != LC_OK) {
     lc_pouch_state_key_lock_release(lock);
     if (writer_mode_operation_active) {
@@ -3152,7 +3209,7 @@ static int lc_pouch_state_finish_commit_group_after_mutation(
     if (lock->projection_uses_namespace_mutex) {
       if (projection_released) {
         if (lc_pouch_state_process_namespace_mutex_lock(
-                pouch, lock->ns, &lock->process_mutex, NULL) != LC_OK) {
+                pouch, lock->ns, 1, &lock->process_mutex, NULL) != LC_OK) {
           lc_pouch_state_projection_lock_untrack(lock);
           lc_pouch_state_key_lock_release(lock);
           if (writer_mode_operation_active) {
@@ -3176,9 +3233,10 @@ static int lc_pouch_state_finish_commit_group_after_mutation(
   return rc;
 }
 
-int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
-                                       lc_pouch_state_precondition_fn callback,
-                                       void *context, lc_error *error) {
+static int lc_pouch_state_with_namespace_lock_mode(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy policy,
+    int batch_durability, int recover_staged,
+    lc_pouch_state_precondition_fn callback, void *context, lc_error *error) {
   lc_pouch_state_commit_group *commit_group;
   lc_pouch_state_namespace_lock lock;
   int owns_commit_group;
@@ -3195,7 +3253,8 @@ int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
   if (rc != LC_OK) {
     return rc;
   }
-  rc = lc_pouch_state_lock_namespace_for_mutation(pouch, ns, &lock, error);
+  rc = lc_pouch_state_lock_namespace_for_mutation(pouch, ns, policy, &lock,
+                                                  error);
   if (rc != LC_OK) {
     lc_pouch_writer_mode_operation_end(pouch);
     return rc;
@@ -3207,7 +3266,17 @@ int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
     lc_pouch_writer_mode_operation_end(pouch);
     return rc;
   }
-  rc = callback(context, error);
+  if (recover_staged)
+    rc = lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
+  if (rc == LC_OK) {
+    /* A typed store can publish a series of metadata revisions under this
+     * authority and cover them with one root barrier before releasing it.
+     * Leave an enclosing owner's durability policy to that owner. */
+    if (batch_durability && owns_commit_group && pouch->storage.ops &&
+        pouch->durable_sync)
+      commit_group->force_sync = 1;
+    rc = callback(context, error);
+  }
   rc = lc_pouch_state_finish_commit_group(commit_group, owns_commit_group, rc,
                                           error);
   if (rc != LC_OK) {
@@ -3216,6 +3285,52 @@ int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
   lc_pouch_state_namespace_lock_release(&lock);
   lc_pouch_writer_mode_operation_end(pouch);
   return rc;
+}
+int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
+                                       lc_pouch_state_precondition_fn callback,
+                                       void *context, lc_error *error) {
+  return lc_pouch_state_with_namespace_lock_mode(
+      pouch, ns, LC_POUCH_NAMESPACE_FOREGROUND, 0, 1, callback, context, error);
+}
+
+int lc_pouch_state_finish_locked_durable_batch(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error) {
+  lc_pouch_state_commit_group *group = lc_pouch_state_commit_group_current();
+  int force_sync, rc, sync_rc;
+  if (!pouch->storage.ops || !pouch->durable_sync)
+    return callback(context, error);
+  if (group == NULL || group->pouch != pouch ||
+      !lc_pouch_state_namespace_lock_is_held(pouch, ns))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch durability batch requires namespace authority",
+                        NULL, NULL, "pouch");
+  force_sync = group->force_sync;
+  group->force_sync = 1;
+  rc = callback(context, error);
+  sync_rc =
+      lc_pouch_state_durable_scope_barrier(group, rc == LC_OK ? error : NULL);
+  group->force_sync = force_sync;
+  return rc == LC_OK ? sync_rc : rc;
+}
+
+int lc_pouch_state_with_namespace_durable_batch(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error) {
+  return lc_pouch_state_with_namespace_lock_mode(
+      pouch, ns, LC_POUCH_NAMESPACE_FOREGROUND, 1, 1, callback, context, error);
+}
+int lc_pouch_state_with_background_namespace_lock(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error) {
+  return lc_pouch_state_with_namespace_lock_mode(
+      pouch, ns, LC_POUCH_NAMESPACE_BACKGROUND, 0, 1, callback, context, error);
+}
+int lc_pouch_state_with_namespace_authority(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy policy,
+    lc_pouch_state_precondition_fn callback, void *context, lc_error *error) {
+  return lc_pouch_state_with_namespace_lock_mode(pouch, ns, policy, 0, 0,
+                                                 callback, context, error);
 }
 
 int lc_pouch_state_with_key_lock(lc_pouch *pouch, const char *ns,
@@ -3252,18 +3367,25 @@ int lc_pouch_state_with_key_lock(lc_pouch *pouch, const char *ns,
   return rc;
 }
 
-static int
-lc_pouch_state_lock_namespace_for_mutation(lc_pouch *pouch, const char *ns,
-                                           lc_pouch_state_namespace_lock *lock,
-                                           lc_error *error) {
+static int lc_pouch_state_lock_namespace_for_mutation(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy policy,
+    lc_pouch_state_namespace_lock *lock, lc_error *error) {
   int rc;
 
-  rc = lc_pouch_namespace_ensure_layout(&pouch->allocator, pouch->root_path, ns,
-                                        error);
+  if (policy == LC_POUCH_NAMESPACE_BACKGROUND &&
+      !pouch->storage.coordinated_namespaces &&
+      !(pouch->storage.ops && lc_pouch_single_writer_enabled(pouch)))
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                        "storage has no background namespace authority", NULL,
+                        NULL, "pouch");
+  rc = pouch->storage.ops
+           ? pouch->storage.ops->check(pouch->storage.context, error)
+           : lc_pouch_namespace_ensure_layout(&pouch->allocator,
+                                              pouch->root_path, ns, error);
   if (rc != LC_OK) {
     return rc;
   }
-  return lc_pouch_state_namespace_lock_acquire(pouch, ns, lock, error);
+  return lc_pouch_state_namespace_lock_acquire(pouch, ns, policy, lock, error);
 }
 
 static int lc_pouch_state_ensure_namespace_locked(lc_pouch *pouch,
@@ -3271,6 +3393,8 @@ static int lc_pouch_state_ensure_namespace_locked(lc_pouch *pouch,
                                                   lc_error *error) {
   int rc;
 
+  if (pouch->storage.ops != NULL)
+    return lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
   rc =
       lc_pouch_namespace_ensure(&pouch->allocator, pouch->root_path, ns, error);
   if (rc != LC_OK) {
@@ -3279,10 +3403,10 @@ static int lc_pouch_state_ensure_namespace_locked(lc_pouch *pouch,
   return lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
 }
 
-static char *lc_pouch_state_crypto_context(const lc_allocator *allocator,
-                                           const char *ns, const char *key,
-                                           lc_pouch_generation version,
-                                           unsigned char payload_class) {
+char *lc_pouch_state_crypto_context(const lc_allocator *allocator,
+                                    const char *ns, const char *key,
+                                    lc_pouch_generation version,
+                                    unsigned char payload_class) {
   static const char prefix[] = "lc-pouch-state-aad-v1|";
   char class_text[8];
   char key_length[32];
@@ -3496,12 +3620,17 @@ struct lc_pouch_namespace_logstore {
   lc_pouch_state_metadata_append_batcher *metadata_append_batcher;
   lc_pouch_state_body_append_batcher *body_append_batcher;
   char *namespace_path;
+  void *storage_namespace;
   char *active_segment_leaf;
   char *latest_snapshot_leaf;
   int active_append_fd;
   int active_append_fd_owned;
   uint64_t active_segment_offset;
   uint64_t active_segment_id;
+  uint64_t storage_incarnation;
+  uint64_t storage_checkpoint_epoch;
+  lc_pouch_storage_state_slot *storage_slots;
+  size_t storage_slot_count;
   uint64_t max_segment_id;
   unsigned long segment_count;
   lc_pouch_generation max_version;
@@ -3512,6 +3641,7 @@ struct lc_pouch_namespace_logstore {
   int clean_query_checkpoint_invalidated;
   int decision_recovery_checked;
   lc_pouch_state_cache_record *records;
+  lc_pouch_state_cache_record *ordered_root;
   lc_pouch_state_cache_record **record_buckets;
   size_t record_bucket_count;
   size_t record_count;
@@ -3590,8 +3720,8 @@ static unsigned long lc_pouch_state_namespace_hash(const char *ns) {
   return hash;
 }
 
-static void lc_pouch_state_entry_cleanup(const lc_allocator *allocator,
-                                         lc_pouch_state_entry *entry) {
+void lc_pouch_state_entry_cleanup(const lc_allocator *allocator,
+                                  lc_pouch_state_entry *entry) {
   if (entry == NULL) {
     return;
   }
@@ -3633,7 +3763,10 @@ static int lc_pouch_state_metadata_append_entry_copy(
   }
 #endif
   destination->found = source->found;
+  destination->lifetime = source->lifetime;
   destination->version = source->version;
+  destination->query_index_seq = source->query_index_seq;
+  destination->has_query_index_seq = source->has_query_index_seq;
   destination->bytes = source->bytes;
   destination->cipher_bytes = source->cipher_bytes;
   destination->retention = source->retention;
@@ -3931,10 +4064,14 @@ lc_pouch_namespace_logstore_clear_records(const lc_allocator *allocator,
   lc_pouch_state_cache_records_cleanup(allocator, ns->records);
   lc_free_with_allocator(allocator, ns->record_buckets);
   ns->records = NULL;
+  ns->ordered_root = NULL;
   ns->record_buckets = NULL;
   ns->record_bucket_count = 0U;
   ns->record_count = 0U;
   ns->body_cache_bytes = 0U;
+  lc_free_with_allocator(NULL, ns->storage_slots);
+  ns->storage_slots = NULL;
+  ns->storage_slot_count = 0U;
   lc_free_with_allocator(allocator, ns->active_segment_leaf);
   lc_free_with_allocator(allocator, ns->latest_snapshot_leaf);
   lc_free_with_allocator(allocator, ns->namespace_path);
@@ -4077,6 +4214,8 @@ static void lc_pouch_state_read_many_snapshot_cleanup(
   if (snapshot->body != NULL) {
     snapshot->body->close(snapshot->body);
   }
+  if (snapshot->encoded != NULL)
+    snapshot->encoded->close(snapshot->encoded);
   lc_free_with_allocator(allocator, snapshot->key);
   lc_free_with_allocator(allocator, snapshot->content_type);
   lc_free_with_allocator(allocator, snapshot->etag);
@@ -4109,6 +4248,8 @@ static void lc_pouch_state_scan_body_snapshot_cleanup(
   if (snapshot == NULL) {
     return;
   }
+  if (snapshot->encoded != NULL)
+    snapshot->encoded->close(snapshot->encoded);
   lc_free_with_allocator(allocator, snapshot->key);
   lc_free_with_allocator(allocator, snapshot->content_type);
   lc_free_with_allocator(allocator, snapshot->etag);
@@ -4139,7 +4280,8 @@ static void lc_pouch_state_scan_body_snapshots_cleanup(
 
 static int lc_pouch_state_scan_body_snapshot_append(
     lc_pouch *pouch, lc_pouch_state_scan_body_snapshot **snapshots,
-    size_t *count, size_t *capacity,
+    size_t *count, size_t *capacity, size_t limit, int keys_only,
+    lc_pouch_namespace_logstore *cache,
     const lc_pouch_namespace_manifest *manifest,
     const lc_pouch_state_cache_record *record, lc_error *error) {
   lc_pouch_state_scan_body_snapshot *next;
@@ -4160,7 +4302,10 @@ static int lc_pouch_state_scan_body_snapshot_append(
     return LC_OK;
   }
   if (*count == *capacity) {
-    next_capacity = *capacity == 0U ? 64U : *capacity * 2U;
+    next_capacity =
+        *capacity == 0U
+            ? (limit < 64U ? limit : 64U)
+            : (*capacity > limit - *capacity ? limit : *capacity * 2U);
     next = (lc_pouch_state_scan_body_snapshot *)lc_calloc_with_allocator(
         &pouch->allocator, next_capacity, sizeof(**snapshots));
     if (next == NULL) {
@@ -4177,6 +4322,15 @@ static int lc_pouch_state_scan_body_snapshot_append(
   }
   snapshot = &(*snapshots)[*count];
   snapshot->key = lc_strdup_with_allocator(&pouch->allocator, record->key);
+  if (!snapshot->key)
+    return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to allocate pouch scan key", NULL, NULL, NULL);
+  if (keys_only) {
+    snapshot->has_query_hidden = record->has_query_hidden;
+    snapshot->query_hidden = record->query_hidden;
+    ++(*count);
+    return LC_OK;
+  }
   snapshot->content_type =
       record->content_type != NULL
           ? lc_strdup_with_allocator(&pouch->allocator, record->content_type)
@@ -4195,9 +4349,10 @@ static int lc_pouch_state_scan_body_snapshot_append(
       record->payload_context != NULL
           ? lc_strdup_with_allocator(&pouch->allocator, record->payload_context)
           : NULL;
-  snapshot->payload_span_path = lc_pouch_state_payload_span_path(
-      &pouch->allocator, manifest->namespace_path, &record->payload_span,
-      error);
+  if (pouch->storage.ops == NULL)
+    snapshot->payload_span_path = lc_pouch_state_payload_span_path(
+        &pouch->allocator, manifest->namespace_path, &record->payload_span,
+        error);
   snapshot->descriptor =
       record->descriptor != NULL
           ? lc_strdup_with_allocator(&pouch->allocator, record->descriptor)
@@ -4210,10 +4365,10 @@ static int lc_pouch_state_scan_body_snapshot_append(
       snapshot->metadata_length = record->metadata_length;
     }
   }
-  if (snapshot->key == NULL ||
-      (record->content_type != NULL && snapshot->content_type == NULL) ||
+  if ((record->content_type != NULL && snapshot->content_type == NULL) ||
       (record->etag != NULL && snapshot->etag == NULL) ||
-      snapshot->payload_span_path == NULL || !snapshot->payload_span.present ||
+      (pouch->storage.ops == NULL && snapshot->payload_span_path == NULL) ||
+      !snapshot->payload_span.present ||
       (record->payload_context != NULL && snapshot->payload_context == NULL) ||
       (record->descriptor != NULL && snapshot->descriptor == NULL) ||
       (record->metadata_length > 0U && snapshot->metadata == NULL)) {
@@ -4244,6 +4399,18 @@ static int lc_pouch_state_scan_body_snapshot_append(
   snapshot->staged_delete_marker = record->staged_delete_marker;
   snapshot->found = 1;
   snapshot->record_type = record->record_type;
+  if (pouch->storage.ops != NULL) {
+    int rc = pouch->storage.ops->source_open(
+        pouch->storage.context, cache->storage_namespace,
+        record->payload_span.container_leaf,
+        record->payload_span.payload_offset,
+        record->payload_span.payload_length, record->payload_span.payload_crc,
+        &snapshot->encoded, error);
+    if (rc != LC_OK) {
+      lc_pouch_state_scan_body_snapshot_cleanup(&pouch->allocator, snapshot);
+      return rc;
+    }
+  }
   ++(*count);
   return LC_OK;
 }
@@ -4307,7 +4474,18 @@ static int lc_pouch_state_scan_body_snapshot_open_result(
    * repeated allocation, crypto setup, and eviction. The caller may opt in
    * only when it will consume the complete body, such as an any-text scan. */
   memset(&cache_guard, 0, sizeof(cache_guard));
-  if (rc == LC_OK && out->body == NULL && cache_completed_body &&
+  if (rc == LC_OK && out->body == NULL && pouch->storage.ops != NULL) {
+    lc_source *encoded = NULL;
+    rc = pouch->storage.ops->source_clone(pouch->storage.context,
+                                          snapshot->encoded, &encoded, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_crypto_source_from_source(
+          pouch->crypto, crypto_context, binding_context, encoded,
+          snapshot->payload_span.payload_length, snapshot->descriptor,
+          &out->body, error);
+  }
+  if (rc == LC_OK && out->body == NULL && pouch->storage.ops == NULL &&
+      cache_completed_body &&
       snapshot->bytes <= LC_POUCH_STATE_BODY_CACHE_RECORD_MAX_BYTES) {
     rc = lc_pouch_state_cache_guard_lock(pouch, ns, &cache_guard, error);
     if (rc == LC_OK) {
@@ -4358,10 +4536,34 @@ static int lc_pouch_state_scan_body_snapshot_open_result(
   if (rc != LC_OK) {
     return rc;
   }
-  out->content_type = snapshot->content_type;
-  out->etag = snapshot->etag;
-  out->descriptor = snapshot->descriptor;
-  out->metadata = snapshot->metadata;
+  /* The visitor still owns a borrowed view of this metadata. Body results
+   * must not consume it or invalidate the row when their cleanup runs. */
+  out->content_type =
+      snapshot->content_type != NULL
+          ? lc_strdup_with_allocator(&pouch->allocator, snapshot->content_type)
+          : NULL;
+  out->etag = snapshot->etag != NULL
+                  ? lc_strdup_with_allocator(&pouch->allocator, snapshot->etag)
+                  : NULL;
+  out->descriptor =
+      snapshot->descriptor != NULL
+          ? lc_strdup_with_allocator(&pouch->allocator, snapshot->descriptor)
+          : NULL;
+  if (snapshot->metadata_length) {
+    out->metadata =
+        lc_alloc_with_allocator(&pouch->allocator, snapshot->metadata_length);
+    if (out->metadata != NULL)
+      memcpy(out->metadata, snapshot->metadata, snapshot->metadata_length);
+  }
+  if ((snapshot->content_type != NULL && out->content_type == NULL) ||
+      (snapshot->etag != NULL && out->etag == NULL) ||
+      (snapshot->descriptor != NULL && out->descriptor == NULL) ||
+      (snapshot->metadata_length && out->metadata == NULL)) {
+    lc_pouch_state_read_result_cleanup(&pouch->allocator, out);
+    return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to copy pouch scan body metadata", NULL, NULL,
+                        "pouch");
+  }
   out->metadata_length = snapshot->metadata_length;
   out->version = snapshot->version;
   out->bytes = snapshot->bytes;
@@ -4373,11 +4575,6 @@ static int lc_pouch_state_scan_body_snapshot_open_result(
   out->staged_delete_marker = snapshot->staged_delete_marker;
   out->has_body = snapshot->payload_span.present;
   out->found = 1;
-  snapshot->content_type = NULL;
-  snapshot->etag = NULL;
-  snapshot->descriptor = NULL;
-  snapshot->metadata = NULL;
-  snapshot->metadata_length = 0U;
   return LC_OK;
 }
 
@@ -4580,10 +4777,11 @@ static int lc_pouch_state_read_many_snapshot_from_entry(
                         NULL, NULL);
   }
   if (include_body) {
-    snapshot->payload_span_path = lc_pouch_state_payload_span_path(
-        &pouch->allocator, manifest->namespace_path, &current->payload_span,
-        error);
-    if (snapshot->payload_span_path == NULL) {
+    if (pouch->storage.ops == NULL)
+      snapshot->payload_span_path = lc_pouch_state_payload_span_path(
+          &pouch->allocator, manifest->namespace_path, &current->payload_span,
+          error);
+    if (pouch->storage.ops == NULL && snapshot->payload_span_path == NULL) {
       lc_pouch_state_read_many_snapshot_cleanup(&pouch->allocator, snapshot);
       return lc_error_set(error, LC_ERR_NOMEM, 0L,
                           "failed to allocate pouch read-many payload span",
@@ -4614,7 +4812,16 @@ static int lc_pouch_state_read_many_snapshot_from_entry(
             NULL);
       }
     }
-    if (cache != NULL && record != NULL) {
+    if (pouch->storage.ops != NULL) {
+      /* Capture only an encoded pin here. Decode one body at a time after
+       * releasing projection coordination, immediately before its visitor. */
+      rc = pouch->storage.ops->source_open(
+          pouch->storage.context, cache->storage_namespace,
+          current->payload_span.container_leaf,
+          current->payload_span.payload_offset,
+          current->payload_span.payload_length,
+          current->payload_span.payload_crc, &snapshot->encoded, error);
+    } else if (cache != NULL && record != NULL) {
       rc = lc_pouch_state_read_many_snapshot_body_from_cache(
           pouch, cache, record, snapshot->crypto_context,
           snapshot->binding_context, snapshot->payload_span_path,
@@ -4727,6 +4934,9 @@ void lc_pouch_state_cache_cleanup(lc_pouch *pouch) {
     }
     lc_free_with_allocator(&pouch->allocator, ns->ns);
     lc_free_with_allocator(&pouch->allocator, ns->retention_cursor);
+    if (ns->storage_namespace != NULL)
+      pouch->storage.ops->namespace_close(pouch->storage.context,
+                                          ns->storage_namespace);
     lc_pouch_namespace_logstore_clear_records(&pouch->allocator, ns);
     lc_free_with_allocator(&pouch->allocator, ns);
     ns = next;
@@ -5113,7 +5323,7 @@ lc_pouch_namespace_logstore_find(lc_pouch *pouch, const char *ns, int create,
 }
 
 static int lc_pouch_state_exclusive_append_gate_lock(lc_pouch *pouch,
-                                                     const char *ns,
+                                                     const char *ns, int wait,
                                                      pthread_mutex_t **out,
                                                      lc_error *error) {
   lc_pouch_namespace_logstore *cache;
@@ -5151,11 +5361,12 @@ static int lc_pouch_state_exclusive_append_gate_lock(lc_pouch *pouch,
   if (rc != LC_OK) {
     return rc;
   }
-  pthread_rc = pthread_mutex_lock(gate);
+  pthread_rc = wait ? pthread_mutex_lock(gate) : pthread_mutex_trylock(gate);
   if (pthread_rc != 0) {
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to lock pouch exclusive append gate",
-                        strerror(pthread_rc), NULL, "pouch");
+    return lc_error_set(
+        error, !wait && pthread_rc == EBUSY ? LC_ERR_PENDING : LC_ERR_TRANSPORT,
+        0L, "failed to lock pouch exclusive append gate", strerror(pthread_rc),
+        NULL, "pouch");
   }
   *out = gate;
   return LC_OK;
@@ -5267,45 +5478,156 @@ lc_pouch_state_cache_record_find(lc_pouch_namespace_logstore *ns,
   return NULL;
 }
 
-static int lc_pouch_state_cache_record_ptr_compare(const void *left,
-                                                   const void *right) {
-  const lc_pouch_state_cache_record *a;
-  const lc_pouch_state_cache_record *b;
-
-  a = *(const lc_pouch_state_cache_record *const *)left;
-  b = *(const lc_pouch_state_cache_record *const *)right;
-  if (a == NULL && b == NULL) {
-    return 0;
+static unsigned int
+lc_pouch_state_order_height(const lc_pouch_state_cache_record *record) {
+  return record ? record->ordered_height : 0;
+}
+static void lc_pouch_state_order_update(lc_pouch_state_cache_record *record) {
+  unsigned int left = lc_pouch_state_order_height(record->ordered_left);
+  unsigned int right = lc_pouch_state_order_height(record->ordered_right);
+  record->ordered_height = 1 + (left > right ? left : right);
+}
+static void lc_pouch_state_order_attach(lc_pouch_namespace_logstore *ns,
+                                        lc_pouch_state_cache_record *before,
+                                        lc_pouch_state_cache_record *after) {
+  lc_pouch_state_cache_record *parent = before->ordered_parent;
+  if (!parent)
+    ns->ordered_root = after;
+  else if (parent->ordered_left == before)
+    parent->ordered_left = after;
+  else
+    parent->ordered_right = after;
+  if (after)
+    after->ordered_parent = parent;
+}
+static lc_pouch_state_cache_record *
+lc_pouch_state_order_left(lc_pouch_namespace_logstore *ns,
+                          lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record *next = record->ordered_right;
+  record->ordered_right = next->ordered_left;
+  if (record->ordered_right)
+    record->ordered_right->ordered_parent = record;
+  lc_pouch_state_order_attach(ns, record, next);
+  next->ordered_left = record;
+  record->ordered_parent = next;
+  lc_pouch_state_order_update(record);
+  lc_pouch_state_order_update(next);
+  return next;
+}
+static lc_pouch_state_cache_record *
+lc_pouch_state_order_right(lc_pouch_namespace_logstore *ns,
+                           lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record *next = record->ordered_left;
+  record->ordered_left = next->ordered_right;
+  if (record->ordered_left)
+    record->ordered_left->ordered_parent = record;
+  lc_pouch_state_order_attach(ns, record, next);
+  next->ordered_right = record;
+  record->ordered_parent = next;
+  lc_pouch_state_order_update(record);
+  lc_pouch_state_order_update(next);
+  return next;
+}
+static void
+lc_pouch_state_order_rebalance(lc_pouch_namespace_logstore *ns,
+                               lc_pouch_state_cache_record *parent) {
+  while (parent) {
+    lc_pouch_state_cache_record *child;
+    unsigned int left, right;
+    lc_pouch_state_order_update(parent);
+    left = lc_pouch_state_order_height(parent->ordered_left);
+    right = lc_pouch_state_order_height(parent->ordered_right);
+    if (left > right + 1) {
+      child = parent->ordered_left;
+      if (lc_pouch_state_order_height(child->ordered_right) >
+          lc_pouch_state_order_height(child->ordered_left))
+        (void)lc_pouch_state_order_left(ns, child);
+      parent = lc_pouch_state_order_right(ns, parent);
+    } else if (right > left + 1) {
+      child = parent->ordered_right;
+      if (lc_pouch_state_order_height(child->ordered_left) >
+          lc_pouch_state_order_height(child->ordered_right))
+        (void)lc_pouch_state_order_right(ns, child);
+      parent = lc_pouch_state_order_left(ns, parent);
+    }
+    parent = parent->ordered_parent;
   }
-  if (a == NULL) {
-    return -1;
+}
+static void lc_pouch_state_order_insert(lc_pouch_namespace_logstore *ns,
+                                        lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record **link = &ns->ordered_root, *parent = NULL;
+  while (*link) {
+    parent = *link;
+    link = strcmp(record->key, parent->key) < 0 ? &parent->ordered_left
+                                                : &parent->ordered_right;
   }
-  if (b == NULL) {
-    return 1;
+  *link = record;
+  record->ordered_parent = parent;
+  record->ordered_height = 1;
+  lc_pouch_state_order_rebalance(ns, parent);
+}
+static void lc_pouch_state_order_remove(lc_pouch_namespace_logstore *ns,
+                                        lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record *parent = record->ordered_parent;
+  lc_pouch_state_cache_record *left = record->ordered_left;
+  lc_pouch_state_cache_record *right = record->ordered_right;
+  if (!left || !right)
+    lc_pouch_state_order_attach(ns, record, left ? left : right);
+  else {
+    lc_pouch_state_cache_record *next = right;
+    while (next->ordered_left)
+      next = next->ordered_left;
+    parent = next;
+    if (next != right) {
+      parent = next->ordered_parent;
+      lc_pouch_state_order_attach(ns, next, next->ordered_right);
+      next->ordered_right = right;
+      right->ordered_parent = next;
+    }
+    lc_pouch_state_order_attach(ns, record, next);
+    next->ordered_left = left;
+    left->ordered_parent = next;
   }
-  return strcmp(a->key, b->key);
+  lc_pouch_state_order_rebalance(ns, parent);
+}
+static lc_pouch_state_cache_record *
+lc_pouch_state_order_bound(const lc_pouch_namespace_logstore *ns,
+                           const char *key, int strict) {
+  lc_pouch_state_cache_record *record = ns->ordered_root, *best = NULL;
+  while (record) {
+    int cmp = key && *key ? strcmp(record->key, key) : 1;
+    if (cmp > 0 || (!strict && cmp == 0)) {
+      best = record;
+      record = record->ordered_left;
+    } else
+      record = record->ordered_right;
+  }
+  return best;
+}
+static lc_pouch_state_cache_record *
+lc_pouch_state_order_next(lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record *parent;
+  if (record->ordered_right) {
+    record = record->ordered_right;
+    while (record->ordered_left)
+      record = record->ordered_left;
+    return record;
+  }
+  parent = record->ordered_parent;
+  while (parent && parent->ordered_right == record) {
+    record = parent;
+    parent = parent->ordered_parent;
+  }
+  return parent;
 }
 
-static int lc_pouch_state_cache_record_key_compare(const void *left,
-                                                   const void *right) {
-  const char *key;
-  const lc_pouch_state_cache_record *record;
-
-  key = (const char *)left;
-  record = *(const lc_pouch_state_cache_record *const *)right;
-  if (record == NULL) {
-    return key == NULL ? 0 : 1;
-  }
-  if (key == NULL) {
-    return -1;
-  }
-  return strcmp(key, record->key);
-}
-
-static int lc_pouch_state_cache_record_index_build(
-    lc_pouch *pouch, lc_pouch_namespace_logstore *ns,
-    lc_pouch_state_cache_record ***records_out, size_t *count_out,
-    lc_error *error) {
+/* An immutable replay capture transfers record ownership to this vector.
+ * Ordinary reads and maintenance iterate the resident order directly. */
+static int
+lc_pouch_state_cache_record_capture(lc_pouch *pouch,
+                                    lc_pouch_namespace_logstore *ns,
+                                    lc_pouch_state_cache_record ***records_out,
+                                    size_t *count_out, lc_error *error) {
   lc_pouch_state_cache_record **records;
   lc_pouch_state_cache_record *record;
   size_t count;
@@ -5324,10 +5646,7 @@ static int lc_pouch_state_cache_record_index_build(
                         "namespace cache",
                         NULL, NULL, NULL);
   }
-  count = 0U;
-  for (record = ns->records; record != NULL; record = record->next) {
-    ++count;
-  }
+  count = ns->record_count;
   if (count == 0U) {
     return LC_OK;
   }
@@ -5339,57 +5658,13 @@ static int lc_pouch_state_cache_record_index_build(
                         NULL, NULL, NULL);
   }
   index = 0U;
-  for (record = ns->records; record != NULL; record = record->next) {
+  for (record = lc_pouch_state_order_bound(ns, NULL, 0); record;
+       record = lc_pouch_state_order_next(record)) {
     records[index++] = record;
   }
-  qsort(records, count, sizeof(*records),
-        lc_pouch_state_cache_record_ptr_compare);
   *records_out = records;
   *count_out = count;
   return LC_OK;
-}
-
-static lc_pouch_state_cache_record *
-lc_pouch_state_cache_record_index_find(lc_pouch_state_cache_record **records,
-                                       size_t count, const char *key) {
-  lc_pouch_state_cache_record **found;
-
-  if (records == NULL || count == 0U || key == NULL) {
-    return NULL;
-  }
-  found = (lc_pouch_state_cache_record **)bsearch(
-      key, records, count, sizeof(*records),
-      lc_pouch_state_cache_record_key_compare);
-  return found != NULL ? *found : NULL;
-}
-
-static size_t lc_pouch_state_cache_record_index_start_after(
-    lc_pouch_state_cache_record **records, size_t count,
-    const char *start_after) {
-  size_t low;
-  size_t high;
-
-  if (records == NULL || count == 0U || start_after == NULL ||
-      start_after[0] == '\0') {
-    return 0U;
-  }
-  low = 0U;
-  high = count;
-  while (low < high) {
-    size_t mid;
-    int cmp;
-
-    mid = low + (high - low) / 2U;
-    cmp = records[mid] != NULL && records[mid]->key != NULL
-              ? strcmp(records[mid]->key, start_after)
-              : -1;
-    if (cmp <= 0) {
-      low = mid + 1U;
-    } else {
-      high = mid;
-    }
-  }
-  return low;
 }
 
 static int
@@ -5401,6 +5676,9 @@ lc_pouch_state_entry_supersedes(const lc_pouch_state_entry *candidate,
   if (current == NULL || !current->seen) {
     return 1;
   }
+  if (candidate->lifetime != current->lifetime) {
+    return candidate->lifetime > current->lifetime;
+  }
   if (candidate->record_type == LC_POUCH_STATE_RECORD_STATE_META) {
     /* Metadata is ordered independently from payload state. */
     return candidate->index_seq > current->index_seq;
@@ -5410,11 +5688,132 @@ lc_pouch_state_entry_supersedes(const lc_pouch_state_entry *candidate,
           candidate->index_seq > current->index_seq);
 }
 
+static uint64_t lc_pouch_state_body_lifetime(const lc_pouch_state_entry *prior,
+                                             uint64_t index) {
+  return prior->found && prior->payload_span.present ? prior->lifetime : index;
+}
+
+int lc_pouch_state_entry_project(const lc_pouch_state_entry *prior,
+                                 const lc_pouch_state_entry *change,
+                                 lc_pouch_state_entry *out) {
+  lc_pouch_state_entry projected;
+  lc_pouch_generation query_index_seq;
+  int object_record, prior_object;
+  if (!change || !change->seen || !change->key || change->control || !out)
+    return 0;
+  if (prior && !prior->seen)
+    prior = NULL;
+  if (prior && (!prior->key || strcmp(prior->key, change->key)))
+    return 0;
+  if (!lc_pouch_state_entry_supersedes(change, prior))
+    return 0;
+  projected = *change;
+  object_record = lc_pouch_state_record_type_is_object(change->record_type) ||
+                  change->object_link;
+  prior_object =
+      prior && lc_pouch_state_record_type_is_object(prior->record_type);
+  /* A lease-only placeholder is query-neutral; metadata on an existing body
+   * inherits its public sequence. Internal objects and stages stay neutral. */
+  if (lc_pouch_state_key_is_staged(change->key)) {
+    query_index_seq = 0;
+  } else if (change->has_query_index_seq) {
+    query_index_seq = change->query_index_seq;
+  } else {
+    query_index_seq = change->index_seq;
+    if (object_record) {
+      query_index_seq = prior ? prior->query_index_seq : 0;
+    } else if ((change->record_type == LC_POUCH_STATE_RECORD_STATE_META ||
+                change->record_type == LC_POUCH_STATE_RECORD_STATE_DELETE) &&
+               prior_object) {
+      query_index_seq = prior->query_index_seq;
+    } else if (change->record_type == LC_POUCH_STATE_RECORD_STATE_META &&
+               !change->payload_span.present &&
+               (!prior || !prior->payload_span.present)) {
+      query_index_seq = prior ? prior->query_index_seq : 0;
+    } else if (change->record_type == LC_POUCH_STATE_RECORD_STATE_META &&
+               prior && prior->found == change->found &&
+               prior->has_query_hidden == change->has_query_hidden &&
+               prior->query_hidden == change->query_hidden &&
+               prior->query_index_seq) {
+      query_index_seq = prior->query_index_seq;
+    }
+  }
+  projected.query_index_seq = query_index_seq;
+  projected.has_query_index_seq = 1;
+  if (object_record ||
+      ((change->record_type == LC_POUCH_STATE_RECORD_STATE_META ||
+        change->record_type == LC_POUCH_STATE_RECORD_STATE_DELETE) &&
+       prior_object)) {
+    projected.record_type = change->found ? LC_POUCH_STATE_RECORD_OBJECT_PUT
+                                          : LC_POUCH_STATE_RECORD_OBJECT_DELETE;
+  } else if (change->record_type == LC_POUCH_STATE_RECORD_STATE_META) {
+    projected.record_type = LC_POUCH_STATE_RECORD_STATE_META;
+  } else {
+    projected.record_type = change->found ? LC_POUCH_STATE_RECORD_STATE_PUT
+                                          : LC_POUCH_STATE_RECORD_STATE_DELETE;
+  }
+  *out = projected;
+  return 1;
+}
+
+size_t
+lc_pouch_storage_state_slot_find(const lc_pouch_storage_state_slot *slots,
+                                 size_t count, uint64_t id) {
+  size_t low = 0, high = count;
+  while (low < high) {
+    size_t mid = low + (high - low) / 2;
+    if (slots[mid].id < id)
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  return low < count && slots[low].id == id ? low : count;
+}
+
+static void lc_pouch_state_slot_dirty(lc_pouch_namespace_logstore *cache,
+                                      const lc_pouch_state_cache_record *row) {
+  if (row->storage_slot) {
+    size_t at = lc_pouch_storage_state_slot_find(
+        cache->storage_slots, cache->storage_slot_count, row->storage_slot);
+    if (at < cache->storage_slot_count)
+      cache->storage_slots[at].incarnation = 0;
+  }
+}
+static void lc_pouch_state_cache_remove(lc_pouch *pouch,
+                                        lc_pouch_namespace_logstore *cache,
+                                        lc_pouch_state_cache_record *record) {
+  lc_pouch_state_cache_record **bucket;
+  size_t at;
+  lc_pouch_state_order_remove(cache, record);
+  *record->link = record->next;
+  if (record->next)
+    record->next->link = record->link;
+  bucket = &cache->record_buckets[lc_pouch_state_cache_key_hash(record->key) %
+                                  cache->record_bucket_count];
+  while (*bucket != record)
+    bucket = &(*bucket)->bucket_next;
+  *bucket = record->bucket_next;
+  if (record->storage_slot) {
+    at = lc_pouch_storage_state_slot_find(
+        cache->storage_slots, cache->storage_slot_count, record->storage_slot);
+    if (at < cache->storage_slot_count) {
+      --cache->storage_slot_count;
+      memmove(cache->storage_slots + at, cache->storage_slots + at + 1,
+              (cache->storage_slot_count - at) * sizeof(*cache->storage_slots));
+    }
+  }
+  --cache->record_count;
+  lc_pouch_state_cache_record_body_clear(&pouch->allocator, cache, record);
+  lc_pouch_state_cache_record_cleanup(&pouch->allocator, record);
+}
+
 static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
                                             lc_pouch_namespace_logstore *ns,
                                             const lc_pouch_state_entry *entry,
+                                            uint64_t selected_slot,
                                             lc_error *error) {
   lc_pouch_state_cache_record *record;
+  lc_pouch_state_entry current, projected;
   char *key;
   char *content_type;
   char *etag;
@@ -5426,8 +5825,6 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   char *descriptor;
   unsigned char *metadata;
   lc_pouch_generation query_index_seq;
-  int entry_object_record;
-  int prior_object_record;
   int rc;
 
   memset(&payload_span, 0, sizeof(payload_span));
@@ -5436,8 +5833,6 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   has_record_ref = 0;
   metadata = NULL;
   query_index_seq = 0UL;
-  entry_object_record = 0;
-  prior_object_record = 0;
   if (entry == NULL || !entry->seen || entry->key == NULL) {
     return LC_OK;
   }
@@ -5446,64 +5841,37 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
                         "pouch state metadata blob requires bytes", NULL, NULL,
                         "pouch");
   }
+  if (entry->lifetime > entry->index_seq)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch key lifetime exceeds its index sequence", NULL,
+                        NULL, "pouch");
+  /* Every valid canonical record consumes its namespace allocation, even
+   * when an older payload generation cannot replace the current key. Query
+   * freshness still follows only the accepted public projection below. */
+  if (entry->index_seq > ns->max_version) {
+    ns->max_version = entry->index_seq;
+  }
   if (entry->control) {
-    if (entry->index_seq > ns->max_version) {
-      ns->max_version = entry->index_seq;
-    }
     if (entry->query_index_seq > ns->max_query_index_seq) {
       ns->max_query_index_seq = entry->query_index_seq;
     }
     return LC_OK;
   }
+  if (entry->payload_span.present && !entry->lifetime)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch body has no key lifetime", NULL, NULL, "pouch");
   record = lc_pouch_state_cache_record_find(ns, entry->key);
-  entry_object_record =
-      lc_pouch_state_record_type_is_object(entry->record_type) ||
-      entry->object_link;
-  prior_object_record = record != NULL && lc_pouch_state_record_type_is_object(
-                                              record->record_type);
-  if (record != NULL) {
-    lc_pouch_state_entry current;
-
-    memset(&current, 0, sizeof(current));
-    current.seen = 1;
-    current.version = record->version;
-    current.index_seq = record->index_seq;
-    current.record_type = record->record_type;
-    if (!lc_pouch_state_entry_supersedes(entry, &current)) {
-      return LC_OK;
-    }
-  }
-  /* Internal objects never become public query state. STATE_META only changes
-   * lease/application metadata. A metadata-only record is the durable
-   * placeholder for a newly acquired lease, not a document: it remains
-   * query-neutral until a later state put supplies a body. Once a body exists,
-   * retain the prior public generation across lease metadata changes. */
-  if (lc_pouch_state_key_is_staged(entry->key)) {
-    query_index_seq = 0UL;
-  } else if (entry->has_query_index_seq) {
-    query_index_seq = entry->query_index_seq;
-  } else {
-    query_index_seq = entry->index_seq;
-    if (entry_object_record && record != NULL) {
-      query_index_seq = record->query_index_seq;
-    } else if (entry_object_record) {
-      query_index_seq = 0UL;
-    } else if ((entry->record_type == LC_POUCH_STATE_RECORD_STATE_META ||
-                entry->record_type == LC_POUCH_STATE_RECORD_STATE_DELETE) &&
-               prior_object_record) {
-      query_index_seq = record->query_index_seq;
-    } else if (entry->record_type == LC_POUCH_STATE_RECORD_STATE_META &&
-               !entry->payload_span.present &&
-               (record == NULL || !record->payload_span.present)) {
-      query_index_seq = record != NULL ? record->query_index_seq : 0UL;
-    } else if (entry->record_type == LC_POUCH_STATE_RECORD_STATE_META &&
-               record != NULL && record->found == entry->found &&
-               record->has_query_hidden == entry->has_query_hidden &&
-               record->query_hidden == entry->query_hidden &&
-               record->query_index_seq != 0UL) {
-      query_index_seq = record->query_index_seq;
-    }
-  }
+  if (selected_slot && record && record->storage_slot &&
+      record->storage_slot != selected_slot)
+    return lc_error_set(error, LC_ERR_PENDING, 0L,
+                        "checkpoint changed a key's slot identity", NULL, NULL,
+                        "pouch");
+  lc_pouch_state_entry_borrow_cache_record(selected_slot ? NULL : record,
+                                           &current);
+  if (!lc_pouch_state_entry_project(&current, entry, &projected))
+    return LC_OK;
+  entry = &projected;
+  query_index_seq = entry->query_index_seq;
   if (record == NULL) {
     rc = lc_pouch_state_cache_record_index_ensure(pouch, ns,
                                                   ns->record_count + 1U, error);
@@ -5525,7 +5893,11 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
                           NULL, NULL);
     }
     record->next = ns->records;
+    record->link = &ns->records;
+    if (record->next)
+      record->next->link = &record->next;
     ns->records = record;
+    lc_pouch_state_order_insert(ns, record);
     ++ns->record_count;
     if (ns->record_buckets != NULL && ns->record_bucket_count > 0U) {
       size_t bucket;
@@ -5597,7 +5969,7 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   }
   if (record->body_cache != NULL &&
       (!entry->found || !record->found || record->version != entry->version ||
-       record->bytes != entry->bytes ||
+       record->lifetime != entry->lifetime || record->bytes != entry->bytes ||
        record->cipher_bytes != entry->cipher_bytes ||
        !lc_pouch_state_string_equal(record->etag, entry->etag) ||
        record->payload_span.present != entry->payload_span.present ||
@@ -5651,6 +6023,7 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   record->metadata = metadata;
   record->metadata_length = entry->metadata_length;
   record->index_seq = entry->index_seq;
+  record->lifetime = entry->lifetime;
   record->query_index_seq = query_index_seq;
   record->version = entry->version;
   record->bytes = entry->bytes;
@@ -5661,23 +6034,11 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   record->query_hidden = entry->query_hidden;
   record->staged_delete_marker = entry->staged_delete_marker;
   record->found = entry->found;
-  if (entry_object_record) {
-    record->record_type = entry->found ? LC_POUCH_STATE_RECORD_OBJECT_PUT
-                                       : LC_POUCH_STATE_RECORD_OBJECT_DELETE;
-  } else if ((entry->record_type == LC_POUCH_STATE_RECORD_STATE_META ||
-              entry->record_type == LC_POUCH_STATE_RECORD_STATE_DELETE) &&
-             prior_object_record) {
-    record->record_type = entry->found ? LC_POUCH_STATE_RECORD_OBJECT_PUT
-                                       : LC_POUCH_STATE_RECORD_OBJECT_DELETE;
-  } else if (entry->record_type == LC_POUCH_STATE_RECORD_STATE_META) {
-    record->record_type = LC_POUCH_STATE_RECORD_STATE_META;
-  } else {
-    record->record_type = entry->found ? LC_POUCH_STATE_RECORD_STATE_PUT
-                                       : LC_POUCH_STATE_RECORD_STATE_DELETE;
-  }
-  if (entry->index_seq > ns->max_version) {
-    ns->max_version = entry->index_seq;
-  }
+  record->record_type = entry->record_type;
+  if (selected_slot)
+    record->storage_slot = selected_slot;
+  else
+    lc_pouch_state_slot_dirty(ns, record);
   if (query_index_seq > ns->max_query_index_seq) {
     ns->max_query_index_seq = query_index_seq;
   }
@@ -5742,6 +6103,7 @@ static int lc_pouch_state_entry_from_cache_record(
                         NULL);
   }
   out->index_seq = record->index_seq;
+  out->lifetime = record->lifetime;
   out->query_index_seq = record->query_index_seq;
   out->has_query_index_seq = 1;
   out->version = record->version;
@@ -5777,6 +6139,7 @@ static void lc_pouch_state_entry_borrow_cache_record(
   out->metadata = record->metadata;
   out->metadata_length = record->metadata_length;
   out->index_seq = record->index_seq;
+  out->lifetime = record->lifetime;
   out->query_index_seq = record->query_index_seq;
   out->has_query_index_seq = 1;
   out->version = record->version;
@@ -5887,77 +6250,38 @@ int lc_pouch_state_compaction_throttle(lc_pouch *pouch, size_t bytes,
   return LC_OK;
 }
 
-static int lc_pouch_state_copy_file_span_to_fd_crc(
-    lc_pouch *pouch, const char *path, uint64_t offset, uint64_t length, int fd,
-    unsigned char *buffer, unsigned long *stored_crc, lc_error *error) {
+typedef struct lc_pouch_state_snapshot_input {
+  lc_source source;
+  lc_pouch *pouch;
+  const char *path;
   uint64_t remaining;
-  int in_fd;
-  int rc;
+  int fd;
+} lc_pouch_state_snapshot_input;
 
-  if (path == NULL || buffer == NULL || stored_crc == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch span copy requires path, buffer and crc output",
-                        NULL, NULL, "pouch");
+static size_t lc_pouch_state_snapshot_input_read(lc_source *source,
+                                                 void *buffer, size_t count,
+                                                 lc_error *error) {
+  lc_pouch_state_snapshot_input *input = source->impl;
+  ssize_t got;
+  if ((uint64_t)count > input->remaining)
+    count = (size_t)input->remaining;
+  if (!count)
+    return 0;
+  do {
+    got = read(input->fd, buffer, count);
+  } while (got < 0 && errno == EINTR);
+  if (got <= 0) {
+    lc_error_set(error, got ? LC_ERR_TRANSPORT : LC_ERR_PROTOCOL, 0L,
+                 got ? "failed to read pouch payload span"
+                     : "pouch payload span is truncated",
+                 got ? strerror(errno) : NULL, input->path, "pouch");
+    return 0;
   }
-  if ((off_t)offset < 0 || (uint64_t)(off_t)offset != offset) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch span copy offset exceeds local limit", NULL,
-                        NULL, "pouch");
-  }
-  in_fd = open(path, O_RDONLY);
-  if (in_fd < 0) {
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to open pouch payload span", strerror(errno),
-                        path, "pouch");
-  }
-  if (lseek(in_fd, (off_t)offset, SEEK_SET) < 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to seek pouch payload span", strerror(errno),
-                      path, "pouch");
-    close(in_fd);
-    return rc;
-  }
-  remaining = length;
-  *stored_crc = (unsigned long)crc32(0L, Z_NULL, 0);
-  rc = LC_OK;
-  while (remaining > 0UL) {
-    size_t want;
-    ssize_t got;
-
-    want = remaining < (uint64_t)LC_POUCH_STATE_FILE_CHUNK_BYTES
-               ? (size_t)remaining
-               : LC_POUCH_STATE_FILE_CHUNK_BYTES;
-    got = read(in_fd, buffer, want);
-    if (got < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to read pouch payload span", strerror(errno),
-                        path, "pouch");
-      break;
-    }
-    if (got == 0) {
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch payload span is truncated", NULL, path, "pouch");
-      break;
-    }
-    *stored_crc = (unsigned long)crc32((uLong)*stored_crc, buffer, (uInt)got);
-    rc = lc_pouch_state_write_all(fd, buffer, (size_t)got, error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_compaction_throttle(pouch, (size_t)got, error);
-    }
-    if (rc != LC_OK) {
-      break;
-    }
-    remaining -= (uint64_t)got;
-  }
-  if (close(in_fd) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch payload span", strerror(errno),
-                      path, "pouch");
-  }
-  return rc;
+  if (lc_pouch_state_compaction_throttle(input->pouch, (size_t)got, error) !=
+      LC_OK)
+    return 0;
+  input->remaining -= (uint64_t)got;
+  return (size_t)got;
 }
 
 static void lc_pouch_state_put16(unsigned char *out, unsigned long value) {
@@ -6032,7 +6356,8 @@ static int lc_pouch_state_record_header_encode(
   lc_pouch_record_header header;
 
   if ((key_len > 0U && key == NULL) || (meta_len > 0U && meta == NULL) ||
-      key_len > 0xFFFFFFFFUL || meta_len > 0xFFFFFFFFUL) {
+      key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+      meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch state record prefix is invalid", NULL, NULL,
                         "pouch");
@@ -6048,106 +6373,17 @@ static int lc_pouch_state_record_header_encode(
   return LC_OK;
 }
 
-static int lc_pouch_state_record_write_header(
-    int fd, unsigned char type, const void *key, size_t key_len,
-    const unsigned char *meta, size_t meta_len, uint64_t payload_len,
-    unsigned long payload_crc, unsigned long flags, lc_error *error) {
-  unsigned char encoded[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  int rc;
-
-  rc = lc_pouch_state_record_header_encode(type, key, key_len, meta, meta_len,
-                                           payload_len, payload_crc, flags,
-                                           encoded, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  return lc_pouch_state_write_all(fd, encoded, sizeof(encoded), error);
-}
-
-static int lc_pouch_state_writev_all(int fd, const struct iovec *parts,
-                                     int part_count, lc_error *error) {
-  struct iovec pending[LC_POUCH_STATE_WRITEV_MAX_PARTS];
-  int pending_count;
-  int index;
-
-  if (parts == NULL || part_count <= 0 ||
-      part_count > LC_POUCH_STATE_WRITEV_MAX_PARTS) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch vectored state write requires valid parts", NULL,
-                        NULL, "pouch");
-  }
-  for (index = 0; index < part_count; ++index) {
-    pending[index] = parts[index];
-  }
-  index = 0;
-  pending_count = part_count;
-  while (pending_count > 0) {
-    ssize_t written;
-    size_t consumed;
-
-    written = writev(fd, pending + index, pending_count);
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to write pouch state record", strerror(errno),
-                          NULL, "pouch");
-    }
-    if (written == 0) {
-      errno = EIO;
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to write pouch state record", strerror(errno),
-                          NULL, "pouch");
-    }
-    consumed = (size_t)written;
-    while (pending_count > 0 && consumed >= pending[index].iov_len) {
-      consumed -= pending[index].iov_len;
-      ++index;
-      --pending_count;
-    }
-    if (pending_count > 0 && consumed > 0U) {
-      pending[index].iov_base = (char *)pending[index].iov_base + consumed;
-      pending[index].iov_len -= consumed;
-    }
-  }
-  return LC_OK;
-}
-
 static int lc_pouch_state_record_write_prefix(
     int fd, unsigned char type, const void *key, size_t key_len,
     const unsigned char *meta, size_t meta_len, uint64_t payload_len,
     unsigned long payload_crc, unsigned long flags, lc_error *error) {
-  unsigned char encoded[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  struct iovec parts[3];
-  int part_count;
-  int rc;
-
-  rc = lc_pouch_state_record_header_encode(type, key, key_len, meta, meta_len,
-                                           payload_len, payload_crc, flags,
-                                           encoded, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  part_count = 0;
-  parts[part_count].iov_base = encoded;
-  parts[part_count].iov_len = sizeof(encoded);
-  ++part_count;
-  if (key_len > 0U) {
-    parts[part_count].iov_base = (void *)key;
-    parts[part_count].iov_len = key_len;
-    ++part_count;
-  }
-  if (meta_len > 0U) {
-    parts[part_count].iov_base = (void *)meta;
-    parts[part_count].iov_len = meta_len;
-    ++part_count;
-  }
-  return lc_pouch_state_writev_all(fd, parts, part_count, error);
+  return lc_pouch_record_write_prefix(lc_pouch_record_file_io(fd), type, key,
+                                      key_len, meta, meta_len, payload_len,
+                                      payload_crc, flags, error);
 }
 
 static int lc_pouch_state_record_write_complete(
-    int fd, unsigned char type, const void *key, size_t key_len,
+    lc_pouch_record_io io, unsigned char type, const void *key, size_t key_len,
     const unsigned char *meta, size_t meta_len, const unsigned char *payload,
     size_t payload_len, unsigned long payload_crc, lc_error *error) {
   unsigned char encoded[LC_POUCH_STATE_RECORD_HEADER_BYTES];
@@ -6186,7 +6422,7 @@ static int lc_pouch_state_record_write_complete(
     parts[part_count].iov_len = payload_len;
     ++part_count;
   }
-  return lc_pouch_state_writev_all(fd, parts, part_count, error);
+  return lc_pouch_record_io_append(io, parts, part_count, error);
 }
 
 /* Batch only already-encoded inline metadata records. A bounded aggregate
@@ -6195,8 +6431,8 @@ static int lc_pouch_state_record_write_complete(
  * pending-header lifecycle and never enter either path. Fifteen iovecs stays
  * below the POSIX minimum IOV_MAX. */
 static int lc_pouch_state_record_write_prefix_batch(
-    int fd, const lc_pouch_state_binary_append_item *items, size_t item_count,
-    lc_error *error) {
+    lc_pouch_record_io io, const lc_pouch_state_binary_append_item *items,
+    size_t item_count, lc_error *error) {
   unsigned char headers[LC_POUCH_STATE_WRITEV_BATCH_RECORDS]
                        [LC_POUCH_STATE_RECORD_HEADER_BYTES];
   struct iovec parts[LC_POUCH_STATE_WRITEV_MAX_PARTS];
@@ -6264,7 +6500,9 @@ static int lc_pouch_state_record_write_prefix_batch(
           inline_offset += item->meta_len;
         }
       }
-      rc = lc_pouch_state_write_all(fd, inline_bytes, inline_length, error);
+      parts[0].iov_base = inline_bytes;
+      parts[0].iov_len = inline_length;
+      rc = lc_pouch_record_io_append(io, parts, 1, error);
       lc_free_with_allocator(NULL, inline_bytes);
       return rc;
     }
@@ -6300,7 +6538,7 @@ static int lc_pouch_state_record_write_prefix_batch(
         ++part_count;
       }
     }
-    rc = lc_pouch_state_writev_all(fd, parts, part_count, error);
+    rc = lc_pouch_record_io_append(io, parts, part_count, error);
     if (rc != LC_OK) {
       return rc;
     }
@@ -6315,45 +6553,9 @@ static int lc_pouch_state_record_finalize(
     int fd, uint64_t record_offset, unsigned char type, const void *key,
     size_t key_len, const unsigned char *meta, size_t meta_len,
     uint64_t payload_len, unsigned long payload_crc, lc_error *error) {
-  struct iovec parts[2];
-  int part_count;
-  int rc;
-
-  if ((key_len > 0U && key == NULL) || (meta_len > 0U && meta == NULL) ||
-      key_len > 0xFFFFFFFFUL || meta_len > 0xFFFFFFFFUL ||
-      record_offset > LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch state record finalization is invalid", NULL,
-                        NULL, "pouch");
-  }
-  rc = lc_pouch_state_fd_seek(
-      fd, record_offset + LC_POUCH_STATE_RECORD_HEADER_BYTES,
-      "failed to rewrite pouch state record metadata", error);
-  part_count = 0;
-  if (key_len > 0U) {
-    parts[part_count].iov_base = (void *)key;
-    parts[part_count].iov_len = key_len;
-    ++part_count;
-  }
-  if (meta_len > 0U) {
-    parts[part_count].iov_base = (void *)meta;
-    parts[part_count].iov_len = meta_len;
-    ++part_count;
-  }
-  if (rc == LC_OK && part_count > 0) {
-    rc = lc_pouch_state_writev_all(fd, parts, part_count, error);
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_fd_seek(fd, record_offset,
-                                "failed to publish pouch state record header",
-                                error);
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_record_write_header(fd, type, key, key_len, meta,
-                                            meta_len, payload_len, payload_crc,
-                                            0UL, error);
-  }
-  return rc;
+  return lc_pouch_record_finalize(lc_pouch_record_file_io(fd), record_offset,
+                                  type, key, key_len, meta, meta_len,
+                                  payload_len, payload_crc, error);
 }
 
 static int lc_pouch_state_file_size(const char *path, uint64_t *size,
@@ -6380,101 +6582,6 @@ static int lc_pouch_state_file_size(const char *path, uint64_t *size,
                         "pouch");
   }
   *size = (uint64_t)st.st_size;
-  return LC_OK;
-}
-
-static int lc_pouch_state_candidate_open_error(const char *path,
-                                               const char *phase, int cause,
-                                               lc_error *error) {
-  const char *reason = strerror(cause);
-  size_t capacity = strlen(path) + strlen(phase) + strlen(reason) + 64U;
-  char *detail = lc_alloc_with_allocator(NULL, capacity);
-  int rc;
-  if (detail != NULL)
-    (void)snprintf(detail, capacity, "phase=%s errno=%d path=%s: %s", phase,
-                   cause, path, reason);
-  rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                    "failed to open pouch compaction candidate",
-                    detail != NULL ? detail : reason, NULL, "pouch");
-  lc_free_with_allocator(NULL, detail);
-  return rc;
-}
-
-static int lc_pouch_state_file_checksum(const char *path, const char *phase,
-                                        uint64_t expected_size,
-                                        unsigned char *buffer,
-                                        unsigned long *checksum,
-                                        lc_error *error) {
-  struct stat st;
-  uint64_t read_total;
-  unsigned long value;
-  ssize_t got;
-  int fd;
-
-  if (path == NULL || buffer == NULL || checksum == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch state checksum requires path, buffer and output",
-                        NULL, NULL, NULL);
-  }
-#ifdef LOCKDC_TEST_BUILD
-  if (lc_pouch_test_candidate_open_errno != NULL) {
-    int cause = lc_pouch_test_candidate_open_errno(path, phase);
-    if (cause != 0) {
-      errno = cause;
-      fd = -1;
-    } else
-      fd = open(path, O_RDONLY);
-  } else
-#endif
-    fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    return lc_pouch_state_candidate_open_error(path, phase, errno, error);
-  }
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-      (uint64_t)st.st_size != expected_size) {
-    (void)close(fd);
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch compaction candidate changed", NULL, NULL,
-                        "pouch");
-  }
-  value = (unsigned long)crc32(0L, Z_NULL, 0);
-  read_total = 0U;
-  for (;;) {
-    got = read(fd, buffer, LC_POUCH_STATE_FILE_CHUNK_BYTES);
-    if (got < 0) {
-      int saved_errno;
-
-      saved_errno = errno;
-      (void)close(fd);
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to read pouch compaction candidate",
-                          strerror(saved_errno), NULL, "pouch");
-    }
-    if (got == 0) {
-      break;
-    }
-    if ((uint64_t)got > expected_size - read_total) {
-      (void)close(fd);
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch compaction candidate changed", NULL, NULL,
-                          "pouch");
-    }
-    value = (unsigned long)crc32((uLong)value, buffer, (uInt)got);
-    read_total += (uint64_t)got;
-  }
-  if (fstat(fd, &st) != 0 || st.st_size < 0 ||
-      (uint64_t)st.st_size != expected_size || read_total != expected_size) {
-    (void)close(fd);
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch compaction candidate changed", NULL, NULL,
-                        "pouch");
-  }
-  if (close(fd) != 0) {
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to close pouch compaction candidate",
-                        strerror(errno), NULL, "pouch");
-  }
-  *checksum = value;
   return LC_OK;
 }
 
@@ -6580,6 +6687,20 @@ static int lc_pouch_state_meta_trailer(const unsigned char *meta,
                                        size_t meta_len, size_t *trailer_offset,
                                        int *has_query_index_seq,
                                        lc_error *error);
+static int lc_pouch_state_meta_set_lifetime(unsigned char *, size_t, uint64_t,
+                                            lc_error *);
+
+/* Collection journals have their own identity and generation. Their wire
+ * trailer has always needed only the index fields. Layout 1 state also uses
+ * this shorter trailer when recovering a previously started conversion. */
+static size_t lc_pouch_state_remove_lifetime(unsigned char *meta, size_t length,
+                                             int has_query_index_seq) {
+  size_t trailer = has_query_index_seq
+                       ? LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES
+                       : LC_POUCH_STATE_INDEX_TRAILER_BYTES;
+  memmove(meta + length - trailer, meta + length - trailer + 8U, trailer - 8U);
+  return length - 8U;
+}
 
 static int lc_pouch_state_reserve_index_records(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
@@ -6606,19 +6727,23 @@ static int lc_pouch_state_reserve_index_records(
     *first_index_out = 0UL;
   }
   if (pouch == NULL || ns == NULL || manifest == NULL ||
-      manifest->namespace_path == NULL || count == 0UL) {
+      (pouch->storage.ops == NULL && manifest->namespace_path == NULL) ||
+      count == 0UL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch state index reservation requires context", NULL,
                         NULL, "pouch");
   }
   single_writer = lc_pouch_single_writer_enabled(pouch);
-  if (single_writer) {
+  if (pouch->storage.ops != NULL || single_writer) {
     cache = lc_pouch_namespace_logstore_find(pouch, ns, 1, error);
     if (cache == NULL) {
       return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
     }
-    rc = lc_pouch_state_clean_checkpoint_invalidate(
-        pouch, cache, manifest->namespace_path, query_index_changed, error);
+    rc = pouch->storage.ops != NULL
+             ? LC_OK
+             : lc_pouch_state_clean_checkpoint_invalidate(
+                   pouch, cache, manifest->namespace_path, query_index_changed,
+                   error);
     if (rc != LC_OK) {
       return rc;
     }
@@ -6638,12 +6763,14 @@ static int lc_pouch_state_reserve_index_records(
       if (first_index_out != NULL) {
         *first_index_out = base + 1UL;
       }
-      /* The exclusive owner has one resident allocator, so its projection is
-       * authoritative while live. A normal close checkpoints this value for
-       * the next cold index read; abort or recovery replays finalized records.
-       * The sequence file remains a shared-root allocator. */
+      /* A typed owner has refreshed the projection under namespace authority.
+       * The exclusive multifile owner has one resident allocator. */
       return LC_OK;
     }
+    if (pouch->storage.ops != NULL)
+      return lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "container index reservation requires a projection",
+                          NULL, NULL, "pouch");
   }
   shared_mutation_held =
       !single_writer && lc_pouch_state_shared_mutation_is_held(pouch);
@@ -6665,8 +6792,8 @@ static int lc_pouch_state_reserve_index_records(
                         NULL, "pouch");
   }
   if (!shared_mutation_held) {
-    rc = lc_pouch_state_process_namespace_mutex_lock(pouch, ns, &sequence_mutex,
-                                                     error);
+    rc = lc_pouch_state_process_namespace_mutex_lock(pouch, ns, 1,
+                                                     &sequence_mutex, error);
     if (rc != LC_OK) {
       lc_free_with_allocator(&pouch->allocator, sequence_path);
       return rc;
@@ -6805,6 +6932,52 @@ cleanup:
   return rc;
 }
 
+static int lc_pouch_state_batch_prefix(void *context, size_t index,
+                                       lc_pouch_record_header *header,
+                                       const void **key, const void **metadata,
+                                       lc_error *error) {
+  const lc_pouch_state_binary_append_item *items = context;
+  (void)error;
+  memset(header, 0, sizeof(*header));
+  header->type = items[index].record_type;
+  header->key_len = items[index].key_len;
+  header->meta_len = items[index].meta_len;
+  *key = items[index].key;
+  *metadata = items[index].meta;
+  return LC_OK;
+}
+
+/* Layout 1 stored the same index and query fields without a lifetime.
+ * Normalize only the private metadata buffer. File offsets still use the
+ * original prefix length, and import assigns lifetimes during replay. */
+static int lc_pouch_state_expand_legacy_trailer(unsigned char *meta,
+                                                size_t capacity, size_t *length,
+                                                lc_error *error) {
+  size_t trailer_bytes = LC_POUCH_LEGACY_INDEX_TRAILER_BYTES;
+  size_t offset;
+  if (!meta || *length < trailer_bytes || *length > capacity ||
+      capacity - *length < 8U)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "legacy pouch state trailer exceeds its bound", NULL,
+                        NULL, "pouch");
+  if (*length >= trailer_bytes + LC_POUCH_STATE_QUERY_EXTENSION_BYTES &&
+      lc_pouch_state_get32(meta + *length - trailer_bytes) ==
+          LC_POUCH_STATE_QUERY_INDEX_TRAILER_MAGIC)
+    trailer_bytes += LC_POUCH_STATE_QUERY_EXTENSION_BYTES;
+  offset = *length - trailer_bytes;
+  if (lc_pouch_state_get32(meta + offset) != LC_POUCH_STATE_INDEX_TRAILER_MAGIC)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "legacy pouch state trailer is invalid", NULL, NULL,
+                        "pouch");
+  memmove(meta + offset + 8U, meta + offset, trailer_bytes);
+  memset(meta + offset, 0, 8U);
+  *length += 8U;
+  return LC_OK;
+}
+static void lc_pouch_state_batch_retired(void *context, size_t index) {
+  lc_pouch_state_binary_append_item *items = context;
+  items[index].retired = 1;
+}
 static int lc_pouch_state_append_binary_records_locked(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
     lc_pouch_state_binary_append_item *items, size_t item_count,
@@ -6824,6 +6997,11 @@ static int lc_pouch_state_append_binary_records_locked(
   uint64_t appended_end;
   size_t index;
   int query_index_changed;
+  enum lc_pouch_storage_append_mode storage_mode;
+  lc_pouch_storage_batch storage_batch;
+  lc_pouch_storage_append storage_append = {0};
+  void *metadata_plan;
+  lc_pouch_record_io record_io;
 
   if (pouch == NULL || ns == NULL || manifest == NULL || items == NULL ||
       item_count == 0U) {
@@ -6832,12 +7010,14 @@ static int lc_pouch_state_append_binary_records_locked(
                         NULL, NULL, "pouch");
   }
   segment_path = NULL;
+  metadata_plan = NULL;
+  fd = -1;
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
   single_writer = lc_pouch_single_writer_enabled(pouch);
   manifest_from_cache =
-      single_writer && cache != NULL && cache->initialized &&
-      cache->active_segment_leaf != NULL && manifest->active_segment != NULL &&
-      manifest->segment_leaves == NULL &&
+      pouch->storage.ops == NULL && single_writer && cache != NULL &&
+      cache->initialized && cache->active_segment_leaf != NULL &&
+      manifest->active_segment != NULL && manifest->segment_leaves == NULL &&
       strcmp(cache->active_segment_leaf, manifest->active_segment) == 0;
   retain_active_append_fd = 0;
   append_started = 0;
@@ -6847,10 +7027,22 @@ static int lc_pouch_state_append_binary_records_locked(
   segment_size = 0U;
   appended_end = 0U;
   query_index_changed = 0;
+  storage_mode = LC_POUCH_STORAGE_APPEND_MAINTENANCE;
+  /* A terminal staged decision and its tombstones discharge owned work.
+   * Lease clearing is explicitly classified by its validated logical caller.
+   * Payload links and ordinary metadata still preserve the foreground floor.
+   */
   rc = LC_OK;
   for (index = 0U; index < item_count; ++index) {
     size_t trailer_offset;
     int has_query_index_seq;
+
+    if (items[index].record_type != LC_POUCH_STATE_RECORD_STATE_DELETE &&
+        items[index].record_type != LC_POUCH_STATE_RECORD_OBJECT_DELETE &&
+        items[index].record_type != LC_POUCH_STATE_RECORD_DECISION &&
+        !(items[index].maintenance_completion &&
+          items[index].record_type == LC_POUCH_STATE_RECORD_STATE_META))
+      storage_mode = LC_POUCH_STORAGE_APPEND_COMPLETE;
 
     rc = lc_pouch_state_meta_trailer(items[index].meta, items[index].meta_len,
                                      &trailer_offset, &has_query_index_seq,
@@ -6865,8 +7057,8 @@ static int lc_pouch_state_append_binary_records_locked(
     }
     if ((items[index].key_len > 0U && items[index].key == NULL) ||
         (items[index].meta_len > 0U && items[index].meta == NULL) ||
-        items[index].key_len > 0xFFFFFFFFUL ||
-        items[index].meta_len > 0xFFFFFFFFUL) {
+        items[index].key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+        items[index].meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES) {
       return lc_error_set(error, LC_ERR_INVALID, 0L,
                           "pouch binary record batch item is invalid", NULL,
                           NULL, "pouch");
@@ -6885,36 +7077,89 @@ static int lc_pouch_state_append_binary_records_locked(
       query_index_changed = 1;
     }
   }
-  if (rc == LC_OK && !manifest_from_cache) {
-    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
-    memset(manifest, 0, sizeof(*manifest));
-    rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path,
-                                          ns, manifest, NULL, NULL, error);
-  }
-  if (rc == LC_OK && !manifest_from_cache) {
-    segment_path =
-        lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
-                                  "segments", manifest->active_segment);
-    if (segment_path == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch state segment path", NULL,
+  if (pouch->storage.ops != NULL) {
+    /* Never inspect a borrowed manifest captured before the append gate:
+     * another completed writer may have rotated or invalidated its owner. */
+    storage_batch.count = item_count;
+    storage_batch.prefix = lc_pouch_state_batch_prefix;
+    storage_batch.context = items;
+    rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+    if (rc == LC_OK && (!pouch->storage.ops->metadata ||
+                        !pouch->storage.ops->metadata->begin ||
+                        !pouch->storage.ops->metadata->commit ||
+                        !pouch->storage.ops->metadata->close))
+      rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                        "typed owner has no atomic metadata capability", NULL,
                         NULL, "pouch");
+    if (rc == LC_OK) {
+      cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+      /* Keep ordinary NoSync changes with their canonical history. Leave
+       * staged decisions and protected lease completion in typed metadata. */
+      if (!pouch->durable_sync && !pouch->storage.coordinated_namespaces &&
+          cache->active_segment_id && item_count == 1 && items[0].key != NULL &&
+          !items[0].maintenance_completion &&
+          !lc_pouch_state_key_is_staged(items[0].key) &&
+          (items[0].record_type == LC_POUCH_STATE_RECORD_STATE_META ||
+           items[0].record_type == LC_POUCH_STATE_RECORD_STATE_DELETE ||
+           items[0].record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE)) {
+        rc = lc_pouch_state_storage_append_open(
+            pouch, cache, record_size, LC_POUCH_STORAGE_APPEND_METADATA,
+            &storage_batch, manifest, &storage_append, &segment_size, error);
+        /* The typed transaction can still discharge work without rotating or
+         * granting stream space. The append has published no record. */
+        if (rc == LC_ERR_PENDING || rc == LC_ERR_INVALID) {
+          lc_error_cleanup(error);
+          rc = LC_OK;
+        }
+      }
+      if (rc == LC_OK && !storage_append.handle)
+        rc = pouch->storage.ops->metadata->begin(
+            pouch->storage.context, cache->storage_namespace, storage_mode,
+            &storage_batch, record_size, &metadata_plan, error);
     }
-  }
-  if (rc == LC_OK && !single_writer) {
-    cache = lc_pouch_namespace_logstore_find(pouch, ns, 1, error);
-    if (cache == NULL) {
-      rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
-    } else {
-      rc = lc_pouch_state_cache_refresh_for_mode(pouch, cache, manifest, error);
+    if (rc == LC_OK && metadata_plan) {
+      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
+      rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, manifest, error);
     }
-  }
-  if (rc == LC_OK &&
-      !(single_writer && cache != NULL && cache->initialized &&
-        cache->active_segment_leaf != NULL &&
-        strcmp(cache->active_segment_leaf, manifest->active_segment) == 0)) {
-    rc = lc_pouch_state_repair_active_tail_locked(
-        pouch, ns, manifest, segment_path, manifest->active_segment, error);
+    if (rc != LC_OK) {
+      if (metadata_plan)
+        pouch->storage.ops->metadata->close(pouch->storage.context,
+                                            metadata_plan);
+      return rc;
+    }
+  } else {
+    if (rc == LC_OK && !manifest_from_cache) {
+      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
+      memset(manifest, 0, sizeof(*manifest));
+      rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path,
+                                            ns, manifest, NULL, NULL, error);
+    }
+    if (rc == LC_OK && !manifest_from_cache) {
+      segment_path =
+          lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
+                                    "segments", manifest->active_segment);
+      if (segment_path == NULL) {
+        rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                          "failed to allocate pouch state segment path", NULL,
+                          NULL, "pouch");
+      }
+    }
+    if (rc == LC_OK && !single_writer) {
+      cache = lc_pouch_namespace_logstore_find(pouch, ns, 1, error);
+      if (cache == NULL) {
+        rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+      } else {
+        rc = lc_pouch_state_cache_refresh_for_mode(pouch, cache, manifest,
+                                                   error);
+      }
+    }
+    if (rc == LC_OK &&
+        !(single_writer && cache != NULL && cache->initialized &&
+          cache->active_segment_leaf != NULL &&
+          strcmp(cache->active_segment_leaf, manifest->active_segment) == 0)) {
+      rc = lc_pouch_state_repair_active_tail_locked(
+          pouch, ns, manifest, segment_path, manifest->active_segment, error);
+    }
   }
   if (rc == LC_OK) {
     rc = lc_pouch_state_reserve_index_records(
@@ -6936,8 +7181,13 @@ static int lc_pouch_state_append_binary_records_locked(
       rc = lc_pouch_state_meta_set_index_sequences(
           &pouch->allocator, &items[index].meta, &items[index].meta_len,
           record_index, query_index_seq, error);
+      if (rc == LC_OK && items[index].lifetime_from_index)
+        rc = lc_pouch_state_meta_set_lifetime(
+            items[index].meta, items[index].meta_len, record_index, error);
     }
   }
+  if (pouch->storage.ops != NULL)
+    goto binary_append_ready;
   if (rc == LC_OK) {
     if (cache != NULL && cache->initialized &&
         cache->active_segment_leaf != NULL &&
@@ -7004,8 +7254,17 @@ static int lc_pouch_state_append_binary_records_locked(
   if (rc == LC_OK) {
     /* Finalized metadata records are replayable immediately. Arm rollback
      * before any write so partial writev failures discard this batch too. */
+    record_io = lc_pouch_record_file_io(fd);
+  }
+binary_append_ready:
+  if (rc == LC_OK) {
     append_started = 1;
-    rc = lc_pouch_state_record_write_prefix_batch(fd, items, item_count, error);
+    if (pouch->storage.ops == NULL || storage_append.handle) {
+      if (storage_append.handle)
+        record_io = storage_append.io;
+      rc = lc_pouch_state_record_write_prefix_batch(record_io, items,
+                                                    item_count, error);
+    }
   }
 #ifdef LOCKDC_TEST_BUILD
   if (rc == LC_OK && lc_pouch_test_after_metadata_batch_append_hook != NULL) {
@@ -7014,10 +7273,31 @@ static int lc_pouch_state_append_binary_records_locked(
   }
 #endif
   if (rc == LC_OK) {
-    rc = lc_pouch_state_defer_fsync(pouch, fd, error);
+    if (storage_append.handle) {
+      rc = lc_pouch_record_io_tail(storage_append.io, &appended_end, error);
+      if (rc == LC_OK)
+        rc = pouch->storage.ops->append_commit(
+            pouch->storage.context, &storage_append,
+            lc_pouch_state_storage_commit_mode(pouch), error);
+      if (rc == LC_OK)
+        lc_pouch_state_storage_append_publish(pouch, cache, manifest,
+                                              &storage_append, appended_end);
+    } else if (pouch->storage.ops != NULL) {
+      lc_pouch_storage_metadata_result result = {0};
+      if (item_count > 1U) {
+        result.retired = lc_pouch_state_batch_retired;
+        result.context = items;
+      }
+      rc = pouch->storage.ops->metadata->commit(
+          pouch->storage.context, metadata_plan, &storage_batch,
+          lc_pouch_state_storage_commit_mode(pouch), &result, error);
+      if (rc == LC_OK && pouch->storage.coordinated_namespaces)
+        cache->storage_checkpoint_epoch = result.checkpoint_epoch;
+    } else
+      rc = lc_pouch_state_defer_fsync(pouch, fd, error);
   }
-  if (rc == LC_OK && cache != NULL && cache->initialized &&
-      cache->active_segment_leaf != NULL &&
+  if (pouch->storage.ops == NULL && rc == LC_OK && cache != NULL &&
+      cache->initialized && cache->active_segment_leaf != NULL &&
       strcmp(cache->active_segment_leaf, manifest->active_segment) == 0) {
     lc_error cache_error;
 
@@ -7031,18 +7311,23 @@ static int lc_pouch_state_append_binary_records_locked(
     }
     lc_error_cleanup(&cache_error);
   }
-  if (!retain_active_append_fd && fd >= 0 && close(fd) != 0 && rc == LC_OK) {
+  if (pouch->storage.ops == NULL && !retain_active_append_fd && fd >= 0 &&
+      close(fd) != 0 && rc == LC_OK) {
     rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                       "failed to close pouch state segment", strerror(errno),
                       NULL, NULL);
   }
-  if (rc != LC_OK && append_started) {
+  if (rc != LC_OK && append_started && pouch->storage.ops == NULL) {
     if (retain_active_append_fd) {
       lc_pouch_state_append_fd_rollback(fd, segment_size, 1);
     } else {
       lc_pouch_state_truncate_path_best_effort(segment_path, segment_size);
     }
   }
+  if (metadata_plan)
+    pouch->storage.ops->metadata->close(pouch->storage.context, metadata_plan);
+  if (storage_append.handle)
+    pouch->storage.ops->append_close(pouch->storage.context, &storage_append);
   lc_free_with_allocator(&pouch->allocator, segment_path);
   return rc;
 }
@@ -7076,7 +7361,8 @@ static int lc_pouch_state_append_binary_record(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
     unsigned char record_type, const void *key, size_t key_len,
     unsigned char *meta, size_t meta_len, lc_pouch_generation query_index_seq,
-    int query_index_from_index, lc_error *error) {
+    int query_index_from_index, int lifetime_from_index,
+    int maintenance_completion, lc_error *error) {
   lc_pouch_state_binary_append_item item;
 
   memset(&item, 0, sizeof(item));
@@ -7087,6 +7373,8 @@ static int lc_pouch_state_append_binary_record(
   item.meta_len = meta_len;
   item.query_index_seq = query_index_seq;
   item.query_index_from_index = query_index_from_index;
+  item.lifetime_from_index = lifetime_from_index;
+  item.maintenance_completion = maintenance_completion;
   return lc_pouch_state_append_binary_records(pouch, ns, manifest, &item, 1U,
                                               error);
 }
@@ -7143,7 +7431,7 @@ static int lc_pouch_state_meta_trailer(const unsigned char *meta,
                                        size_t meta_len, size_t *trailer_offset,
                                        int *has_query_index_seq,
                                        lc_error *error) {
-  size_t legacy_trailer_offset;
+  size_t index_trailer_offset;
   size_t query_trailer_offset;
 
   if (meta == NULL || trailer_offset == NULL || has_query_index_seq == NULL ||
@@ -7153,19 +7441,19 @@ static int lc_pouch_state_meta_trailer(const unsigned char *meta,
                         "pouch");
   }
   if (meta_len >= LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES) {
-    legacy_trailer_offset = meta_len - LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES;
-    query_trailer_offset = meta_len - LC_POUCH_STATE_INDEX_TRAILER_BYTES;
-    if (lc_pouch_state_get32(meta + legacy_trailer_offset) ==
+    index_trailer_offset = meta_len - LC_POUCH_STATE_QUERY_INDEX_TRAILER_BYTES;
+    query_trailer_offset = meta_len - LC_POUCH_STATE_QUERY_EXTENSION_BYTES;
+    if (lc_pouch_state_get32(meta + index_trailer_offset + 8U) ==
             LC_POUCH_STATE_INDEX_TRAILER_MAGIC &&
         lc_pouch_state_get32(meta + query_trailer_offset) ==
             LC_POUCH_STATE_QUERY_INDEX_TRAILER_MAGIC) {
-      *trailer_offset = legacy_trailer_offset;
+      *trailer_offset = index_trailer_offset;
       *has_query_index_seq = 1;
       return LC_OK;
     }
   }
   *trailer_offset = meta_len - LC_POUCH_STATE_INDEX_TRAILER_BYTES;
-  if (lc_pouch_state_get32(meta + *trailer_offset) !=
+  if (lc_pouch_state_get32(meta + *trailer_offset + 8U) !=
       LC_POUCH_STATE_INDEX_TRAILER_MAGIC) {
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch state metadata index trailer is invalid", NULL,
@@ -7173,6 +7461,35 @@ static int lc_pouch_state_meta_trailer(const unsigned char *meta,
   }
   *has_query_index_seq = 0;
   return LC_OK;
+}
+
+static int lc_pouch_state_meta_set_lifetime(unsigned char *meta, size_t length,
+                                            uint64_t lifetime,
+                                            lc_error *error) {
+  size_t offset;
+  int has_query;
+  int rc =
+      lc_pouch_state_meta_trailer(meta, length, &offset, &has_query, error);
+  if (rc == LC_OK)
+    lc_pouch_state_put64(meta + offset, lifetime);
+  return rc;
+}
+
+static int lc_pouch_state_meta_lifetime(const unsigned char *meta,
+                                        size_t length, uint64_t index,
+                                        uint64_t *out, lc_error *error) {
+  size_t offset;
+  int has_query;
+  int rc =
+      lc_pouch_state_meta_trailer(meta, length, &offset, &has_query, error);
+  if (rc == LC_OK) {
+    *out = lc_pouch_state_get64(meta + offset);
+    if (*out > index)
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch key lifetime exceeds its index sequence", NULL,
+                        NULL, "pouch");
+  }
+  return rc;
 }
 
 static int lc_pouch_state_meta_set_index_seq(unsigned char *meta,
@@ -7189,7 +7506,7 @@ static int lc_pouch_state_meta_set_index_seq(unsigned char *meta,
     return rc;
   }
   (void)has_query_index_seq;
-  lc_pouch_state_put64(meta + trailer_offset + 4U, (uint64_t)index_seq);
+  lc_pouch_state_put64(meta + trailer_offset + 12U, (uint64_t)index_seq);
   return LC_OK;
 }
 
@@ -7213,7 +7530,7 @@ static int lc_pouch_state_meta_index_seq(const unsigned char *meta,
   }
   (void)has_query_index_seq;
   rc = lc_pouch_state_decode_generation(
-      lc_pouch_state_get64(meta + trailer_offset + 4U), out, error);
+      lc_pouch_state_get64(meta + trailer_offset + 12U), out, error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -7246,7 +7563,7 @@ static int lc_pouch_state_meta_query_index_seq(const unsigned char *meta,
     return rc;
   }
   rc = lc_pouch_state_decode_generation(
-      lc_pouch_state_get64(meta + trailer_offset + 16U), out, error);
+      lc_pouch_state_get64(meta + trailer_offset + 24U), out, error);
   if (rc == LC_OK) {
     *present = 1;
   }
@@ -7280,19 +7597,19 @@ static int lc_pouch_state_meta_set_index_sequences(
     rc = lc_pouch_state_meta_set_index_seq(*meta_io, *meta_length_io, index_seq,
                                            error);
     if (rc == LC_OK) {
-      lc_pouch_state_put64(*meta_io + trailer_offset + 16U,
+      lc_pouch_state_put64(*meta_io + trailer_offset + 24U,
                            (uint64_t)query_index_seq);
     }
     return rc;
   }
   if (*meta_length_io > LC_POUCH_STATE_RECORD_META_MAX_BYTES -
-                            LC_POUCH_STATE_INDEX_TRAILER_BYTES) {
+                            LC_POUCH_STATE_QUERY_EXTENSION_BYTES) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch state metadata cannot retain query sequence",
                         NULL, NULL, "pouch");
   }
   extended = (unsigned char *)lc_alloc_with_allocator(
-      allocator, *meta_length_io + LC_POUCH_STATE_INDEX_TRAILER_BYTES);
+      allocator, *meta_length_io + LC_POUCH_STATE_QUERY_EXTENSION_BYTES);
   if (extended == NULL) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to extend pouch state metadata", NULL, NULL,
@@ -7301,7 +7618,7 @@ static int lc_pouch_state_meta_set_index_sequences(
   if (trailer_offset + LC_POUCH_STATE_INDEX_TRAILER_BYTES != *meta_length_io) {
     lc_free_with_allocator(allocator, extended);
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch snapshot metadata legacy trailer is invalid",
+                        "pouch snapshot metadata index trailer is invalid",
                         NULL, NULL, "pouch");
   }
   rc = lc_pouch_state_meta_set_index_seq(*meta_io, *meta_length_io, index_seq,
@@ -7317,7 +7634,7 @@ static int lc_pouch_state_meta_set_index_sequences(
                        (uint64_t)query_index_seq);
   lc_free_with_allocator(allocator, *meta_io);
   *meta_io = extended;
-  *meta_length_io += LC_POUCH_STATE_INDEX_TRAILER_BYTES;
+  *meta_length_io += LC_POUCH_STATE_QUERY_EXTENSION_BYTES;
   return LC_OK;
 }
 
@@ -7464,7 +7781,8 @@ static int lc_pouch_state_encode_payload_meta_into(
   if (retention != 0) {
     lc_pouch_state_put64(cursor, (uint64_t)retention);
   }
-  lc_pouch_state_put32(meta + length - LC_POUCH_STATE_INDEX_TRAILER_BYTES,
+  lc_pouch_state_put64(meta + length - LC_POUCH_STATE_INDEX_TRAILER_BYTES, 0U);
+  lc_pouch_state_put32(meta + length - LC_POUCH_STATE_INDEX_TRAILER_BYTES + 8U,
                        LC_POUCH_STATE_INDEX_TRAILER_MAGIC);
   lc_pouch_state_put64(meta + length - 8U, 0U);
   *out = meta;
@@ -7488,6 +7806,54 @@ static int lc_pouch_state_encode_payload_meta(
       staged_delete_marker, retention, NULL, 0, out, out_length, error);
 }
 
+static uint64_t lc_pouch_state_delete_bytes(uint64_t key, uint64_t etag) {
+  return LC_POUCH_RECORD_HEADER_BYTES + key + 18 + etag +
+         LC_POUCH_STATE_INDEX_TRAILER_BYTES +
+         LC_POUCH_STATE_QUERY_EXTENSION_BYTES;
+}
+uint64_t lc_pouch_state_entry_delete_bytes(const lc_pouch_state_entry *entry) {
+  return entry && entry->key && entry->found && !entry->control
+             ? lc_pouch_state_delete_bytes(
+                   strlen(entry->key), entry->etag ? strlen(entry->etag) : 0)
+             : 0;
+}
+int lc_pouch_state_record_delete_bound(unsigned char type, uint64_t key_bytes,
+                                       const void *metadata, size_t meta_bytes,
+                                       uint64_t *out, lc_error *error) {
+  const unsigned char *meta = metadata;
+  uint64_t fields;
+  if (!out || key_bytes > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+      meta_bytes > LC_POUCH_STATE_RECORD_META_MAX_BYTES)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "canonical deletion bound requires a bounded prefix",
+                        NULL, NULL, "pouch");
+  *out = 0;
+  if (type == LC_POUCH_STATE_RECORD_STATE_DELETE ||
+      type == LC_POUCH_STATE_RECORD_OBJECT_DELETE ||
+      type == LC_POUCH_STATE_RECORD_DECISION ||
+      type == LC_POUCH_STATE_RECORD_HIGH_WATER)
+    return LC_OK;
+  if ((type != LC_POUCH_STATE_RECORD_STATE_PUT &&
+       type != LC_POUCH_STATE_RECORD_OBJECT_PUT &&
+       type != LC_POUCH_STATE_RECORD_STATE_LINK &&
+       type != LC_POUCH_STATE_RECORD_STATE_META) ||
+      !key_bytes || !meta ||
+      meta_bytes < LC_POUCH_STATE_PAYLOAD_META_FIXED_BYTES)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "canonical deletion bound has invalid payload metadata",
+                        NULL, NULL, "pouch");
+  fields = (uint64_t)LC_POUCH_STATE_PAYLOAD_META_FIXED_BYTES +
+           lc_pouch_state_get16(meta + 62) + lc_pouch_state_get16(meta + 64) +
+           lc_pouch_state_get32(meta + 66) + lc_pouch_state_get16(meta + 70) +
+           lc_pouch_state_get16(meta + 72);
+  if (fields > meta_bytes)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "canonical deletion bound metadata is truncated", NULL,
+                        NULL, "pouch");
+  *out =
+      lc_pouch_state_delete_bytes(key_bytes, lc_pouch_state_get16(meta + 64));
+  return LC_OK;
+}
 static int lc_pouch_state_encode_delete_meta(
     const lc_allocator *allocator, lc_pouch_generation version,
     lc_pouch_unix_seconds updated_at_unix, const char *etag,
@@ -7515,9 +7881,9 @@ static int lc_pouch_state_encode_delete_meta(
   lc_pouch_state_put64(meta + 8, (uint64_t)updated_at_unix);
   lc_pouch_state_put16(meta + 16, (unsigned long)etag_len);
   memcpy(meta + 18, etag, etag_len);
-  lc_pouch_state_put32(meta + 18U + etag_len,
+  lc_pouch_state_put32(meta + 26U + etag_len,
                        LC_POUCH_STATE_INDEX_TRAILER_MAGIC);
-  lc_pouch_state_put64(meta + 22U + etag_len, 0U);
+  lc_pouch_state_put64(meta + 30U + etag_len, 0U);
   *out = meta;
   *out_length = 18U + etag_len + LC_POUCH_STATE_INDEX_TRAILER_BYTES;
   return LC_OK;
@@ -7561,9 +7927,9 @@ static int lc_pouch_state_encode_decision_meta(
   lc_pouch_state_put16(meta + 16, (unsigned long)etag_len);
   meta[18] = decision_code;
   memcpy(meta + 19, etag, etag_len);
-  lc_pouch_state_put32(meta + 19U + etag_len,
+  lc_pouch_state_put32(meta + 27U + etag_len,
                        LC_POUCH_STATE_INDEX_TRAILER_MAGIC);
-  lc_pouch_state_put64(meta + 23U + etag_len, 0U);
+  lc_pouch_state_put64(meta + 31U + etag_len, 0U);
   *out = meta;
   *out_length = 19U + etag_len + LC_POUCH_STATE_INDEX_TRAILER_BYTES;
   return LC_OK;
@@ -7580,12 +7946,16 @@ static int lc_pouch_state_decode_retention_meta(const unsigned char *meta,
   int has_query_sequence;
   int rc;
   *out = 0;
-  if ((meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_RETENTION) == 0U)
-    return LC_OK;
   rc = lc_pouch_state_meta_trailer(meta, meta_len, &trailer_offset,
                                    &has_query_sequence, error);
   if (rc != LC_OK)
     return rc;
+  if (consumed_len > trailer_offset)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch state metadata overlaps its lifetime trailer",
+                        NULL, NULL, "pouch");
+  if ((meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_RETENTION) == 0U)
+    return LC_OK;
   if (consumed_len > trailer_offset || trailer_offset - consumed_len < 8U)
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch state retention metadata is truncated", NULL,
@@ -7745,25 +8115,14 @@ static int lc_pouch_state_decode_payload_meta(
                           "pouch state put payload metadata is invalid", NULL,
                           NULL, "pouch");
     }
-    rc = lc_pouch_state_payload_span_set(
-        allocator, &entry->payload_span, ref_container, ref_record_offset,
-        ref_offset, ref_length, ref_crc, error);
-    if (rc != LC_OK) {
-      lc_pouch_state_entry_cleanup(allocator, entry);
-      lc_free_with_allocator(allocator, ref_container);
-      return rc;
-    }
-  } else {
-    rc = lc_pouch_state_payload_span_set(
-        allocator, &entry->payload_span, ref_container, ref_record_offset,
-        ref_offset, ref_length, ref_crc, error);
-    if (rc != LC_OK) {
-      lc_pouch_state_entry_cleanup(allocator, entry);
-      lc_free_with_allocator(allocator, ref_container);
-      return rc;
-    }
   }
-  lc_free_with_allocator(allocator, ref_container);
+  /* Transfer the decoded, validated name into the owning entry. */
+  entry->payload_span.container_leaf = ref_container;
+  entry->payload_span.record_offset = ref_record_offset;
+  entry->payload_span.payload_offset = ref_offset;
+  entry->payload_span.payload_length = ref_length;
+  entry->payload_span.payload_crc = ref_crc;
+  entry->payload_span.present = 1;
   cursor += ref_container_len;
 payload_ref_decoded:
   entry->payload_context =
@@ -7804,13 +8163,6 @@ payload_ref_decoded:
     cursor += side_metadata_len;
     consumed_len += side_metadata_len;
   }
-  rc = lc_pouch_state_decode_retention_meta(
-      meta, meta_len, consumed_len, lc_pouch_state_key_is_staged(entry->key),
-      &entry->retention, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return rc;
-  }
   if (entry->key == NULL || entry->content_type == NULL ||
       entry->etag == NULL ||
       (record_type != LC_POUCH_STATE_RECORD_STATE_META &&
@@ -7820,7 +8172,17 @@ payload_ref_decoded:
     lc_pouch_state_entry_cleanup(allocator, entry);
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
   }
+  rc = lc_pouch_state_decode_retention_meta(
+      meta, meta_len, consumed_len, lc_pouch_state_key_is_staged(entry->key),
+      &entry->retention, error);
+  if (rc != LC_OK) {
+    lc_pouch_state_entry_cleanup(allocator, entry);
+    return rc;
+  }
   rc = lc_pouch_state_meta_index_seq(meta, meta_len, &entry->index_seq, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_lifetime(meta, meta_len, entry->index_seq,
+                                      &entry->lifetime, error);
   if (rc != LC_OK) {
     lc_pouch_state_entry_cleanup(allocator, entry);
     return rc;
@@ -7845,7 +8207,8 @@ payload_ref_decoded:
       (meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_STAGED_DELETE) != 0U;
   entry->object_link =
       (meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK) != 0U;
-  if (entry->object_link && record_type != LC_POUCH_STATE_RECORD_STATE_LINK) {
+  if (entry->object_link && record_type != LC_POUCH_STATE_RECORD_STATE_LINK &&
+      record_type != LC_POUCH_STATE_RECORD_STATE_META) {
     lc_pouch_state_entry_cleanup(allocator, entry);
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch object-link metadata has invalid record type",
@@ -7864,125 +8227,98 @@ payload_ref_decoded:
   return LC_OK;
 }
 
-static int lc_pouch_state_decode_delete_meta(
-    const lc_allocator *allocator, const unsigned char *key, size_t key_len,
-    const unsigned char *meta, size_t meta_len, unsigned char record_type,
-    const char *container_leaf, uint64_t record_offset,
-    lc_pouch_state_entry *entry, lc_error *error) {
-  lc_pouch_generation version;
-  unsigned long etag_len;
-  int rc;
+static int lc_pouch_state_terminal_fields(const lc_pouch_record_header *header,
+                                          const unsigned char *key,
+                                          const unsigned char *meta,
+                                          lc_pouch_state_terminal *terminal,
+                                          lc_error *error) {
+  int decision = header->type == LC_POUCH_STATE_RECORD_DECISION;
+  size_t fixed = decision ? 19U : 18U;
+  size_t trailer;
+  int has_query, rc;
 
-  version = 0UL;
-  etag_len = 0UL;
-  if (meta_len < 18U) {
+  memset(terminal, 0, sizeof(*terminal));
+  if (header->meta_len < fixed)
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state delete metadata is truncated", NULL, NULL,
-                        "pouch");
-  }
-  rc = lc_pouch_state_decode_generation(lc_pouch_state_get64(meta), &version,
-                                        error);
-  if (rc != LC_OK) {
+                        "pouch terminal record metadata is truncated", NULL,
+                        NULL, "pouch");
+  rc = lc_pouch_state_meta_trailer(meta, header->meta_len, &trailer, &has_query,
+                                   error);
+  if (rc != LC_OK)
     return rc;
-  }
-  etag_len = lc_pouch_state_get16(meta + 16);
-  if (18U + etag_len > meta_len) {
+  terminal->etag_bytes = lc_pouch_state_get16(meta + 16);
+  if (fixed + terminal->etag_bytes > (decision ? header->meta_len : trailer))
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state delete etag is truncated", NULL, NULL,
+                        "pouch terminal etag is truncated", NULL, NULL,
                         "pouch");
+  terminal->index_seq = lc_pouch_state_get64(meta + trailer + 12U);
+  if (!terminal->index_seq)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch state metadata index sequence is invalid", NULL,
+                        NULL, "pouch");
+  if (decision) {
+    if (meta[18] == 1U)
+      terminal->decision = LC_POUCH_STATE_DECISION_COMMITTED;
+    else if (meta[18] == 2U)
+      terminal->decision = LC_POUCH_STATE_DECISION_DISCARDED;
+    else
+      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                          "pouch state decision value is invalid", NULL, NULL,
+                          "pouch");
+  } else {
+    terminal->lifetime = lc_pouch_state_get64(meta + trailer);
+    if (terminal->lifetime > terminal->index_seq)
+      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                          "pouch key lifetime exceeds its index sequence", NULL,
+                          NULL, "pouch");
+    terminal->has_query_index_seq = has_query;
+    if (has_query)
+      terminal->query_index_seq = lc_pouch_state_get64(meta + trailer + 24U);
+    terminal->updated_at_unix =
+        lc_pouch_state_decode_unix_seconds(lc_pouch_state_get64(meta + 8U));
   }
-  lc_pouch_state_entry_cleanup(allocator, entry);
-  entry->key = lc_pouch_state_bytes_to_string(allocator, key, key_len, error);
-  entry->etag =
-      lc_pouch_state_bytes_to_string(allocator, meta + 18, etag_len, error);
-  if (entry->key == NULL || entry->etag == NULL) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
-  }
-  rc = lc_pouch_state_meta_index_seq(meta, meta_len, &entry->index_seq, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return rc;
-  }
-  rc = lc_pouch_state_meta_query_index_seq(meta, meta_len,
-                                           &entry->query_index_seq,
-                                           &entry->has_query_index_seq, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return rc;
-  }
-  entry->version = version;
-  entry->updated_at_unix =
-      lc_pouch_state_decode_unix_seconds(lc_pouch_state_get64(meta + 8));
-  entry->seen = 1;
-  entry->found = 0;
-  entry->record_type = record_type;
-  rc = lc_pouch_state_record_ref_set(
-      allocator, &entry->record_container_leaf, &entry->record_offset,
-      &entry->has_record_ref, container_leaf, record_offset, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return rc;
-  }
+  terminal->key = key;
+  terminal->key_bytes = header->key_len;
+  terminal->etag = meta + fixed;
+  terminal->version = lc_pouch_state_get64(meta);
+  terminal->type = header->type;
   return LC_OK;
 }
 
-static int lc_pouch_state_decode_decision_meta(
-    const lc_allocator *allocator, const unsigned char *key, size_t key_len,
-    const unsigned char *meta, size_t meta_len, lc_pouch_state_entry *entry,
-    lc_error *error) {
-  lc_pouch_generation version;
-  unsigned long etag_len;
-  const char *decision;
-  int rc;
-
-  version = 0UL;
-  etag_len = 0UL;
-  decision = NULL;
-  if (meta_len < 19U) {
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state decision metadata is truncated", NULL,
-                        NULL, "pouch");
-  }
-  rc = lc_pouch_state_decode_generation(lc_pouch_state_get64(meta), &version,
-                                        error);
-  if (rc != LC_OK) {
+static int lc_pouch_state_decode_terminal(
+    const lc_allocator *allocator, const lc_pouch_record_header *header,
+    const unsigned char *key, const unsigned char *meta, const char *leaf,
+    uint64_t offset, lc_pouch_state_entry *entry, lc_error *error) {
+  lc_pouch_state_terminal terminal;
+  int rc = lc_pouch_state_terminal_fields(header, key, meta, &terminal, error);
+  if (rc != LC_OK)
     return rc;
-  }
-  etag_len = lc_pouch_state_get16(meta + 16);
-  if (19U + etag_len > meta_len) {
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state decision etag is truncated", NULL, NULL,
-                        "pouch");
-  }
-  if (meta[18] == 1U) {
-    decision = LC_POUCH_STATE_DECISION_COMMITTED;
-  } else if (meta[18] == 2U) {
-    decision = LC_POUCH_STATE_DECISION_DISCARDED;
-  } else {
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state decision value is invalid", NULL, NULL,
-                        "pouch");
-  }
   lc_pouch_state_entry_cleanup(allocator, entry);
-  entry->key = lc_pouch_state_bytes_to_string(allocator, key, key_len, error);
-  entry->etag =
-      lc_pouch_state_bytes_to_string(allocator, meta + 19, etag_len, error);
-  entry->decision = lc_strdup_with_allocator(allocator, decision);
-  if (entry->key == NULL || entry->etag == NULL || entry->decision == NULL) {
-    lc_pouch_state_entry_cleanup(allocator, entry);
-    return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
-  }
-  rc = lc_pouch_state_meta_index_seq(meta, meta_len, &entry->index_seq, error);
+  entry->key = lc_pouch_state_bytes_to_string(allocator, terminal.key,
+                                              terminal.key_bytes, error);
+  entry->etag = lc_pouch_state_bytes_to_string(allocator, terminal.etag,
+                                               terminal.etag_bytes, error);
+  if (terminal.decision)
+    entry->decision = lc_strdup_with_allocator(allocator, terminal.decision);
+  if (!entry->key || !entry->etag || (terminal.decision && !entry->decision))
+    rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  if (rc == LC_OK && !terminal.decision)
+    rc = lc_pouch_state_record_ref_set(
+        allocator, &entry->record_container_leaf, &entry->record_offset,
+        &entry->has_record_ref, leaf, offset, error);
   if (rc != LC_OK) {
     lc_pouch_state_entry_cleanup(allocator, entry);
     return rc;
   }
-  entry->version = version;
   entry->seen = 1;
-  entry->found = 0;
-  entry->control = 1;
-  entry->record_type = LC_POUCH_STATE_RECORD_DECISION;
+  entry->control = terminal.decision != NULL;
+  entry->record_type = terminal.type;
+  entry->version = terminal.version;
+  entry->index_seq = terminal.index_seq;
+  entry->lifetime = terminal.lifetime;
+  entry->query_index_seq = terminal.query_index_seq;
+  entry->has_query_index_seq = terminal.has_query_index_seq;
+  entry->updated_at_unix = terminal.updated_at_unix;
   return LC_OK;
 }
 
@@ -8056,12 +8392,10 @@ static int lc_pouch_state_decode_record(
         payload_crc, entry, error);
   case LC_POUCH_STATE_RECORD_STATE_DELETE:
   case LC_POUCH_STATE_RECORD_OBJECT_DELETE:
-    return lc_pouch_state_decode_delete_meta(
-        allocator, key, header->key_len, meta, header->meta_len, header->type,
-        container_leaf, record_offset, entry, error);
   case LC_POUCH_STATE_RECORD_DECISION:
-    return lc_pouch_state_decode_decision_meta(
-        allocator, key, header->key_len, meta, header->meta_len, entry, error);
+    return lc_pouch_state_decode_terminal(allocator, header, key, meta,
+                                          container_leaf, record_offset, entry,
+                                          error);
   case LC_POUCH_STATE_RECORD_HIGH_WATER:
     return lc_pouch_state_decode_high_water_meta(
         allocator, meta, header->meta_len, entry, error);
@@ -8072,207 +8406,901 @@ static int lc_pouch_state_decode_record(
   }
 }
 
-static int lc_pouch_state_read_next_record(
-    FILE *fp, const lc_allocator *allocator, const char *container_leaf,
-    int allow_truncated_tail, int verify_payload, unsigned char **scratch,
-    uint64_t file_size, lc_pouch_state_entry *entry, int *found,
-    int *truncated_tail, lc_error *error) {
-  lc_pouch_record_header header;
-  unsigned char encoded[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  unsigned char *key;
-  unsigned char *meta;
-  unsigned char *payload_buffer;
-  uint64_t remaining;
-  uint64_t payload_offset;
-  uint64_t payload_length;
-  uint64_t record_start;
-  unsigned long crc;
-  size_t got;
-  off_t position;
-  int rc;
-
-  key = NULL;
-  meta = NULL;
-  payload_offset = 0U;
-  payload_length = 0U;
-  record_start = 0U;
-  crc = 0UL;
-  if (fp == NULL || allocator == NULL || entry == NULL || found == NULL ||
-      truncated_tail == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch state record read requires inputs", NULL, NULL,
-                        "pouch");
-  }
-  *found = 0;
-  *truncated_tail = 0;
-  position = ftello(fp);
-  if (position < 0) {
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to read pouch state record offset",
-                        strerror(errno), NULL, "pouch");
-  }
-  record_start = (uint64_t)position;
-  got = fread(encoded, 1U, sizeof(encoded), fp);
-  if (got == 0U) {
-    if (ferror(fp)) {
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to read pouch state segment", strerror(errno),
-                          NULL, "pouch");
-    }
-    return LC_OK;
-  }
-  if (got != sizeof(encoded)) {
-    if (allow_truncated_tail && !ferror(fp)) {
-      *truncated_tail = 1;
-      return LC_OK;
-    }
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state segment record header is truncated", NULL,
-                        NULL, "pouch");
-  }
-  rc = lc_pouch_record_header_decode(encoded, &header, error);
-  if (rc != LC_OK) {
+static int lc_pouch_state_record_fields(const unsigned char *encoded,
+                                        uint64_t bytes,
+                                        lc_pouch_record_header *header,
+                                        uint64_t *payload, lc_error *error) {
+  uint64_t offset = LC_POUCH_RECORD_HEADER_BYTES;
+  int rc = lc_pouch_record_header_decode(encoded, header, error);
+  *payload = 0;
+  if (rc != LC_OK)
     return rc;
-  }
-  if ((header.flags & ~LC_POUCH_RECORD_FLAG_PENDING) != 0UL) {
+  if (header->flags & ~LC_POUCH_RECORD_FLAG_PENDING)
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch state segment record flags are invalid", NULL,
                         NULL, "pouch");
-  }
-  if ((header.flags & LC_POUCH_RECORD_FLAG_PENDING) != 0UL) {
-    if (allow_truncated_tail) {
-      *truncated_tail = 1;
-      return LC_OK;
-    }
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state segment contains pending record", NULL,
-                        NULL, "pouch");
-  }
-  if (header.key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
-      header.meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES) {
+  if (header->flags & LC_POUCH_RECORD_FLAG_PENDING)
+    return LC_OK;
+  if (header->key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+      header->meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES)
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch state segment record exceeds local limits", NULL,
                         NULL, "pouch");
+  if (header->key_len > bytes - offset)
+    return LC_OK;
+  offset += header->key_len;
+  if (header->meta_len > bytes - offset)
+    return LC_OK;
+  offset += header->meta_len;
+  if (header->payload_len <= bytes - offset)
+    *payload = offset;
+  return LC_OK;
+}
+
+static int lc_pouch_state_record_select(
+    const lc_allocator *allocator, const lc_pouch_record_header *header,
+    const unsigned char *key, const unsigned char *meta, const char *leaf,
+    uint64_t start, uint64_t payload, lc_pouch_state_entry *entry,
+    lc_error *error) {
+  lc_pouch_state_entry candidate;
+  int rc;
+  memset(&candidate, 0, sizeof(candidate));
+  rc = lc_pouch_state_decode_record(allocator, header, key, meta, leaf, start,
+                                    payload, header->payload_len,
+                                    header->payload_crc, &candidate, error);
+  if (rc == LC_OK) {
+    lc_pouch_state_entry_cleanup(allocator, entry);
+    *entry = candidate;
+  } else
+    lc_pouch_state_entry_cleanup(allocator, &candidate);
+  return rc;
+}
+
+static int lc_pouch_state_record_span(const unsigned char *span, size_t bytes,
+                                      lc_pouch_record_header *header,
+                                      uint64_t *payload, lc_error *error) {
+  int rc;
+  *payload = 0;
+  if (bytes >= LC_POUCH_RECORD_HEADER_BYTES) {
+    rc = lc_pouch_state_record_fields(span, bytes, header, payload, error);
+    if (rc != LC_OK)
+      return rc;
   }
-  if (header.key_len > 0UL) {
-    key = (unsigned char *)lc_alloc_with_allocator(allocator, header.key_len);
-    if (key == NULL) {
+  if (!*payload || header->payload_len != bytes - *payload)
+    return lc_error_set(
+        error, LC_ERR_PROTOCOL, 0L,
+        "checkpoint metadata is not one complete canonical record", NULL, NULL,
+        "pouch");
+  return LC_OK;
+}
+
+int lc_pouch_state_record_decode_span(const unsigned char *span, size_t bytes,
+                                      const lc_allocator *allocator,
+                                      const char *leaf,
+                                      lc_pouch_state_entry *entry,
+                                      lc_error *error) {
+  lc_pouch_record_header header;
+  const unsigned char *key, *meta;
+  uint64_t payload;
+  int rc;
+  if (!span || !allocator || !leaf || !entry || (bytes & ~(size_t)LC_I64_MAX))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state record decode requires bounded inputs",
+                        NULL, NULL, "pouch");
+  rc = lc_pouch_state_record_span(span, bytes, &header, &payload, error);
+  if (rc != LC_OK)
+    return rc;
+  key = header.key_len ? span + LC_POUCH_RECORD_HEADER_BYTES : NULL;
+  meta = header.meta_len ? span + LC_POUCH_RECORD_HEADER_BYTES + header.key_len
+                         : NULL;
+  return lc_pouch_state_record_select(allocator, &header, key, meta, leaf, 0,
+                                      payload, entry, error);
+}
+
+int lc_pouch_state_record_decode_metadata(const lc_pouch_record_header *header,
+                                          const void *key, const void *meta,
+                                          const lc_allocator *allocator,
+                                          const char *leaf,
+                                          lc_pouch_state_entry *entry,
+                                          lc_error *error) {
+  uint64_t payload;
+  if (!header || !allocator || !leaf || !entry)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch metadata decode requires a prefix and output",
+                        NULL, NULL, "pouch");
+  if (header->flags || header->payload_len || header->payload_crc ||
+      header->key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+      header->meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES ||
+      (header->key_len && !key) || (header->meta_len && !meta))
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "invalid pouch state metadata prefix", NULL, NULL,
+                        "pouch");
+  payload = LC_POUCH_RECORD_HEADER_BYTES + header->key_len + header->meta_len;
+  return lc_pouch_state_record_select(allocator, header, key, meta, leaf, 0,
+                                      payload, entry, error);
+}
+
+int lc_pouch_state_record_terminal_span(const unsigned char *span, size_t bytes,
+                                        lc_pouch_state_terminal *out,
+                                        lc_error *error) {
+  lc_pouch_record_header header;
+  const unsigned char *key;
+  uint64_t payload;
+  int rc;
+  if (!span || !out || (bytes & ~(size_t)LC_I64_MAX))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch terminal record requires bounded inputs", NULL,
+                        NULL, "pouch");
+  out->type = 0;
+  rc = lc_pouch_state_record_span(span, bytes, &header, &payload, error);
+  if (rc != LC_OK)
+    return rc;
+  key = span + LC_POUCH_RECORD_HEADER_BYTES;
+  if (header.type != LC_POUCH_STATE_RECORD_DECISION &&
+      header.type != LC_POUCH_STATE_RECORD_STATE_DELETE &&
+      header.type != LC_POUCH_STATE_RECORD_OBJECT_DELETE) {
+    out->key = key;
+    out->key_bytes = header.key_len;
+    return LC_OK;
+  }
+  rc = lc_pouch_state_terminal_fields(&header, key, key + header.key_len, out,
+                                      error);
+  if (rc == LC_OK && (memchr(out->key, '\0', out->key_bytes) ||
+                      memchr(out->etag, '\0', out->etag_bytes)))
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                      "pouch state metadata string contains NUL", NULL, NULL,
+                      "pouch");
+  return rc;
+}
+
+int lc_pouch_state_record_read_with_crc(
+    lc_pouch_record_io io, const lc_allocator *allocator, const char *leaf,
+    uint64_t start, uint64_t end, int allow_truncated_tail, int verify_payload,
+    unsigned char **scratch, lc_pouch_state_record_crc_fn checksum,
+    int short_index_trailer, lc_pouch_state_entry *entry, uint64_t *next,
+    int *found, int *truncated_tail, lc_error *error) {
+  lc_pouch_record_header header;
+  unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
+  unsigned char *key = NULL, *meta = NULL;
+  struct iovec parts[2];
+  uint64_t payload, cursor;
+  size_t meta_capacity, meta_size;
+  unsigned long crc = 0UL;
+  int rc, legacy_trailer;
+  if (!io.ops || !io.ops->read || !allocator || !leaf || !entry || !next ||
+      !found || !truncated_tail || start > end || end > (uint64_t)LC_I64_MAX ||
+      (verify_payload && !checksum && !scratch))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state record read requires bounded inputs", NULL,
+                        NULL, "pouch");
+  *next = start;
+  *found = *truncated_tail = 0;
+  if (start == end)
+    return LC_OK;
+  if (end - start < sizeof(encoded))
+    goto truncated;
+  parts[0].iov_base = encoded;
+  parts[0].iov_len = sizeof(encoded);
+  rc = lc_pouch_record_io_read(io, start, parts, 1, error);
+  if (rc != LC_OK)
+    return rc;
+  rc = lc_pouch_state_record_fields(encoded, end - start, &header, &payload,
+                                    error);
+  if (rc != LC_OK)
+    return rc;
+  if (!payload)
+    goto truncated;
+  payload += start;
+  legacy_trailer =
+      short_index_trailer && header.type != LC_POUCH_STATE_RECORD_HIGH_WATER;
+  meta_size = header.meta_len;
+  meta_capacity = meta_size + (legacy_trailer ? 8U : 0U);
+  if (header.key_len) {
+    key = lc_alloc_with_allocator(allocator, header.key_len);
+    if (!key)
       return lc_error_set(error, LC_ERR_NOMEM, 0L,
                           "failed to allocate pouch state record key", NULL,
-                          NULL, NULL);
-    }
-    got = fread(key, 1U, header.key_len, fp);
-    if (got != header.key_len) {
-      lc_free_with_allocator(allocator, key);
-      if (allow_truncated_tail && !ferror(fp)) {
-        *truncated_tail = 1;
-        return LC_OK;
-      }
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch state segment record key is truncated", NULL,
                           NULL, "pouch");
-    }
   }
-  if (header.meta_len > 0UL) {
-    meta = (unsigned char *)lc_alloc_with_allocator(allocator, header.meta_len);
-    if (meta == NULL) {
+  if (meta_size) {
+    meta = lc_alloc_with_allocator(allocator, meta_capacity);
+    if (!meta) {
       lc_free_with_allocator(allocator, key);
       return lc_error_set(error, LC_ERR_NOMEM, 0L,
                           "failed to allocate pouch state record metadata",
-                          NULL, NULL, NULL);
-    }
-    got = fread(meta, 1U, header.meta_len, fp);
-    if (got != header.meta_len) {
-      lc_free_with_allocator(allocator, key);
-      lc_free_with_allocator(allocator, meta);
-      if (allow_truncated_tail && !ferror(fp)) {
-        *truncated_tail = 1;
-        return LC_OK;
-      }
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch state segment record metadata is truncated",
                           NULL, NULL, "pouch");
     }
   }
-  position = ftello(fp);
-  if (position < 0) {
-    lc_free_with_allocator(allocator, key);
-    lc_free_with_allocator(allocator, meta);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to read pouch state payload offset",
-                        strerror(errno), NULL, "pouch");
-  }
-  payload_offset = (uint64_t)position;
-  payload_length = header.payload_len;
-  if (payload_length > file_size ||
-      payload_offset > file_size - payload_length) {
-    lc_free_with_allocator(allocator, key);
-    lc_free_with_allocator(allocator, meta);
-    if (allow_truncated_tail) {
-      /* The active file can grow after fstat but before this header read. */
-      *truncated_tail = 1;
-      return LC_OK;
-    }
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch state segment payload is truncated", NULL, NULL,
-                        "pouch");
-  }
-  if (verify_payload) {
-    if (scratch == NULL ||
-        (*scratch == NULL &&
-         (*scratch = lc_alloc_with_allocator(allocator, 16384U)) == NULL)) {
-      lc_free_with_allocator(allocator, key);
-      lc_free_with_allocator(allocator, meta);
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate state verification scratch", NULL,
-                          NULL, "pouch");
-    }
-    payload_buffer = *scratch;
-    crc = (unsigned long)crc32(0L, Z_NULL, 0);
-    remaining = header.payload_len;
-    while (remaining > 0U) {
-      size_t want;
-
-      want = remaining > 16384U ? 16384U : (size_t)remaining;
-      got = fread(payload_buffer, 1U, want, fp);
-      if (got != want) {
-        lc_free_with_allocator(allocator, key);
-        lc_free_with_allocator(allocator, meta);
-        OPENSSL_cleanse(payload_buffer, 16384U);
-        return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                            "pouch state segment payload is truncated", NULL,
-                            NULL, "pouch");
-      }
-      crc = (unsigned long)crc32((uLong)crc, payload_buffer, (uInt)got);
-      remaining -= (uint64_t)got;
-    }
-    OPENSSL_cleanse(payload_buffer, 16384U);
-    if (crc != header.payload_crc) {
-      lc_free_with_allocator(allocator, key);
-      lc_free_with_allocator(allocator, meta);
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch state segment payload CRC mismatch", NULL,
-                          NULL, "pouch");
-    }
-  } else if (payload_length > LC_U64_MAX - payload_offset ||
-             (off_t)(payload_offset + payload_length) < 0 ||
-             (uint64_t)(off_t)(payload_offset + payload_length) !=
-                 payload_offset + payload_length ||
-             fseeko(fp, (off_t)(payload_offset + payload_length), SEEK_SET) !=
-                 0) {
-    lc_free_with_allocator(allocator, key);
-    lc_free_with_allocator(allocator, meta);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to skip pouch state payload", strerror(errno),
+  parts[0].iov_base = key;
+  parts[0].iov_len = header.key_len;
+  parts[1].iov_base = meta;
+  parts[1].iov_len = header.meta_len;
+  rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 2, error);
+  if (rc == LC_OK && verify_payload && checksum)
+    rc = checksum(io.context, payload, header.payload_len, &crc, error);
+  if (rc == LC_OK && verify_payload && !checksum) {
+    if (!*scratch)
+      *scratch = lc_alloc_with_allocator(allocator, 16384U);
+    if (!*scratch)
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to allocate state verification scratch", NULL,
                         NULL, "pouch");
+    cursor = payload;
+    while (rc == LC_OK && cursor < payload + header.payload_len) {
+      uint64_t remaining = payload + header.payload_len - cursor;
+      parts[0].iov_base = *scratch;
+      parts[0].iov_len = remaining < 16384U ? (size_t)remaining : 16384U;
+      rc = lc_pouch_record_io_read(io, cursor, parts, 1, error);
+      if (rc == LC_OK)
+        crc =
+            (unsigned long)crc32((uLong)crc, *scratch, (uInt)parts[0].iov_len);
+      cursor += parts[0].iov_len;
+    }
+    if (*scratch)
+      OPENSSL_cleanse(*scratch, 16384U);
   }
-  rc = lc_pouch_state_decode_record(
-      allocator, &header, key, meta, container_leaf, record_start,
-      payload_offset, payload_length, header.payload_crc, entry, error);
+  if (rc == LC_OK && verify_payload && crc != header.payload_crc)
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                      "pouch state segment payload CRC mismatch", NULL, NULL,
+                      "pouch");
+  if (rc == LC_OK && legacy_trailer) {
+    rc = lc_pouch_state_expand_legacy_trailer(meta, meta_capacity, &meta_size,
+                                              error);
+    if (rc == LC_OK)
+      header.meta_len = (unsigned long)meta_size;
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_record_select(allocator, &header, key, meta, leaf,
+                                      start, payload, entry, error);
   lc_free_with_allocator(allocator, key);
   lc_free_with_allocator(allocator, meta);
   if (rc == LC_OK) {
+    *next = payload + header.payload_len;
     *found = 1;
+  }
+  return rc;
+truncated:
+  if (allow_truncated_tail) {
+    *truncated_tail = 1;
+    return LC_OK;
+  }
+  return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                      "pouch state segment record is incomplete", NULL, NULL,
+                      "pouch");
+}
+
+int lc_pouch_state_record_read(
+    lc_pouch_record_io io, const lc_allocator *allocator, const char *leaf,
+    uint64_t start, uint64_t end, int allow_truncated_tail, int verify_payload,
+    unsigned char **scratch, lc_pouch_state_entry *entry, uint64_t *next,
+    int *found, int *truncated_tail, lc_error *error) {
+  return lc_pouch_state_record_read_with_crc(
+      io, allocator, leaf, start, end, allow_truncated_tail, verify_payload,
+      scratch, NULL, 0, entry, next, found, truncated_tail, error);
+}
+
+static int lc_pouch_state_record_sink_write(lc_sink *sink, const void *bytes,
+                                            size_t count, lc_error *error) {
+  lc_pouch_record_io *io = sink->impl;
+  struct iovec part;
+  part.iov_base = (void *)bytes;
+  part.iov_len = count;
+  return lc_pouch_record_io_append(*io, &part, 1, error) == LC_OK;
+}
+
+static int lc_pouch_state_record_append_inner(
+    const lc_allocator *allocator, lc_pouch_crypto *crypto,
+    lc_pouch_record_io io, const char *leaf,
+    const lc_pouch_state_entry *request, lc_source *source,
+    int disable_compression, int short_index_trailer,
+    lc_pouch_state_entry *result, const lc_pouch_state_entry *expected,
+    const char *binding, lc_error *error) {
+  static const char placeholder[] =
+      "0000000000000000000000000000000000000000000000000000000000000000";
+  lc_pouch_state_entry record;
+  lc_pouch_state_hash_source hashed;
+  EVP_MD_CTX *hash = NULL;
+  unsigned char *meta = NULL;
+  char *etag = NULL, *descriptor = NULL;
+  char *rebound = NULL;
+  const char *context = request ? request->payload_context : NULL;
+  lc_sink sink;
+  lc_pouch_record_header header;
+  size_t meta_length = 0, key_length, reserved_metadata = 0, base_metadata = 0;
+  uint64_t start = 0;
+  int rc, started = 0;
+  if (expected && (!context || !*context))
+    context = binding;
+  if (!allocator || !leaf || !request || !result || request == result ||
+      !request->key || !request->key[0] || !request->content_type || !source ||
+      !source->read || !io.ops || !io.ops->append || !io.ops->patch ||
+      !io.ops->discard || request->version == 0 ||
+      (!request->lifetime && !expected) ||
+      request->lifetime > request->index_seq ||
+      (request->record_type != LC_POUCH_STATE_RECORD_STATE_PUT &&
+       request->record_type != LC_POUCH_STATE_RECORD_OBJECT_PUT &&
+       !(expected && request->record_type == expected->record_type &&
+         (request->record_type == LC_POUCH_STATE_RECORD_STATE_LINK ||
+          request->record_type == LC_POUCH_STATE_RECORD_STATE_META ||
+          request->record_type == LC_POUCH_COLLECTION_EDIT_BODY ||
+          request->record_type == LC_POUCH_COLLECTION_EDIT))))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state append requires PUT inputs and authority",
+                        NULL, NULL, "pouch");
+  key_length = strlen(request->key);
+  if (key_length > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state key exceeds local limit", NULL, NULL,
+                        "pouch");
+  memset(&record, 0, sizeof(record));
+  record.payload_span.present = 1;
+  record.payload_span.container_leaf = (char *)leaf;
+  rc = lc_pouch_record_io_tail(io, &start, error);
+  if (rc != LC_OK)
+    return rc;
+  record.payload_span.record_offset = start;
+  rc = lc_pouch_state_encode_payload_meta(
+      allocator, request->version, request->updated_at_unix, 0, 0,
+      request->content_type, placeholder, NULL, &record.payload_span,
+      request->payload_context, request->metadata, request->metadata_length,
+      LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, request->has_query_hidden,
+      request->query_hidden, request->staged_delete_marker, request->retention,
+      &meta, &meta_length, error);
+  base_metadata = meta_length;
+  if (rc == LC_OK && expected && expected->has_query_index_seq)
+    rc = lc_pouch_state_meta_set_index_sequences(
+        allocator, &meta, &meta_length, request->index_seq,
+        expected->query_index_seq, error);
+  reserved_metadata =
+      meta_length - (rc == LC_OK && short_index_trailer ? 8U : 0U);
+  if (rc == LC_OK &&
+      (start >
+           (uint64_t)LC_I64_MAX - LC_POUCH_RECORD_HEADER_BYTES - key_length ||
+       reserved_metadata > (uint64_t)LC_I64_MAX - start -
+                               LC_POUCH_RECORD_HEADER_BYTES - key_length))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "pouch state record exceeds offset range", NULL, NULL,
+                      "pouch");
+  if (rc == LC_OK) {
+    hash = EVP_MD_CTX_new();
+    if (!hash)
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to allocate pouch payload hash", NULL, NULL,
+                        "pouch");
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_hash_source_init(&hashed, source, hash, error);
+  if (rc == LC_OK) {
+    started = 1;
+    rc = lc_pouch_record_write_prefix(io, request->record_type, request->key,
+                                      key_length, meta, reserved_metadata, 0, 0,
+                                      LC_POUCH_RECORD_FLAG_PENDING, error);
+  }
+  memset(&sink, 0, sizeof(sink));
+  sink.impl = &io;
+  sink.write = lc_pouch_state_record_sink_write;
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_stream_to_sink(
+        crypto, context, &sink, &hashed.pub, &record.bytes,
+        &record.cipher_bytes, &record.payload_span.payload_crc, &descriptor,
+        !disable_compression, error);
+  if (rc == LC_OK && hashed.failed)
+    rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_TRANSPORT;
+  if (rc == LC_OK) {
+    etag = lc_pouch_state_hash_final(allocator, hash, error);
+    if (!etag)
+      rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  }
+  if (rc == LC_OK && expected &&
+      (record.bytes != expected->bytes || !expected->etag ||
+       strcmp(etag, expected->etag)))
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                      "conversion payload integrity check failed", request->key,
+                      NULL, "pouch");
+  if (rc == LC_OK && expected && descriptor && strcmp(context, binding)) {
+    rc = lc_pouch_crypto_rebind_descriptor(crypto, descriptor, context, binding,
+                                           &rebound, error);
+    if (rc == LC_OK) {
+      lc_free_with_allocator(allocator, descriptor);
+      descriptor = rebound;
+      rebound = NULL;
+    }
+  }
+  record.payload_span.payload_offset =
+      start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata;
+  record.payload_span.payload_length = record.cipher_bytes;
+  if (rc == LC_OK)
+    rc = lc_pouch_state_encode_payload_meta_into(
+        allocator, request->version, request->updated_at_unix, record.bytes,
+        record.cipher_bytes, request->content_type, etag, descriptor,
+        &record.payload_span, request->payload_context, request->metadata,
+        request->metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
+        request->has_query_hidden, request->query_hidden,
+        request->staged_delete_marker, request->retention, meta, base_metadata,
+        &meta, &meta_length, error);
+  if (rc == LC_OK) {
+    if (expected && expected->has_query_index_seq)
+      rc = lc_pouch_state_meta_set_index_sequences(
+          allocator, &meta, &meta_length, request->index_seq,
+          expected->query_index_seq, error);
+    else
+      rc = lc_pouch_state_meta_set_index_seq(meta, meta_length,
+                                             request->index_seq, error);
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_lifetime(meta, meta_length, request->lifetime,
+                                          error);
+  if (rc == LC_OK && request->object_link &&
+      (request->record_type == LC_POUCH_STATE_RECORD_STATE_LINK ||
+       request->record_type == LC_POUCH_STATE_RECORD_STATE_META))
+    meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
+  if (rc == LC_OK &&
+      meta_length != reserved_metadata + (short_index_trailer ? 8U : 0U))
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                      "converted metadata changed reservation size", NULL, NULL,
+                      "pouch");
+  memset(&header, 0, sizeof(header));
+  header.type = request->record_type;
+  header.key_len = (unsigned long)key_length;
+  header.meta_len = (unsigned long)meta_length;
+  header.payload_len = record.cipher_bytes;
+  header.payload_crc = record.payload_span.payload_crc;
+  /* Decode before clearing PENDING so allocation failure cannot publish a
+   * successful-looking record without a result for its owner. */
+  memset(&record, 0, sizeof(record));
+  if (rc == LC_OK)
+    rc = lc_pouch_state_decode_record(
+        allocator, &header, (const unsigned char *)request->key, meta, leaf,
+        start,
+        start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata,
+        header.payload_len, header.payload_crc, &record, error);
+  if (rc == LC_OK && short_index_trailer)
+    meta_length = lc_pouch_state_remove_lifetime(
+        meta, meta_length, expected && expected->has_query_index_seq);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_finalize(
+        io, start, header.type, request->key, key_length, meta, meta_length,
+        header.payload_len, header.payload_crc, error);
+  if (rc == LC_OK) {
+    uint64_t end;
+    rc = lc_pouch_record_io_tail(io, &end, error);
+  }
+  if (rc == LC_OK) {
+    lc_pouch_state_entry_cleanup(allocator, result);
+    *result = record;
+  } else {
+    lc_pouch_state_entry_cleanup(allocator, &record);
+    if (started)
+      io.ops->discard(io.context, start);
+  }
+  EVP_MD_CTX_free(hash);
+  lc_free_with_allocator(allocator, meta);
+  lc_free_with_allocator(allocator, etag);
+  /* Descriptors use the crypto provider's allocator, which must match the
+   * record owner's allocator, as in the ordinary Pouch write path. */
+  lc_free_with_allocator(allocator, descriptor);
+  lc_free_with_allocator(allocator, rebound);
+  return rc;
+}
+
+int lc_pouch_state_record_append(const lc_allocator *allocator,
+                                 lc_pouch_crypto *crypto, lc_pouch_record_io io,
+                                 const char *leaf,
+                                 const lc_pouch_state_entry *request,
+                                 lc_source *source, int disable_compression,
+                                 lc_pouch_state_entry *result,
+                                 lc_error *error) {
+  return lc_pouch_state_record_append_inner(
+      allocator, crypto, io, leaf, request, source, disable_compression, 0,
+      result, NULL, NULL, error);
+}
+
+typedef struct lc_pouch_state_recode_input {
+  lc_source source, plain;
+  lc_source *decoded;
+  lc_pouch_record_span span;
+  unsigned long crc, expected;
+} lc_pouch_state_recode_input;
+static size_t lc_pouch_state_recode_read(lc_source *source, void *bytes,
+                                         size_t length, lc_error *error) {
+  lc_pouch_state_recode_input *input = source->impl;
+  size_t got;
+  if (length > 16384U)
+    length = 16384U;
+  got = input->span.source.read(&input->span.source, bytes, length, error);
+  if (error && error->code != LC_OK)
+    return 0;
+  if (got)
+    input->crc = (unsigned long)crc32((uLong)input->crc, bytes, (uInt)got);
+  if (input->span.offset - input->span.start == input->span.length &&
+      input->crc != input->expected) {
+    lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                 "conversion encoded payload CRC mismatch", NULL, NULL,
+                 "pouch");
+    return 0;
+  }
+  return got;
+}
+static int lc_pouch_state_recode_reset(lc_source *source, lc_error *error) {
+  lc_pouch_state_recode_input *input = source->impl;
+  input->crc = (unsigned long)crc32(0L, Z_NULL, 0);
+  return input->span.source.reset(&input->span.source, error);
+}
+static size_t lc_pouch_state_recode_plain(lc_source *source, void *bytes,
+                                          size_t length, lc_error *error) {
+  lc_pouch_state_recode_input *input = source->impl;
+  size_t got = input->decoded->read(input->decoded, bytes, length, error);
+  if (!got && (!error || error->code == LC_OK) &&
+      (input->span.offset - input->span.start != input->span.length ||
+       input->crc != input->expected))
+    lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                 "conversion did not consume a complete encoded payload", NULL,
+                 NULL, "pouch");
+  return got;
+}
+static int lc_pouch_state_recode_valid(const lc_pouch_state_entry *entry,
+                                       lc_error *error) {
+  if (!entry || !entry->found || !entry->payload_span.present ||
+      entry->control || !entry->key || !*entry->key || !entry->content_type ||
+      !entry->etag || strlen(entry->etag) != 64 || !entry->version ||
+      entry->lifetime > entry->index_seq ||
+      entry->cipher_bytes != entry->payload_span.payload_length ||
+      (entry->record_type != LC_POUCH_STATE_RECORD_STATE_PUT &&
+       entry->record_type != LC_POUCH_STATE_RECORD_OBJECT_PUT &&
+       entry->record_type != LC_POUCH_STATE_RECORD_STATE_META &&
+       entry->record_type != LC_POUCH_STATE_RECORD_STATE_LINK &&
+       entry->record_type != LC_POUCH_COLLECTION_EDIT_BODY &&
+       entry->record_type != LC_POUCH_COLLECTION_EDIT))
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "conversion requires a resolved canonical body", NULL,
+                        NULL, "pouch");
+  return LC_OK;
+}
+
+static int lc_pouch_state_recode_input_open(
+    lc_pouch_state_recode_input *input, lc_pouch_crypto_reader **reader,
+    lc_pouch_crypto *crypto, lc_pouch_record_io io,
+    const lc_pouch_state_entry *entry, const char *binding, lc_error *error) {
+  const char *context = entry->payload_context && *entry->payload_context
+                            ? entry->payload_context
+                            : binding;
+  int rc;
+  memset(input, 0, sizeof(*input));
+  input->source.impl = input;
+  input->source.read = lc_pouch_state_recode_read;
+  input->source.reset = lc_pouch_state_recode_reset;
+  input->plain.impl = input;
+  input->plain.read = lc_pouch_state_recode_plain;
+  input->crc = (unsigned long)crc32(0L, Z_NULL, 0);
+  input->expected = entry->payload_span.payload_crc;
+  rc = lc_pouch_record_span_bind(
+      &input->span, io, entry->payload_span.payload_offset,
+      entry->payload_span.payload_length, NULL, 0, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_reader_open(crypto, reader, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_reader_bind_source(
+        *reader, context, binding, &input->source, entry->cipher_bytes,
+        entry->descriptor, &input->decoded, error);
+  return rc;
+}
+int lc_pouch_state_record_recode_bound(const lc_allocator *allocator,
+                                       lc_pouch_crypto *crypto,
+                                       const char *leaf,
+                                       const lc_pouch_state_entry *entry,
+                                       lc_pouch_state_recode_bounds *bounds,
+                                       lc_error *error) {
+  lc_pouch_state_payload_span span;
+  unsigned char *metadata = NULL;
+  uint64_t encoded;
+  size_t descriptor = 0, length = 0, key_bytes;
+  int rc;
+  if (bounds)
+    memset(bounds, 0, sizeof(*bounds));
+  rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK || !allocator || !leaf || !bounds)
+    return rc != LC_OK
+               ? rc
+               : lc_error_set(
+                     error, LC_ERR_INVALID, 0,
+                     "conversion bound requires allocator, leaf and output",
+                     NULL, NULL, "pouch");
+  encoded = lc_pouch_crypto_stream_bound(crypto, entry->bytes, 1, &descriptor);
+  if (encoded > LC_I64_MAX ||
+      descriptor > LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "conversion encoding exceeds local bounds", NULL, NULL,
+                        "pouch");
+  span = entry->payload_span;
+  span.container_leaf = (char *)leaf;
+  span.payload_length = encoded;
+  key_bytes = strlen(entry->key);
+  rc = lc_pouch_state_encode_payload_meta(
+      allocator, entry->version, entry->updated_at_unix, entry->bytes, encoded,
+      entry->content_type, entry->etag, NULL, &span, entry->payload_context,
+      entry->metadata, entry->metadata_length,
+      LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, entry->has_query_hidden,
+      entry->query_hidden, entry->staged_delete_marker, entry->retention,
+      &metadata, &length, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_index_sequences(
+        allocator, &metadata, &length, entry->index_seq,
+        entry->has_query_index_seq ? entry->query_index_seq : entry->index_seq,
+        error);
+  if (rc == LC_OK &&
+      (key_bytes > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+       length > LC_POUCH_STATE_RECORD_META_MAX_BYTES ||
+       encoded > (uint64_t)LC_I64_MAX - LC_POUCH_RECORD_HEADER_BYTES -
+                     key_bytes - length))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "conversion canonical record exceeds local bounds", NULL,
+                      NULL, "pouch");
+  if (rc == LC_OK) {
+    bounds->metadata_bytes = LC_POUCH_RECORD_HEADER_BYTES + key_bytes + length;
+    bounds->record_bytes = bounds->metadata_bytes + encoded;
+  }
+  lc_free_with_allocator(allocator, metadata);
+  return rc;
+}
+static int lc_pouch_state_record_recode_impl(
+    const lc_allocator *allocator, lc_pouch_crypto *source_crypto,
+    lc_pouch_crypto *target_crypto, lc_pouch_record_io input_io,
+    lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *entry, const char *binding, int preserve_type,
+    int short_index_trailer, lc_pouch_state_entry *result, lc_error *error) {
+  lc_pouch_state_recode_input input;
+  lc_pouch_crypto_reader *reader = NULL;
+  lc_pouch_state_entry request;
+  lc_error local;
+  int rc;
+  lc_error_init(&local);
+  if (!error)
+    error = &local;
+  rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    goto done;
+  if (!allocator || !binding || !*binding || !result || entry == result) {
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "conversion requires distinct result and binding", NULL,
+                      NULL, "pouch");
+    goto done;
+  }
+  rc = lc_pouch_state_recode_input_open(&input, &reader, source_crypto,
+                                        input_io, entry, binding, error);
+  request = *entry;
+  request.record_type =
+      preserve_type || entry->record_type == LC_POUCH_COLLECTION_EDIT_BODY ||
+              entry->record_type == LC_POUCH_COLLECTION_EDIT
+          ? entry->record_type
+      : lc_pouch_state_record_type_is_object(entry->record_type) ||
+              entry->object_link
+          ? LC_POUCH_STATE_RECORD_OBJECT_PUT
+          : LC_POUCH_STATE_RECORD_STATE_PUT;
+  if (rc == LC_OK)
+    rc = lc_pouch_state_record_append_inner(
+        allocator, target_crypto, output, leaf, &request, &input.plain, 0,
+        short_index_trailer, result, entry, binding, error);
+done:
+  lc_pouch_crypto_reader_close(reader);
+  lc_error_cleanup(&local);
+  return rc;
+}
+
+int lc_pouch_state_record_recode(
+    const lc_allocator *allocator, lc_pouch_crypto *crypto,
+    lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *entry, const char *binding,
+    lc_pouch_state_entry *result, lc_error *error) {
+  return lc_pouch_state_record_recode_impl(allocator, crypto, crypto, input,
+                                           output, leaf, entry, binding, 0, 0,
+                                           result, error);
+}
+
+int lc_pouch_state_record_transfer_history(
+    const lc_allocator *allocator, lc_pouch_crypto *source_crypto,
+    lc_pouch_crypto *target_crypto, lc_pouch_record_io input,
+    lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *entry, const char *binding,
+    lc_pouch_state_entry *result, lc_error *error) {
+  return lc_pouch_state_record_recode_impl(allocator, source_crypto,
+                                           target_crypto, input, output, leaf,
+                                           entry, binding, 1, 0, result, error);
+}
+
+int lc_pouch_state_record_import_history(
+    const lc_allocator *allocator, lc_pouch_crypto *crypto,
+    lc_pouch_record_io input, lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *entry, const char *binding,
+    lc_pouch_state_entry *result, lc_error *error) {
+  return lc_pouch_state_record_transfer_history(allocator, crypto, crypto,
+                                                input, output, leaf, entry,
+                                                binding, result, error);
+}
+
+static char *lc_pouch_state_backup_binding(const lc_allocator *allocator,
+                                           const char *ns,
+                                           const lc_pouch_state_entry *entry) {
+  return lc_pouch_state_crypto_context(
+      allocator, ns, entry->key, entry->version,
+      lc_pouch_state_payload_class(entry->record_type, entry->object_link));
+}
+
+int lc_pouch_state_record_visit_body(const lc_allocator *allocator,
+                                     lc_pouch_crypto *crypto, const char *ns,
+                                     lc_pouch_record_io io,
+                                     const lc_pouch_state_entry *entry,
+                                     lc_pouch_state_body_visit_fn visit,
+                                     void *arg, lc_error *error) {
+  lc_pouch_state_recode_input input;
+  lc_pouch_crypto_reader *reader = NULL;
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate history snapshot body binding", NULL,
+                        NULL, "pouch");
+  rc = lc_pouch_state_recode_input_open(&input, &reader, crypto, io, entry,
+                                        binding, error);
+  if (rc == LC_OK)
+    rc = visit(arg, &input.plain, error);
+  lc_pouch_crypto_reader_close(reader);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
+}
+
+int lc_pouch_state_record_copy_body(const lc_allocator *allocator,
+                                    lc_pouch_crypto *source_crypto,
+                                    lc_pouch_crypto *target_crypto,
+                                    const char *ns, lc_pouch_record_io input,
+                                    lc_pouch_record_io output, const char *leaf,
+                                    const lc_pouch_state_entry *entry,
+                                    lc_pouch_state_entry *result,
+                                    lc_error *error) {
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate backup payload binding", NULL, NULL,
+                        "pouch");
+  rc = lc_pouch_state_record_transfer_history(
+      allocator, source_crypto, target_crypto, input, output, leaf, entry,
+      binding, result, error);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
+}
+
+int lc_pouch_state_record_backup_body(const lc_allocator *allocator,
+                                      lc_pouch_crypto *crypto, const char *ns,
+                                      lc_pouch_record_io io,
+                                      const lc_pouch_state_entry *entry,
+                                      lc_sink *sink, lc_error *error) {
+  lc_pouch_state_recode_input input;
+  lc_pouch_crypto_reader *reader = NULL;
+  EVP_MD_CTX *hash = NULL;
+  lc_pouch_state_hash_source hashed;
+  lc_error local;
+  char *binding = NULL, *etag = NULL;
+  unsigned char bytes[8192];
+  uint64_t remaining;
+  size_t got, count;
+  int rc;
+  lc_error_init(&local);
+  if (!error)
+    error = &local;
+  rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    goto done;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding) {
+    rc = lc_error_set(error, LC_ERR_NOMEM, 0,
+                      "cannot allocate backup payload binding", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  rc = lc_pouch_state_recode_input_open(&input, &reader, crypto, io, entry,
+                                        binding, error);
+  if (rc != LC_OK)
+    goto done;
+  hash = EVP_MD_CTX_new();
+  if (!hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1) {
+    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0,
+                      "cannot initialize backup payload hash", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  rc = lc_pouch_state_hash_source_init(&hashed, &input.plain, hash, error);
+  remaining = entry->bytes;
+  while (rc == LC_OK) {
+    count = remaining < sizeof(bytes) ? (size_t)remaining + 1 : sizeof(bytes);
+    got = lc_source_read(&hashed.pub, bytes, count, error);
+    rc = error->code;
+    if (rc != LC_OK)
+      break;
+    if (got > remaining || (!got && remaining)) {
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "backup payload length differs from canonical record",
+                        entry->key, NULL, "pouch");
+      break;
+    }
+    if (!got)
+      break;
+    remaining -= got;
+    if (!lc_sink_write(sink, bytes, got, error))
+      rc = error->code ? error->code : LC_ERR_TRANSPORT;
+  }
+  if (rc == LC_OK) {
+    etag = lc_pouch_state_hash_final(allocator, hash, error);
+    if (!etag)
+      rc = error->code;
+    else if (strcmp(etag, entry->etag))
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "backup payload etag differs from canonical record",
+                        entry->key, NULL, "pouch");
+  }
+done:
+  EVP_MD_CTX_free(hash);
+  lc_pouch_crypto_reader_close(reader);
+  lc_free_with_allocator(allocator, binding);
+  lc_free_with_allocator(allocator, etag);
+  lc_error_cleanup(&local);
+  return rc;
+}
+
+int lc_pouch_state_record_restore_body(
+    const lc_allocator *allocator, lc_pouch_crypto *crypto, const char *ns,
+    lc_pouch_record_io io, const char *leaf, const lc_pouch_state_entry *entry,
+    lc_source *source, lc_pouch_state_entry *result, lc_error *error) {
+  char *binding;
+  int rc = lc_pouch_state_recode_valid(entry, error);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_backup_binding(allocator, ns, entry);
+  if (!binding)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate restore payload binding", NULL, NULL,
+                        "pouch");
+  rc = lc_pouch_state_record_append_inner(allocator, crypto, io, leaf, entry,
+                                          source, 0, 0, result, entry, binding,
+                                          error);
+  lc_free_with_allocator(allocator, binding);
+  return rc;
+}
+
+static int lc_pouch_state_read_next_record(
+    FILE *fp, lc_pouch *pouch, const char *container_leaf,
+    int allow_truncated_tail, int verify_payload, unsigned char **scratch,
+    uint64_t file_size, lc_pouch_state_entry *entry, int *found,
+    int *truncated_tail, lc_error *error) {
+  off_t start;
+  uint64_t next;
+  int rc;
+  if (!fp)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state record read requires input", NULL, NULL,
+                        "pouch");
+  start = ftello(fp);
+  if (start < 0)
+    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to read pouch state record offset",
+                        strerror(errno), NULL, "pouch");
+  rc = lc_pouch_state_record_read_with_crc(
+      lc_pouch_record_stdio_io(fp), &pouch->allocator, container_leaf,
+      (uint64_t)start, file_size, allow_truncated_tail, verify_payload, scratch,
+      NULL, pouch->legacy_state_format, entry, &next, found, truncated_tail,
+      error);
+  if (rc == LC_OK && *found) {
+    off_t current = ftello(fp);
+    if (current < 0 ||
+        ((uint64_t)current != next && fseeko(fp, (off_t)next, SEEK_SET) != 0))
+      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to skip pouch state payload", strerror(errno),
+                        NULL, "pouch");
   }
   return rc;
 }
@@ -8362,8 +9390,8 @@ lc_pouch_state_scan_file(lc_pouch *pouch, const char *segment_path,
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -8761,6 +9789,13 @@ static int lc_pouch_state_scan(lc_pouch *pouch,
   return rc;
 }
 
+int lc_pouch_state_decision_entry_accepts(int prior_present,
+                                          uint64_t prior_index,
+                                          const lc_pouch_state_entry *entry) {
+  return entry && entry->control && entry->key && entry->etag &&
+         entry->decision && (!prior_present || entry->index_seq > prior_index);
+}
+
 static int lc_pouch_state_decision_apply(lc_pouch *pouch,
                                          lc_pouch_state_decision **decisions,
                                          const lc_pouch_state_entry *entry,
@@ -8770,17 +9805,16 @@ static int lc_pouch_state_decision_apply(lc_pouch *pouch,
   char *etag;
   char *decision_value;
 
-  if (entry == NULL || !entry->control || entry->key == NULL ||
-      entry->etag == NULL || entry->decision == NULL) {
+  if (!lc_pouch_state_decision_entry_accepts(0, 0, entry)) {
     return LC_OK;
   }
   for (decision = *decisions; decision != NULL; decision = decision->next) {
     if (strcmp(decision->staged_key, entry->key) != 0) {
       continue;
     }
-    if (entry->version < decision->version ||
-        (entry->version == decision->version &&
-         entry->index_seq <= decision->index_seq)) {
+    /* Decisions order attempts, not public payload generations. A recreated
+     * stage may restart at generation one after an older high generation. */
+    if (!lc_pouch_state_decision_entry_accepts(1, decision->index_seq, entry)) {
       return LC_OK;
     }
     staged_key = lc_strdup_with_allocator(&pouch->allocator, entry->key);
@@ -8867,8 +9901,8 @@ static int lc_pouch_state_collect_decisions_file(
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -8893,13 +9927,69 @@ static int lc_pouch_state_collect_decisions_file(
   return rc;
 }
 
+typedef struct lc_pouch_state_decision_visit_context {
+  lc_pouch *pouch;
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_state_decision **buckets;
+  size_t count;
+} lc_pouch_state_decision_visit_context;
+
+static int lc_pouch_state_collect_decision(void *context, uint64_t segment,
+                                           const lc_pouch_state_entry *entry,
+                                           lc_error *error) {
+  lc_pouch_state_decision_visit_context *visit = context;
+  lc_pouch_state_cache_record *record;
+  size_t bucket;
+  (void)segment;
+  if (!entry->control || !entry->decision || !entry->key)
+    return LC_OK;
+  record = lc_pouch_state_cache_record_find(visit->cache, entry->key);
+  if (!record || !record->found || record->index_seq >= entry->index_seq)
+    return LC_OK;
+  bucket = (size_t)(lc_pouch_state_cache_key_hash(entry->key) % visit->count);
+  return lc_pouch_state_decision_apply(visit->pouch, &visit->buckets[bucket],
+                                       entry, error);
+}
+
 static int lc_pouch_state_collect_decisions(
     lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
-    lc_pouch_state_decision **decisions, lc_error *error) {
+    lc_pouch_namespace_logstore *cache, lc_pouch_state_decision **decisions,
+    lc_error *error) {
   unsigned long segment_index;
   int rc;
 
   *decisions = NULL;
+  if (pouch->storage.ops != NULL) {
+    lc_pouch_state_decision_visit_context visit;
+    size_t i;
+    visit.pouch = pouch;
+    visit.cache = cache;
+    visit.count = cache->record_bucket_count ? cache->record_bucket_count : 16;
+    visit.buckets = lc_calloc_with_allocator(&pouch->allocator, visit.count,
+                                             sizeof(*visit.buckets));
+    if (!visit.buckets)
+      return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                          "failed to allocate staged recovery index", NULL,
+                          NULL, "pouch");
+    rc = pouch->storage.ops->replay(
+        pouch->storage.context, cache->storage_namespace, NULL,
+        LC_POUCH_STORAGE_REPLAY_FULL, lc_pouch_state_collect_decision, &visit,
+        error);
+    /* Flatten even on failure: the caller owns all collected records and
+     * releases them before retrying. Historical settled decisions allocate
+     * nothing; pending lookup shares the resident key index's load bound. */
+    for (i = 0; i < visit.count; ++i) {
+      lc_pouch_state_decision *decision = visit.buckets[i];
+      while (decision) {
+        lc_pouch_state_decision *next = decision->next;
+        decision->next = *decisions;
+        *decisions = decision;
+        decision = next;
+      }
+    }
+    lc_free_with_allocator(&pouch->allocator, visit.buckets);
+    return rc;
+  }
   rc = LC_OK;
   for (segment_index = 0UL; segment_index < manifest->segment_count;
        ++segment_index) {
@@ -8991,8 +10081,8 @@ static int lc_pouch_state_cache_replay_file(
     found = 0;
     truncated_tail = 0;
     rc = lc_pouch_state_read_next_record(
-        fp, &pouch->allocator, container_leaf, allow_truncated_tail, 0, NULL,
-        file_size, &entry, &found, &truncated_tail, error);
+        fp, pouch, container_leaf, allow_truncated_tail, 0, NULL, file_size,
+        &entry, &found, &truncated_tail, error);
     if (rc != LC_OK) {
       break;
     }
@@ -9006,10 +10096,7 @@ static int lc_pouch_state_cache_replay_file(
     if (!found) {
       break;
     }
-    if (entry.seen && entry.index_seq > cache->max_version) {
-      cache->max_version = entry.index_seq;
-    }
-    rc = lc_pouch_state_cache_apply_entry(pouch, cache, &entry, error);
+    rc = lc_pouch_state_cache_apply_entry(pouch, cache, &entry, 0, error);
     if (rc != LC_OK) {
       break;
     }
@@ -9446,6 +10533,219 @@ static int lc_pouch_state_cache_refresh_for_mode(
   return rc;
 }
 
+static int lc_pouch_legacy_visit_entry(lc_pouch *pouch, const char *ns,
+                                       const char *path,
+                                       const lc_pouch_state_entry *entry,
+                                       lc_pouch_legacy_state_visit_fn visit,
+                                       void *context, lc_error *error) {
+  lc_pouch_record_io input = {0};
+  char *body_path, *binding;
+  int fd, rc;
+
+  if (!entry->payload_span.present)
+    return visit(context, entry, input, NULL, error);
+  body_path = lc_pouch_state_payload_span_path(&pouch->allocator, path,
+                                               &entry->payload_span, error);
+  if (!body_path)
+    return error && error->code
+               ? error->code
+               : lc_error_set(error, LC_ERR_NOMEM, 0,
+                              "cannot allocate legacy pouch payload path", NULL,
+                              NULL, "pouch");
+  rc = lc_pouch_state_source_cache_dup_fd(pouch, body_path, &fd, error);
+  lc_free_with_allocator(&pouch->allocator, body_path);
+  if (rc != LC_OK)
+    return rc;
+  binding = lc_pouch_state_crypto_context(
+      &pouch->allocator, ns, entry->key, entry->version,
+      lc_pouch_state_payload_class(entry->record_type, entry->object_link));
+  if (!binding)
+    rc = lc_error_set(error, LC_ERR_NOMEM, 0,
+                      "cannot allocate legacy pouch payload binding", NULL,
+                      NULL, "pouch");
+  else
+    rc = visit(context, entry, lc_pouch_record_file_io(fd), binding, error);
+  lc_free_with_allocator(&pouch->allocator, binding);
+  close(fd);
+  return rc;
+}
+
+typedef struct lc_pouch_legacy_history {
+  lc_pouch *pouch;
+  const char *ns;
+  const char *namespace_path;
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_legacy_state_visit_fn visit;
+  void *context;
+} lc_pouch_legacy_history;
+
+static int lc_pouch_legacy_history_file(lc_pouch_legacy_history *history,
+                                        const char *directory, const char *leaf,
+                                        int active, lc_error *error) {
+  lc_pouch *pouch = history->pouch;
+  lc_pouch_state_entry entry = {0};
+  char *path;
+  FILE *file = NULL;
+  struct stat info;
+  int rc = LC_OK;
+
+  path = lc_pouch_state_child_path(&pouch->allocator, history->namespace_path,
+                                   directory, leaf);
+  if (!path)
+    return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "cannot allocate legacy history path", NULL, NULL,
+                        "pouch");
+  file = fopen(path, "rb");
+  if (!file || fstat(fileno(file), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size < 0)
+    rc =
+        lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                     "cannot open legacy history segment", path, NULL, "pouch");
+  while (rc == LC_OK) {
+    lc_pouch_state_cache_record *selected;
+    int found = 0, truncated = 0;
+    rc = lc_pouch_state_read_next_record(file, pouch, leaf, active, 0, NULL,
+                                         (uint64_t)info.st_size, &entry, &found,
+                                         &truncated, error);
+    if (rc != LC_OK || !found)
+      break;
+    if (pouch->legacy_state_format && !entry.control) {
+      /* Layout 1 identifies a lifetime by the first surviving body and
+       * subsequent deletes in replay order. Preserve the namespace index. */
+      selected = lc_pouch_state_cache_record_find(history->cache, entry.key);
+      if (selected && selected->lifetime <= entry.index_seq)
+        entry.lifetime = selected->lifetime;
+      if (entry.payload_span.present &&
+          (!entry.lifetime ||
+           (selected && (!selected->found || !selected->payload_span.present) &&
+            entry.index_seq > selected->index_seq)))
+        entry.lifetime = entry.index_seq;
+    }
+    rc = lc_pouch_state_cache_apply_entry(pouch, history->cache, &entry, 0,
+                                          error);
+    if (rc != LC_OK)
+      break;
+    if (!entry.control && !entry.has_query_index_seq) {
+      selected = lc_pouch_state_cache_record_find(history->cache, entry.key);
+      entry.has_query_index_seq = 1;
+      entry.query_index_seq = selected ? selected->query_index_seq : 0;
+    }
+    rc = lc_pouch_legacy_visit_entry(pouch, history->ns,
+                                     history->namespace_path, &entry,
+                                     history->visit, history->context, error);
+  }
+  lc_pouch_state_entry_cleanup(&pouch->allocator, &entry);
+  if (file)
+    fclose(file);
+  lc_free_with_allocator(&pouch->allocator, path);
+  return rc;
+}
+
+static int lc_pouch_legacy_history_visit(lc_pouch_legacy_history *history,
+                                         lc_pouch_namespace_manifest *manifest,
+                                         lc_error *error) {
+  unsigned long i;
+  int rc = LC_OK;
+  if (manifest->latest_snapshot)
+    rc = lc_pouch_legacy_history_file(history, "snapshots",
+                                      manifest->latest_snapshot, 0, error);
+  for (i = 0; rc == LC_OK && i < manifest->segment_count; ++i) {
+    const char *leaf = manifest->segment_leaves[i];
+    if (lc_pouch_state_manifest_segment_visible(manifest, leaf))
+      rc = lc_pouch_legacy_history_file(
+          history, "segments", leaf,
+          lc_pouch_state_manifest_segment_allows_tail_repair(manifest, leaf),
+          error);
+  }
+  if (manifest->state_max_version > history->cache->max_version)
+    history->cache->max_version = manifest->state_max_version;
+  return rc;
+}
+
+int lc_pouch_legacy_state_visit(lc_pouch *pouch, const char *ns,
+                                int preserve_history,
+                                lc_pouch_legacy_state_visit_fn visit,
+                                void *context, lc_error *error) {
+  lc_pouch_namespace_manifest manifest = {0};
+  lc_pouch_namespace_logstore cache = {0};
+  lc_pouch_state_cache_record *record;
+  lc_pouch_state_decision *decisions = NULL, *decision;
+  lc_pouch_state_entry entry = {0};
+  lc_pouch_record_io no_body = {0};
+  int rc;
+
+  if (!pouch || pouch->storage.ops || !pouch->single_writer || !ns || !visit)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "legacy state import requires an exclusive source",
+                        NULL, NULL, "pouch");
+  rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path, ns,
+                                        &manifest, NULL, NULL, error);
+  if (rc == LC_OK && manifest.latest_snapshot) {
+    struct stat info;
+    char *path =
+        lc_pouch_state_child_path(&pouch->allocator, manifest.namespace_path,
+                                  "snapshots", manifest.latest_snapshot);
+    if (!path)
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "cannot allocate legacy pouch snapshot path", NULL,
+                        NULL, "pouch");
+    else if (lstat(path, &info) != 0 || !S_ISREG(info.st_mode))
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "legacy pouch snapshot is missing or invalid", path,
+                        NULL, "pouch");
+    lc_free_with_allocator(&pouch->allocator, path);
+  }
+  if (rc == LC_OK && preserve_history) {
+    lc_pouch_legacy_history history;
+    history.pouch = pouch;
+    history.ns = ns;
+    history.namespace_path = manifest.namespace_path;
+    history.cache = &cache;
+    history.visit = visit;
+    history.context = context;
+    rc = lc_pouch_legacy_history_visit(&history, &manifest, error);
+  } else if (rc == LC_OK) {
+    rc = lc_pouch_state_cache_refresh(pouch, &cache, &manifest, 1, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_collect_decisions(pouch, &manifest, &cache,
+                                            &decisions, error);
+  }
+  if (rc == LC_OK) {
+    entry.key = LC_POUCH_STATE_HIGH_WATER_KEY;
+    entry.record_type = LC_POUCH_STATE_RECORD_HIGH_WATER;
+    entry.control = entry.seen = entry.has_query_index_seq = 1;
+    entry.version = entry.index_seq = cache.max_version;
+    entry.query_index_seq = cache.max_query_index_seq;
+    rc = visit(context, &entry, no_body, NULL, error);
+  }
+  for (record = preserve_history ? NULL
+                                 : lc_pouch_state_order_bound(&cache, NULL, 0);
+       rc == LC_OK && record; record = lc_pouch_state_order_next(record)) {
+    lc_pouch_state_entry_borrow_cache_record(record, &entry);
+    rc = lc_pouch_legacy_visit_entry(pouch, ns, manifest.namespace_path, &entry,
+                                     visit, context, error);
+  }
+  for (decision = decisions; rc == LC_OK && decision;
+       decision = decision->next) {
+    memset(&entry, 0, sizeof(entry));
+    entry.key = decision->staged_key;
+    entry.etag = decision->etag;
+    entry.decision = decision->decision;
+    entry.index_seq = decision->index_seq;
+    entry.version = decision->version;
+    entry.control = entry.seen = 1;
+    entry.record_type = LC_POUCH_STATE_RECORD_DECISION;
+    rc = visit(context, &entry, no_body, NULL, error);
+  }
+  lc_pouch_state_decisions_cleanup(&pouch->allocator, decisions);
+  lc_pouch_namespace_logstore_clear_records(&pouch->allocator, &cache);
+  lc_free_with_allocator(&pouch->allocator, cache.namespace_path);
+  lc_free_with_allocator(&pouch->allocator, cache.active_segment_leaf);
+  lc_free_with_allocator(&pouch->allocator, cache.latest_snapshot_leaf);
+  lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
+  return rc;
+}
+
 static int lc_pouch_state_cache_set_active_segment(
     lc_pouch *pouch, lc_pouch_namespace_logstore *cache,
     const lc_pouch_namespace_manifest *manifest, uint64_t offset,
@@ -9536,16 +10836,471 @@ static int lc_pouch_state_cache_active_append_fd(
   return LC_OK;
 }
 
-/* The caller holds the namespace projection and append gate. The resident
- * fields therefore remain stable for the lifetime of this read-only view.
- * Durable manifest changes must first call manifest_materialize(), which
- * replaces the view with an owned manifest before any mutation. */
+typedef struct lc_pouch_storage_replay_context {
+  lc_pouch *pouch;
+  lc_pouch_namespace_logstore *cache;
+  int staging_changed;
+  int incremental;
+} lc_pouch_storage_replay_context;
+
+static int lc_pouch_state_storage_replay(void *context, uint64_t segment,
+                                         const lc_pouch_state_entry *entry,
+                                         lc_error *error) {
+  lc_pouch_storage_replay_context *replay = context;
+  (void)segment;
+  if (entry->decision ||
+      (entry->key && lc_pouch_state_key_is_staged(entry->key)))
+    replay->staging_changed = 1;
+  return lc_pouch_state_cache_apply_entry(replay->pouch, replay->cache, entry,
+                                          0, error);
+}
+
+static void
+lc_pouch_state_storage_reset(lc_pouch_storage_replay_context *replay,
+                             int incremental) {
+  lc_pouch_namespace_logstore *cache = replay->cache;
+  if (!incremental)
+    lc_pouch_namespace_logstore_clear_records(&replay->pouch->allocator, cache);
+  cache->initialized = 0;
+  cache->max_version = cache->max_query_index_seq = 0;
+  cache->max_segment_id = cache->segment_count = 0;
+  replay->staging_changed = 0;
+  replay->incremental = incremental;
+}
+
+static void lc_pouch_state_storage_begin(void *context, int incremental,
+                                         lc_pouch_storage_state_slot *slots,
+                                         size_t count) {
+  lc_pouch_storage_replay_context *replay = context;
+  lc_pouch_namespace_logstore *cache = replay->cache;
+  lc_pouch_state_storage_reset(replay, incremental);
+  lc_free_with_allocator(NULL, cache->storage_slots);
+  cache->storage_slots = slots;
+  cache->storage_slot_count = count;
+}
+
+static int lc_pouch_state_storage_selected(void *context, uint64_t slot,
+                                           const lc_pouch_state_entry *entry,
+                                           lc_error *error) {
+  lc_pouch_storage_replay_context *replay = context;
+  int rc;
+  if (!slot || !entry->key || !entry->seen || entry->control)
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "checkpoint slot requires a canonical state record",
+                        NULL, NULL, "pouch");
+  rc = lc_pouch_state_cache_apply_entry(replay->pouch, replay->cache, entry,
+                                        slot, error);
+  if (rc == LC_ERR_PENDING && !replay->incremental) {
+    lc_error_cleanup(error);
+    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "checkpoint repeats a canonical state record", NULL,
+                        NULL, "pouch");
+  }
+  return rc;
+}
+
+static int
+lc_pouch_state_storage_refresh(lc_pouch_storage_replay_context *replay,
+                               lc_pouch_storage_namespace_info *info,
+                               lc_error *error) {
+  lc_pouch_namespace_logstore *cache = replay->cache;
+  lc_pouch *pouch = replay->pouch;
+  lc_pouch_storage_state_refresh refresh = {0};
+  lc_pouch_state_cache_record *record;
+  int rc;
+  if (cache->initialized) {
+    refresh.previous = cache->storage_slots;
+    refresh.previous_count = cache->storage_slot_count;
+  }
+  refresh.context = replay;
+  refresh.begin = lc_pouch_state_storage_begin;
+  refresh.selected = lc_pouch_state_storage_selected;
+  refresh.visit = lc_pouch_state_storage_replay;
+  for (;;) {
+    rc = pouch->storage.ops->refresh_state(pouch->storage.context,
+                                           cache->storage_namespace, info,
+                                           &refresh, error);
+    if (rc == LC_OK && replay->incremental &&
+        cache->record_count != cache->storage_slot_count)
+      rc = lc_error_set(error, LC_ERR_PENDING, 0L,
+                        "checkpoint does not cover the resident key set", NULL,
+                        NULL, "pouch");
+    if (rc != LC_ERR_PENDING || !refresh.previous_count)
+      break;
+    lc_error_cleanup(error);
+    refresh.previous = NULL;
+    refresh.previous_count = 0;
+  }
+  if (rc == LC_OK && replay->incremental) {
+    /* The current coverage supplies control watermarks. Unchanged slots can
+     * also be ahead of coverage during a partial checkpoint publication. */
+    for (record = cache->records; record; record = record->next) {
+      if (record->index_seq > cache->max_version)
+        cache->max_version = record->index_seq;
+      if (record->query_index_seq > cache->max_query_index_seq)
+        cache->max_query_index_seq = record->query_index_seq;
+    }
+  }
+  return rc;
+}
+
+struct lc_pouch_state_snapshot {
+  lc_allocator allocator;
+  lc_pouch_state_cache_record **records;
+  size_t count;
+  lc_pouch_generation index_seq, query_index_seq;
+};
+
+typedef struct lc_pouch_snapshot_publication {
+  lc_pouch *pouch;
+  const char *ns;
+  lc_pouch_state_precondition_fn publish;
+  void *context;
+} lc_pouch_snapshot_publication;
+
+typedef struct lc_pouch_checkpoint_swap {
+  lc_pouch_state_cache_record *record;
+  char *leaf;
+  uint64_t index, lifetime;
+} lc_pouch_checkpoint_swap;
+typedef struct lc_pouch_checkpoint_plan {
+  size_t count;
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_checkpoint_swap *swaps;
+} lc_pouch_checkpoint_plan;
+void lc_pouch_state_checkpoint_finish(lc_pouch *pouch, void *context,
+                                      int published) {
+  lc_pouch_checkpoint_plan *plan = context;
+  size_t i;
+  if (!plan)
+    return;
+  for (i = 0; i < plan->count; ++i) {
+    lc_pouch_checkpoint_swap *swap = &plan->swaps[i];
+    lc_pouch_state_cache_record *record = swap->record;
+    if (published && record->index_seq == swap->index &&
+        record->lifetime == swap->lifetime) {
+      char *old = record->record_container_leaf;
+      record->record_container_leaf = swap->leaf;
+      swap->leaf = old;
+      record->record_offset = 0;
+      record->has_record_ref = 1;
+      lc_pouch_state_slot_dirty(plan->cache, record);
+    }
+    lc_free_with_allocator(&pouch->allocator, swap->leaf);
+  }
+  lc_free_with_allocator(&pouch->allocator, plan->swaps);
+  lc_free_with_allocator(&pouch->allocator, plan);
+}
+int lc_pouch_state_checkpoint_prepare(
+    lc_pouch *pouch, const char *name,
+    const lc_pouch_storage_checkpoint_ref *refs, size_t count, void **out,
+    lc_error *error) {
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_state_cache_record *record;
+  lc_pouch_checkpoint_plan *plan;
+  size_t i;
+  if (out)
+    *out = NULL;
+  if (!pouch || !name || !out || (count && !refs) ||
+      count > (size_t)-1 / sizeof(lc_pouch_checkpoint_swap))
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "checkpoint reference update requires bounded inputs",
+                        NULL, NULL, "pouch");
+  cache = lc_pouch_namespace_logstore_find(pouch, name, 0, error);
+  if (!cache || !cache->initialized || !count)
+    return LC_OK;
+  plan = lc_calloc_with_allocator(&pouch->allocator, 1, sizeof(*plan));
+  if (plan)
+    plan->swaps = lc_calloc_with_allocator(&pouch->allocator, count,
+                                           sizeof(*plan->swaps));
+  if (!plan || !plan->swaps) {
+    lc_pouch_state_checkpoint_finish(pouch, plan, 0);
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot prepare checkpoint reference update", NULL,
+                        NULL, "pouch");
+  }
+  plan->cache = cache;
+  for (i = 0; i < count; ++i) {
+    lc_pouch_checkpoint_swap *swap;
+    record = lc_pouch_state_cache_record_find(cache, refs[i].key);
+    if (!record || record->index_seq != refs[i].index ||
+        record->lifetime != refs[i].lifetime)
+      continue;
+    swap = &plan->swaps[plan->count++];
+    swap->record = record;
+    swap->index = refs[i].index;
+    swap->lifetime = refs[i].lifetime;
+    swap->leaf = lc_strdup_with_allocator(&pouch->allocator, refs[i].leaf);
+    if (!swap->leaf) {
+      lc_pouch_state_checkpoint_finish(pouch, plan, 0);
+      return lc_error_set(error, LC_ERR_NOMEM, 0,
+                          "cannot retain checkpoint metadata reference", NULL,
+                          NULL, "pouch");
+    }
+  }
+  *out = plan;
+  return LC_OK;
+}
+static int lc_pouch_snapshot_publish_locked(void *context, lc_error *error) {
+  lc_pouch_snapshot_publication *p = context;
+  int rc = p->publish(p->context, error);
+  lc_pouch_state_cache_invalidate_namespace(p->pouch, p->ns);
+  return rc;
+}
+int lc_pouch_state_snapshot_publish(lc_pouch *pouch, const char *ns,
+                                    lc_pouch_state_precondition_fn publish,
+                                    void *context, lc_error *error) {
+  lc_pouch_snapshot_publication p;
+  if (!pouch || !pouch->storage.ops || !ns || !ns[0] || !publish)
+    return lc_error_set(
+        error, LC_ERR_INVALID, 0L,
+        "snapshot publication requires typed owner and namespace", NULL, NULL,
+        "pouch");
+  p.pouch = pouch;
+  p.ns = ns;
+  p.publish = publish;
+  p.context = context;
+  return lc_pouch_state_with_namespace_lock(
+      pouch, ns, lc_pouch_snapshot_publish_locked, &p, error);
+}
+
+void lc_pouch_state_snapshot_close(lc_pouch_state_snapshot *snapshot) {
+  size_t i;
+  lc_allocator allocator;
+  if (!snapshot)
+    return;
+  allocator = snapshot->allocator;
+  for (i = 0; i < snapshot->count; ++i)
+    lc_pouch_state_cache_record_cleanup(&allocator, snapshot->records[i]);
+  lc_free_with_allocator(&allocator, snapshot->records);
+  lc_free_with_allocator(&allocator, snapshot);
+}
+
+static int lc_pouch_state_snapshot_capture_inner(
+    lc_pouch *pouch, lc_pouch_storage_replay_fn visit, void *context,
+    lc_pouch_state_snapshot **out, int archive, lc_error *error) {
+  lc_pouch_namespace_logstore cache;
+  lc_pouch_storage_replay_context replay;
+  lc_pouch_state_snapshot *snapshot;
+  int rc;
+  if (out)
+    *out = NULL;
+  if (!pouch || !visit || !out)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot capture requires runtime, replay and output",
+                        NULL, NULL, "pouch");
+  snapshot = lc_calloc_with_allocator(&pouch->allocator, 1, sizeof(*snapshot));
+  if (!snapshot)
+    return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "cannot allocate logical snapshot capture", NULL, NULL,
+                        "pouch");
+  snapshot->allocator = pouch->allocator;
+  memset(&cache, 0, sizeof(cache));
+  replay.pouch = pouch;
+  replay.cache = &cache;
+  replay.staging_changed = 0;
+  rc = visit(context, lc_pouch_state_storage_replay, &replay, error);
+  /* Ordinary compaction may omit completed decisions, but cannot retire a
+   * decision's source while any participant remains live. Resolve the whole
+   * captured prefix before testing: historical staged PUTs are normal. */
+  if (rc == LC_OK && !archive &&
+      lc_pouch_state_cache_has_live_staged_records(&cache))
+    rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                      "container live staged maintenance is pending", NULL,
+                      "pouch_live_staged", "pouch");
+  if (rc == LC_OK)
+    rc = lc_pouch_state_cache_record_capture(pouch, &cache, &snapshot->records,
+                                             &snapshot->count, error);
+  if (rc == LC_OK) {
+    snapshot->index_seq = cache.max_version;
+    snapshot->query_index_seq = cache.max_query_index_seq;
+    /* The sorted vector takes ownership of the records. Replay's hash buckets
+     * are no longer needed; immutable visits allocate nothing. */
+    cache.records = NULL;
+    cache.record_count = 0;
+  }
+  lc_pouch_namespace_logstore_clear_records(&pouch->allocator, &cache);
+  if (rc != LC_OK) {
+    lc_pouch_state_snapshot_close(snapshot);
+    return rc;
+  }
+  *out = snapshot;
+  return LC_OK;
+}
+
+int lc_pouch_state_snapshot_capture(lc_pouch *pouch,
+                                    lc_pouch_storage_replay_fn visit,
+                                    void *context,
+                                    lc_pouch_state_snapshot **out,
+                                    lc_error *error) {
+  return lc_pouch_state_snapshot_capture_inner(pouch, visit, context, out, 0,
+                                               error);
+}
+
+int lc_pouch_state_backup_capture(lc_pouch *pouch,
+                                  lc_pouch_storage_replay_fn visit,
+                                  void *context, lc_pouch_state_snapshot **out,
+                                  lc_error *error) {
+  return lc_pouch_state_snapshot_capture_inner(pouch, visit, context, out, 1,
+                                               error);
+}
+
+int lc_pouch_state_snapshot_visit(const lc_pouch_state_snapshot *snapshot,
+                                  lc_pouch_state_snapshot_visit_fn visit,
+                                  void *context, lc_error *error) {
+  lc_pouch_state_entry entry;
+  size_t i;
+  int rc;
+  if (!snapshot || !visit)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "logical snapshot visit requires capture and callback",
+                        NULL, NULL, "pouch");
+  memset(&entry, 0, sizeof(entry));
+  entry.key = LC_POUCH_STATE_HIGH_WATER_KEY;
+  entry.control = entry.seen = entry.has_query_index_seq = 1;
+  entry.record_type = LC_POUCH_STATE_RECORD_HIGH_WATER;
+  entry.version = entry.index_seq = snapshot->index_seq;
+  entry.query_index_seq = snapshot->query_index_seq;
+  rc = visit(context, &entry, error);
+  for (i = 0; rc == LC_OK && i < snapshot->count; ++i) {
+    lc_pouch_state_entry_borrow_cache_record(snapshot->records[i], &entry);
+    rc = visit(context, &entry, error);
+  }
+  return rc;
+}
+
+/* Called under the existing namespace projection authority. Failed replay is
+ * never admitted as a partially initialized projection. No filesystem path is
+ * manufactured for a typed storage namespace. */
+static int lc_pouch_state_storage_prepare_query(lc_pouch *pouch, const char *ns,
+                                                lc_pouch_generation *query,
+                                                lc_error *error) {
+  lc_pouch_state_namespace_lock *scope = NULL;
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_storage_namespace_info info;
+  lc_pouch_storage_replay_context replay = {0};
+  char *leaf = NULL;
+  int extend = 0;
+  int rc = pouch->storage.ops->check(pouch->storage.context, error);
+  if (rc != LC_OK)
+    return rc;
+  if (pouch->storage.coordinated_namespaces) {
+    scope = lc_pouch_state_namespace_lock_current(pouch, ns);
+    if (scope == NULL || scope->storage_guard == NULL)
+      return lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "container projection requires namespace authority",
+                          NULL, NULL, "pouch");
+  }
+  cache = lc_pouch_namespace_logstore_find(pouch, ns, 1, error);
+  if (cache == NULL)
+    return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  if (cache->initialized && (scope == NULL || scope->projection_current))
+    goto ready;
+  if (cache->storage_namespace == NULL) {
+    rc = pouch->storage.ops->namespace_open(pouch->storage.context, ns, 1,
+                                            &cache->storage_namespace, error);
+    if (rc != LC_OK)
+      return rc;
+  }
+  if (query && !pouch->storage.coordinated_namespaces &&
+      pouch->storage.ops->namespace_query_sequence &&
+      pouch->storage.ops->namespace_query_sequence(cache->storage_namespace,
+                                                   query))
+    return LC_OK;
+  if (scope != NULL) {
+    /* Native metadata can select a new checkpoint without advancing the
+     * append tail. Its epoch and the physical route jointly certify reuse. */
+    rc = pouch->storage.ops->namespace_info(
+        pouch->storage.context, cache->storage_namespace, &info, error);
+    if (rc != LC_OK)
+      return rc;
+    if (cache->initialized && cache->active_segment_id == info.active_segment &&
+        cache->storage_incarnation == info.active_incarnation &&
+        cache->storage_checkpoint_epoch == info.checkpoint_epoch) {
+      if (cache->active_segment_offset == info.tail) {
+        scope->projection_current = 1;
+        goto ready;
+      }
+      extend = info.active_incarnation &&
+               cache->active_segment_offset < info.tail &&
+               pouch->storage.ops->replay_suffix;
+    }
+  }
+  replay.pouch = pouch;
+  replay.cache = cache;
+  replay.staging_changed = 0;
+  if (extend) {
+    rc = pouch->storage.ops->replay_suffix(
+        pouch->storage.context, cache->storage_namespace, &info,
+        cache->active_segment_offset, lc_pouch_state_storage_replay, &replay,
+        error);
+    if (rc == LC_ERR_PENDING) {
+      /* The selected boundary can move between inspection and capture.
+       * Drop the partial projection and capture a whole current view. */
+      lc_error_cleanup(error);
+      extend = 0;
+    }
+  }
+  if (!extend && scope && pouch->storage.ops->refresh_state)
+    rc = lc_pouch_state_storage_refresh(&replay, &info, error);
+  else if (!extend) {
+    lc_pouch_state_storage_reset(&replay, 0);
+    rc = pouch->storage.ops->replay(
+        pouch->storage.context, cache->storage_namespace, &info,
+        LC_POUCH_STORAGE_REPLAY_STATE, lc_pouch_state_storage_replay, &replay,
+        error);
+  }
+  if (rc == LC_OK && !extend && info.active_segment != 0 &&
+      info.active_segment != cache->active_segment_id) {
+    leaf =
+        lc_pouch_namespace_segment_leaf(&pouch->allocator, info.active_segment);
+    if (leaf == NULL)
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to retain container active segment", NULL, NULL,
+                        "pouch");
+  }
+  if (rc != LC_OK) {
+    lc_pouch_state_cache_invalidate_namespace(pouch, ns);
+    return rc;
+  }
+  if (!extend && info.active_segment != cache->active_segment_id) {
+    lc_free_with_allocator(&pouch->allocator, cache->active_segment_leaf);
+    cache->active_segment_leaf = leaf;
+  }
+  cache->active_segment_id = cache->max_segment_id = info.active_segment;
+  cache->segment_count = (unsigned long)info.segments;
+  cache->active_segment_offset = info.tail;
+  cache->storage_incarnation = info.active_incarnation;
+  cache->storage_checkpoint_epoch = info.checkpoint_epoch;
+  cache->writer_mode_epoch = pouch->single_writer_epoch;
+  if (!extend || replay.staging_changed)
+    cache->decision_recovery_checked =
+        !lc_pouch_state_cache_has_live_staged_records(cache);
+  cache->initialized = 1;
+  /* A borrowed record remains valid until its logical scope ends. */
+  if (scope != NULL)
+    scope->projection_current = 1;
+ready:
+  if (query)
+    *query = cache->max_query_index_seq;
+  return LC_OK;
+}
+
+static int lc_pouch_state_storage_prepare(lc_pouch *pouch, const char *ns,
+                                          lc_error *error) {
+  return lc_pouch_state_storage_prepare_query(pouch, ns, NULL, error);
+}
+
+/* The caller holds namespace projection authority. The resident fields remain
+ * stable for this view. Native durable manifest changes first materialize an
+ * owned manifest; typed storage publishes through its namespace capability. */
 static int lc_pouch_state_cache_manifest_borrow(
     lc_pouch *pouch, const lc_pouch_namespace_logstore *cache,
     lc_pouch_namespace_manifest *manifest, lc_error *error) {
   if (pouch == NULL || cache == NULL || manifest == NULL ||
-      !cache->initialized || cache->namespace_path == NULL ||
-      cache->active_segment_leaf == NULL) {
+      !cache->initialized ||
+      (pouch->storage.ops == NULL &&
+       (cache->namespace_path == NULL || cache->active_segment_leaf == NULL))) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch cache manifest is not current", NULL, NULL,
                         "pouch");
@@ -9568,18 +11323,23 @@ static int lc_pouch_state_cache_manifest_copy(
     lc_pouch *pouch, const lc_pouch_namespace_logstore *cache,
     lc_pouch_namespace_manifest *manifest, lc_error *error) {
   if (pouch == NULL || cache == NULL || manifest == NULL ||
-      !cache->initialized || cache->namespace_path == NULL ||
-      cache->active_segment_leaf == NULL) {
+      !cache->initialized ||
+      (pouch->storage.ops == NULL &&
+       (cache->namespace_path == NULL || cache->active_segment_leaf == NULL))) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch cache manifest is not current", NULL, NULL,
                         "pouch");
   }
   memset(manifest, 0, sizeof(*manifest));
-  manifest->namespace_path =
-      lc_strdup_with_allocator(&pouch->allocator, cache->namespace_path);
-  manifest->active_segment =
-      lc_strdup_with_allocator(&pouch->allocator, cache->active_segment_leaf);
-  if (manifest->namespace_path == NULL || manifest->active_segment == NULL) {
+  if (cache->namespace_path != NULL)
+    manifest->namespace_path =
+        lc_strdup_with_allocator(&pouch->allocator, cache->namespace_path);
+  if (cache->active_segment_leaf != NULL)
+    manifest->active_segment =
+        lc_strdup_with_allocator(&pouch->allocator, cache->active_segment_leaf);
+  if ((cache->namespace_path != NULL && manifest->namespace_path == NULL) ||
+      (cache->active_segment_leaf != NULL &&
+       manifest->active_segment == NULL)) {
     lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to copy pouch cache manifest", NULL, NULL,
@@ -9661,11 +11421,17 @@ static int lc_pouch_state_manifest_lookup_cached(
   }
   memset(manifest, 0, sizeof(*manifest));
   memset(current, 0, sizeof(*current));
+  if (pouch->storage.ops != NULL) {
+    rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
-  if (single_writer && cache != NULL && cache->initialized &&
-      cache->writer_mode_epoch == writer_mode_epoch &&
-      cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+  if ((pouch->storage.ops != NULL || single_writer) && cache != NULL &&
+      cache->initialized && cache->writer_mode_epoch == writer_mode_epoch &&
+      (pouch->storage.ops != NULL ||
+       (cache->namespace_path != NULL && cache->active_segment_leaf != NULL))) {
     rc = lc_pouch_state_cache_manifest_copy(pouch, cache, manifest, error);
     if (rc != LC_OK) {
       return rc;
@@ -9715,7 +11481,8 @@ static int lc_pouch_state_manifest_lookup_cached_borrowed(
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
   if (single_writer && cache != NULL && cache->initialized &&
       cache->writer_mode_epoch == writer_mode_epoch &&
-      cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+      (pouch->storage.ops != NULL ||
+       (cache->namespace_path != NULL && cache->active_segment_leaf != NULL))) {
     rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, manifest, error);
     if (rc != LC_OK) {
       return rc;
@@ -9755,7 +11522,8 @@ static int lc_pouch_state_manifest_lookup_cached_for_mutation(
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
   if (single_writer && cache != NULL && cache->initialized &&
       cache->writer_mode_epoch == writer_mode_epoch &&
-      cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+      (pouch->storage.ops != NULL ||
+       (cache->namespace_path != NULL && cache->active_segment_leaf != NULL))) {
     rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, manifest, error);
     if (rc != LC_OK) {
       return rc;
@@ -9787,11 +11555,17 @@ static int lc_pouch_state_manifest_view(lc_pouch *pouch, const char *ns,
   }
   *cache_out = NULL;
   memset(manifest, 0, sizeof(*manifest));
+  if (pouch->storage.ops != NULL) {
+    rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
-  if (single_writer && cache != NULL && cache->initialized &&
-      cache->writer_mode_epoch == writer_mode_epoch &&
-      cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+  if ((pouch->storage.ops != NULL || single_writer) && cache != NULL &&
+      cache->initialized && cache->writer_mode_epoch == writer_mode_epoch &&
+      (pouch->storage.ops != NULL ||
+       (cache->namespace_path != NULL && cache->active_segment_leaf != NULL))) {
     rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, manifest, error);
     if (rc == LC_OK) {
       *cache_out = cache;
@@ -9874,7 +11648,10 @@ lc_pouch_state_cache_lookup(lc_pouch *pouch, const char *ns,
   if (cache == NULL) {
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
   }
-  rc = lc_pouch_state_cache_refresh_for_mode(pouch, cache, manifest, error);
+  rc = pouch->storage.ops != NULL
+           ? lc_pouch_state_storage_prepare(pouch, ns, error)
+           : lc_pouch_state_cache_refresh_for_mode(pouch, cache, manifest,
+                                                   error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -9917,10 +11694,12 @@ static int lc_pouch_state_read_result_from_entry(
     rc = LC_OK;
   }
   if (include_body) {
-    payload_span_path = lc_pouch_state_payload_span_path(
-        &pouch->allocator, manifest->namespace_path, &current->payload_span,
-        error);
-    if (payload_span_path == NULL) {
+    payload_span_path = NULL;
+    if (pouch->storage.ops == NULL)
+      payload_span_path = lc_pouch_state_payload_span_path(
+          &pouch->allocator, manifest->namespace_path, &current->payload_span,
+          error);
+    if (pouch->storage.ops == NULL && payload_span_path == NULL) {
       return lc_error_set(error, LC_ERR_NOMEM, 0L,
                           "failed to allocate pouch state payload span", NULL,
                           NULL, NULL);
@@ -9942,11 +11721,28 @@ static int lc_pouch_state_read_result_from_entry(
                           "failed to allocate pouch state crypto context", NULL,
                           NULL, NULL);
     }
-    rc = lc_pouch_state_source_from_span(
-        pouch, crypto_context, binding_context, payload_span_path,
-        current->payload_span.payload_offset,
-        current->payload_span.payload_length, current->descriptor, &out->body,
-        error);
+    if (pouch->storage.ops != NULL) {
+      lc_pouch_namespace_logstore *cache;
+      lc_source *encoded = NULL;
+      cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+      rc = pouch->storage.ops->source_open(
+          pouch->storage.context, cache->storage_namespace,
+          current->payload_span.container_leaf,
+          current->payload_span.payload_offset,
+          current->payload_span.payload_length,
+          current->payload_span.payload_crc, &encoded, error);
+      if (rc == LC_OK)
+        rc = lc_pouch_crypto_source_from_source(
+            pouch->crypto, crypto_context, binding_context, encoded,
+            current->payload_span.payload_length, current->descriptor,
+            &out->body, error);
+    } else {
+      rc = lc_pouch_state_source_from_span(
+          pouch, crypto_context, binding_context, payload_span_path,
+          current->payload_span.payload_offset,
+          current->payload_span.payload_length, current->descriptor, &out->body,
+          error);
+    }
     lc_free_with_allocator(&pouch->allocator, crypto_context);
     lc_free_with_allocator(&pouch->allocator, binding_context);
     lc_free_with_allocator(&pouch->allocator, payload_span_path);
@@ -10036,281 +11832,523 @@ static int lc_pouch_state_read_result_from_cache_record(
   return LC_OK;
 }
 
-static int lc_pouch_state_snapshot_write_record(
-    lc_pouch *pouch, const char *ns,
-    const lc_pouch_namespace_manifest *manifest, const char *snapshot_leaf,
-    int fd, const lc_pouch_state_cache_record *record, unsigned char *io_buffer,
-    lc_error *error) {
-  char *old_path;
-  lc_pouch_state_payload_span snapshot_span;
-  unsigned char *meta;
-  unsigned char *final_meta;
-  uint64_t cipher_bytes;
-  unsigned long stored_crc;
-  uint64_t record_start;
-  uint64_t payload_offset;
-  size_t meta_len;
-  size_t final_meta_len;
-  int rc;
-  unsigned char put_record_type;
-  unsigned char delete_record_type;
-
-  (void)ns;
-  memset(&snapshot_span, 0, sizeof(snapshot_span));
-  old_path = NULL;
-  meta = NULL;
-  final_meta = NULL;
-  record_start = 0U;
-  stored_crc = 0UL;
-  put_record_type = record->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT
-                        ? LC_POUCH_STATE_RECORD_OBJECT_PUT
-                        : LC_POUCH_STATE_RECORD_STATE_PUT;
-  delete_record_type =
-      record->record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE
-          ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
-          : LC_POUCH_STATE_RECORD_STATE_DELETE;
-  if (record->found) {
-    rc = lc_pouch_state_fd_end(fd, &record_start,
-                               "failed to seek pouch snapshot append offset",
-                               error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-    if (!record->payload_span.present) {
-      put_record_type = LC_POUCH_STATE_RECORD_STATE_META;
-      rc = lc_pouch_state_encode_payload_meta(
-          &pouch->allocator, record->version, record->updated_at_unix,
-          record->bytes, record->cipher_bytes, record->content_type,
-          record->etag, record->descriptor, NULL, record->payload_context,
-          record->metadata, record->metadata_length, 0U,
-          record->has_query_hidden, record->query_hidden,
-          record->staged_delete_marker, record->retention, &meta, &meta_len,
-          error);
-      if (rc == LC_OK) {
-        rc = lc_pouch_state_meta_set_index_sequences(
-            &pouch->allocator, &meta, &meta_len, record->index_seq,
-            record->query_index_seq, error);
-      }
-      if (rc == LC_OK) {
-        rc = lc_pouch_state_record_write_prefix(
-            fd, put_record_type, record->key, strlen(record->key), meta,
-            meta_len, 0U, 0UL, 0UL, error);
-      }
-      lc_free_with_allocator(&pouch->allocator, meta);
-      return rc;
-    }
-    rc = lc_pouch_state_payload_span_set(&pouch->allocator, &snapshot_span,
-                                         snapshot_leaf, record_start, 0UL, 0UL,
-                                         0UL, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-    rc = lc_pouch_state_encode_payload_meta(
-        &pouch->allocator, record->version, record->updated_at_unix, 0UL, 0UL,
-        record->content_type, record->etag, NULL, &snapshot_span,
-        record->payload_context, record->metadata, record->metadata_length,
-        LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, record->has_query_hidden,
-        record->query_hidden, record->staged_delete_marker, record->retention,
-        &meta, &meta_len, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-    rc = lc_pouch_state_meta_set_index_sequences(
-        &pouch->allocator, &meta, &meta_len, record->index_seq,
-        record->query_index_seq, error);
-    if (rc != LC_OK) {
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &snapshot_span);
-      return rc;
-    }
-    if (record_start > LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES ||
-        (uint64_t)strlen(record->key) >
-            LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES - record_start ||
-        (uint64_t)meta_len > LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
-                                 record_start - (uint64_t)strlen(record->key)) {
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &snapshot_span);
-      return lc_error_set(error, LC_ERR_INVALID, 0L,
-                          "pouch snapshot record offset exceeds u64", NULL,
-                          NULL, "pouch");
-    }
-    payload_offset = record_start + LC_POUCH_STATE_RECORD_HEADER_BYTES +
-                     (uint64_t)strlen(record->key) + (uint64_t)meta_len;
-    old_path = lc_pouch_state_payload_span_path(&pouch->allocator,
-                                                manifest->namespace_path,
-                                                &record->payload_span, error);
-    if (old_path == NULL) {
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_free_with_allocator(&pouch->allocator, old_path);
-      return error != NULL && error->code != LC_OK
-                 ? error->code
-                 : lc_error_set(error, LC_ERR_NOMEM, 0L,
-                                "failed to prepare pouch snapshot payload ref",
-                                NULL, NULL, "pouch");
-    }
-    rc = lc_pouch_state_record_write_prefix(
-        fd, put_record_type, record->key, strlen(record->key), meta, meta_len,
-        0U, 0UL, LC_POUCH_RECORD_FLAG_PENDING, error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_copy_file_span_to_fd_crc(
-          pouch, old_path, record->payload_span.payload_offset,
-          record->payload_span.payload_length, fd, io_buffer, &stored_crc,
-          error);
-    }
-    cipher_bytes = record->payload_span.payload_length;
-    if (rc == LC_OK) {
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &snapshot_span);
-      rc = lc_pouch_state_payload_span_set(
-          &pouch->allocator, &snapshot_span, snapshot_leaf, record_start,
-          payload_offset, cipher_bytes, stored_crc, error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_encode_payload_meta(
-          &pouch->allocator, record->version, record->updated_at_unix,
-          record->bytes, cipher_bytes, record->content_type, record->etag,
-          record->descriptor, &snapshot_span, record->payload_context,
-          record->metadata, record->metadata_length,
-          LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, record->has_query_hidden,
-          record->query_hidden, record->staged_delete_marker, record->retention,
-          &final_meta, &final_meta_len, error);
-      if (rc == LC_OK) {
-        rc = lc_pouch_state_meta_set_index_sequences(
-            &pouch->allocator, &final_meta, &final_meta_len, record->index_seq,
-            record->query_index_seq, error);
-      }
-      if (rc == LC_OK && final_meta_len != meta_len) {
-        rc = lc_error_set(error, LC_ERR_INVALID, 0L,
-                          "pouch snapshot metadata reservation changed size",
-                          NULL, NULL, "pouch");
-      }
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_record_finalize(
-          fd, record_start, put_record_type, record->key, strlen(record->key),
-          final_meta, final_meta_len, cipher_bytes, stored_crc, error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_fd_end(
-          fd, &payload_offset, "failed to restore pouch snapshot append offset",
-          error);
-    }
-    if (rc != LC_OK) {
-      lc_pouch_state_truncate_fd_best_effort(fd, record_start);
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_free_with_allocator(&pouch->allocator, final_meta);
-      lc_free_with_allocator(&pouch->allocator, old_path);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &snapshot_span);
-      return rc;
-    }
-  } else {
-    old_path = NULL;
-    cipher_bytes = 0UL;
-    rc = lc_pouch_state_encode_delete_meta(
-        &pouch->allocator, record->version, record->updated_at_unix,
-        record->etag, &meta, &meta_len, error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_meta_set_index_sequences(
-          &pouch->allocator, &meta, &meta_len, record->index_seq,
-          record->query_index_seq, error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_record_write_prefix(
-          fd, delete_record_type, record->key, strlen(record->key), meta,
-          meta_len, 0U, 0UL, 0UL, error);
-    }
+static int lc_pouch_state_snapshot_copy_encoded(
+    lc_pouch_record_io output, lc_source *source, uint64_t length, void *buffer,
+    size_t capacity, unsigned long expected_crc, lc_error *error) {
+  lc_error local_error;
+  lc_error *read_error = error;
+  unsigned long crc = (unsigned long)crc32(0L, Z_NULL, 0);
+  int rc = LC_OK;
+  if (!read_error) {
+    lc_error_init(&local_error);
+    read_error = &local_error;
   }
-  lc_free_with_allocator(&pouch->allocator, meta);
-  lc_free_with_allocator(&pouch->allocator, final_meta);
-  lc_free_with_allocator(&pouch->allocator, old_path);
-  lc_pouch_state_payload_span_cleanup(&pouch->allocator, &snapshot_span);
+  if (capacity > LC_POUCH_STATE_SNAPSHOT_CHUNK_BYTES)
+    capacity = LC_POUCH_STATE_SNAPSHOT_CHUNK_BYTES;
+  while (rc == LC_OK && length) {
+    size_t want = length < (uint64_t)capacity ? (size_t)length : capacity;
+    size_t got = source->read(source, buffer, want, read_error);
+    struct iovec part;
+    if (read_error->code != LC_OK) {
+      rc = read_error->code;
+      break;
+    }
+    if (got > want) {
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot source exceeded requested chunk size", NULL,
+                        NULL, "pouch");
+      break;
+    }
+    if (!got) {
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "snapshot encoded source is truncated", NULL, NULL,
+                        "pouch");
+      break;
+    }
+    crc = (unsigned long)crc32((uLong)crc, buffer, (uInt)got);
+    part.iov_base = buffer;
+    part.iov_len = got;
+    rc = lc_pouch_record_io_append(output, &part, 1, error);
+    length -= got;
+  }
+  if (rc == LC_OK && crc != expected_crc)
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                      "snapshot encoded payload checksum mismatch", NULL, NULL,
+                      "pouch");
+  if (!error)
+    lc_error_cleanup(&local_error);
   return rc;
 }
 
-static int lc_pouch_state_snapshot_write_high_water(
-    int fd, lc_pouch_generation high_water_version,
-    lc_pouch_generation query_high_water_version, lc_error *error) {
-  unsigned char *meta;
-  size_t meta_len;
+static int lc_pouch_state_snapshot_encode(
+    const lc_allocator *allocator, const lc_pouch_state_entry *record,
+    unsigned char type, const lc_pouch_state_payload_span *span, size_t reserve,
+    unsigned char **meta, size_t *length, lc_error *error) {
   int rc;
-
-  meta = NULL;
-  meta_len = 0U;
-  rc = lc_pouch_state_encode_high_water_meta(NULL, high_water_version,
-                                             query_high_water_version, &meta,
-                                             &meta_len, error);
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_record_write_prefix(
-        fd, LC_POUCH_STATE_RECORD_HIGH_WATER, NULL, 0U, meta, meta_len, 0U, 0UL,
-        0UL, error);
+  if (record->found) {
+    rc = lc_pouch_state_encode_payload_meta(
+        allocator, record->version, record->updated_at_unix, record->bytes,
+        record->cipher_bytes, record->content_type, record->etag,
+        record->descriptor, span, record->payload_context, record->metadata,
+        record->metadata_length, reserve, record->has_query_hidden,
+        record->query_hidden, record->staged_delete_marker, record->retention,
+        meta, length, error);
+    if (rc == LC_OK &&
+        (type == LC_POUCH_STATE_RECORD_STATE_LINK ||
+         type == LC_POUCH_STATE_RECORD_STATE_META) &&
+        (record->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT ||
+         record->object_link))
+      (*meta)[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
+  } else {
+    rc = lc_pouch_state_encode_delete_meta(allocator, record->version,
+                                           record->updated_at_unix,
+                                           record->etag, meta, length, error);
   }
-  lc_free_with_allocator(NULL, meta);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_index_sequences(
+        allocator, meta, length, record->index_seq,
+        record->has_query_index_seq ? record->query_index_seq
+                                    : record->index_seq,
+        error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_lifetime(*meta, *length, record->lifetime,
+                                          error);
+  return rc;
+}
+
+static int lc_pouch_state_snapshot_control_encode(
+    const lc_allocator *allocator, const lc_pouch_state_entry *record,
+    unsigned char **meta, size_t *length, size_t *key_length, lc_error *error) {
+  int rc;
+  *key_length = 0;
+  if (record->lifetime > record->index_seq || record->payload_span.present)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "checkpoint control has an invalid body or lifetime",
+                        NULL, NULL, "pouch");
+  if (!record->decision)
+    return lc_pouch_state_encode_high_water_meta(allocator, record->index_seq,
+                                                 record->query_index_seq, meta,
+                                                 length, error);
+  if (!record->key || !record->key[0] || !record->etag ||
+      strlen(record->key) > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "checkpoint decision requires key and identity", NULL,
+                        NULL, "pouch");
+  *key_length = strlen(record->key);
+  rc = lc_pouch_state_encode_decision_meta(allocator, record->version,
+                                           record->etag, record->decision, meta,
+                                           length, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_index_sequences(allocator, meta, length,
+                                                 record->index_seq, 0, error);
+  return rc;
+}
+
+int lc_pouch_state_record_measure_snapshot(const lc_allocator *allocator,
+                                           const char *leaf,
+                                           const lc_pouch_state_entry *record,
+                                           int copy_body, uint64_t *bytes,
+                                           lc_error *error) {
+  lc_pouch_state_payload_span span;
+  const lc_pouch_state_payload_span *ref = NULL;
+  unsigned char *meta = NULL, type;
+  size_t length = 0, key_length = 0;
+  uint64_t total;
+  int rc;
+  if (bytes)
+    *bytes = 0;
+  if (!allocator || !record || !bytes || copy_body < 0 || copy_body > 1 ||
+      (record->decision && !record->control) ||
+      record->lifetime > record->index_seq ||
+      (record->payload_span.present && !record->lifetime) ||
+      (record->control && copy_body))
+    return lc_error_set(
+        error, LC_ERR_INVALID, 0L,
+        "snapshot measurement requires resolved record and size", NULL, NULL,
+        "pouch");
+  if (record->control)
+    rc = lc_pouch_state_snapshot_control_encode(allocator, record, &meta,
+                                                &length, &key_length, error);
+  else {
+    if (!record->key || !record->key[0] ||
+        record->record_type == LC_POUCH_STATE_RECORD_HIGH_WATER ||
+        record->record_type == LC_POUCH_STATE_RECORD_DECISION ||
+        (record->found && (record->retention == LC_I64_MIN ||
+                           (record->retention < 0 &&
+                            !lc_pouch_state_key_is_staged(record->key)))) ||
+        (record->payload_span.present &&
+         record->payload_span.payload_length != record->cipher_bytes) ||
+        (copy_body &&
+         (!record->found || !record->version || !record->payload_span.present ||
+          !lc_pouch_state_payload_container_is_valid(leaf))))
+      return lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "snapshot measurement has invalid state or body span",
+                          NULL, NULL, "pouch");
+    key_length = strlen(record->key);
+    if (key_length > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES)
+      return lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "snapshot measurement key exceeds local limit", NULL,
+                          NULL, "pouch");
+    if (record->payload_span.present) {
+      span = record->payload_span;
+      if (copy_body) {
+        span.container_leaf = (char *)leaf;
+        span.record_offset = span.payload_offset = 0;
+      }
+      ref = &span;
+    }
+    type = !record->found
+               ? (record->record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE
+                      ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
+                      : LC_POUCH_STATE_RECORD_STATE_DELETE)
+           : copy_body
+               ? (record->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT ||
+                          record->object_link
+                      ? LC_POUCH_STATE_RECORD_OBJECT_PUT
+                      : LC_POUCH_STATE_RECORD_STATE_PUT)
+           : ref ? LC_POUCH_STATE_RECORD_STATE_LINK
+                 : LC_POUCH_STATE_RECORD_STATE_META;
+    rc = lc_pouch_state_snapshot_encode(
+        allocator, record, type, ref,
+        copy_body ? LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE : 0, &meta,
+        &length, error);
+  }
+  total = LC_POUCH_STATE_RECORD_HEADER_BYTES + key_length;
+  if (rc == LC_OK && (length > (uint64_t)LC_I64_MAX - total ||
+                      (copy_body && record->cipher_bytes >
+                                        (uint64_t)LC_I64_MAX - total - length)))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "snapshot measurement exceeds local offset limit", NULL,
+                      NULL, "pouch");
+  if (rc == LC_OK)
+    *bytes = total + length + (copy_body ? record->cipher_bytes : 0);
+  lc_free_with_allocator(allocator, meta);
+  return rc;
+}
+
+int lc_pouch_state_snapshot_measure(const lc_pouch_state_snapshot *snapshot,
+                                    const char *leaf, const char *copy_leaf,
+                                    uint64_t *bytes, uint64_t *body_bytes,
+                                    lc_error *error) {
+  lc_pouch_state_entry entry, relocated;
+  unsigned char *meta = NULL;
+  size_t length = 0, i;
+  uint64_t total = 0, bodies = 0, part;
+  int rc, copy;
+  if (bytes)
+    *bytes = 0;
+  if (body_bytes)
+    *body_bytes = 0;
+  if (!snapshot || !bytes || !body_bytes ||
+      !lc_pouch_state_payload_container_is_valid(leaf))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot measurement requires capture, leaf and size",
+                        NULL, NULL, "pouch");
+  rc = lc_pouch_state_encode_high_water_meta(
+      &snapshot->allocator, snapshot->index_seq, snapshot->query_index_seq,
+      &meta, &length, error);
+  if (rc == LC_OK)
+    total = LC_POUCH_STATE_RECORD_HEADER_BYTES + length;
+  lc_free_with_allocator(&snapshot->allocator, meta);
+  for (i = 0; rc == LC_OK && i < snapshot->count; ++i) {
+    lc_pouch_state_entry_borrow_cache_record(snapshot->records[i], &entry);
+    copy = entry.found && entry.payload_span.present && copy_leaf &&
+           !strcmp(entry.payload_span.container_leaf, copy_leaf);
+    relocated = entry;
+    if (copy) {
+      relocated.payload_span.container_leaf = (char *)leaf;
+      relocated.payload_span.record_offset =
+          relocated.payload_span.payload_offset = 0;
+    }
+    rc = lc_pouch_state_record_measure_snapshot(&snapshot->allocator, leaf,
+                                                &relocated, 0, &part, error);
+    if (rc == LC_OK && part > (uint64_t)LC_I64_MAX - total)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot measurement exceeds local offset limit", NULL,
+                        NULL, "pouch");
+    if (rc == LC_OK)
+      total += part;
+    if (rc == LC_OK && copy) {
+      rc = lc_pouch_state_record_measure_snapshot(&snapshot->allocator, leaf,
+                                                  &entry, 1, &part, error);
+      if (rc == LC_OK && part > (uint64_t)LC_I64_MAX - bodies)
+        rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "body pack measurement exceeds local offset limit",
+                          NULL, NULL, "pouch");
+      if (rc == LC_OK)
+        bodies += part;
+    }
+  }
+  if (rc == LC_OK) {
+    *bytes = total;
+    *body_bytes = bodies;
+  }
+  return rc;
+}
+
+int lc_pouch_state_record_write_high_water(const lc_allocator *allocator,
+                                           lc_pouch_record_io output,
+                                           lc_pouch_generation version,
+                                           lc_pouch_generation query_version,
+                                           lc_error *error) {
+  unsigned char *meta = NULL;
+  size_t length = 0;
+  uint64_t start = 0;
+  int rc;
+  if (!allocator || !output.ops || !output.ops->append || !output.ops->tail ||
+      !output.ops->discard)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot high-water requires private output", NULL,
+                        NULL, "pouch");
+  rc = lc_pouch_state_encode_high_water_meta(allocator, version, query_version,
+                                             &meta, &length, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_tail(output, &start, error);
+  if (rc == LC_OK &&
+      (start > (uint64_t)LC_I64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES ||
+       length >
+           (uint64_t)LC_I64_MAX - start - LC_POUCH_STATE_RECORD_HEADER_BYTES))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "snapshot high-water exceeds local offset limit", NULL,
+                      NULL, "pouch");
+  if (rc == LC_OK) {
+    rc = lc_pouch_record_write_prefix(output, LC_POUCH_STATE_RECORD_HIGH_WATER,
+                                      NULL, 0, meta, length, 0, 0, 0, error);
+    if (rc != LC_OK)
+      output.ops->discard(output.context, start);
+  }
+  lc_free_with_allocator(allocator, meta);
+  return rc;
+}
+
+static int lc_pouch_state_record_write_control_snapshot(
+    const lc_allocator *allocator, lc_pouch_record_io output,
+    const lc_pouch_state_entry *record, lc_error *error) {
+  unsigned char *meta = NULL;
+  size_t length = 0, key_length = 0;
+  uint64_t start = 0;
+  int rc;
+  if (!allocator || !output.ops || !output.ops->append || !output.ops->tail ||
+      !output.ops->discard)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "checkpoint control requires private output", NULL,
+                        NULL, "pouch");
+  rc = lc_pouch_state_snapshot_control_encode(allocator, record, &meta, &length,
+                                              &key_length, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_tail(output, &start, error);
+  if (rc == LC_OK &&
+      (start > (uint64_t)LC_I64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
+                   key_length ||
+       length > (uint64_t)LC_I64_MAX - start -
+                    LC_POUCH_STATE_RECORD_HEADER_BYTES - key_length))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "checkpoint control exceeds local offset limit", NULL,
+                      NULL, "pouch");
+  if (rc == LC_OK) {
+    rc = lc_pouch_record_write_prefix(output,
+                                      record->decision
+                                          ? LC_POUCH_STATE_RECORD_DECISION
+                                          : LC_POUCH_STATE_RECORD_HIGH_WATER,
+                                      key_length ? record->key : NULL,
+                                      key_length, meta, length, 0, 0, 0, error);
+    if (rc != LC_OK)
+      output.ops->discard(output.context, start);
+  }
+  lc_free_with_allocator(allocator, meta);
+  return rc;
+}
+
+int lc_pouch_state_record_write_snapshot(
+    const lc_allocator *allocator, lc_pouch_record_io output, const char *leaf,
+    const lc_pouch_state_entry *record, lc_source *encoded, void *scratch,
+    size_t scratch_bytes, lc_error *error) {
+  lc_pouch_state_payload_span span;
+  const lc_pouch_state_payload_span *ref = NULL;
+  unsigned char *meta = NULL, *final_meta = NULL;
+  size_t meta_length = 0, final_length = 0, key_length;
+  uint64_t start = 0;
+  unsigned char type;
+  int rc, started = 0;
+  if (record && record->control && !encoded)
+    return lc_pouch_state_record_write_control_snapshot(allocator, output,
+                                                        record, error);
+  if (!allocator || !record || !record->key || !record->key[0] ||
+      record->control || record->decision ||
+      record->record_type == LC_POUCH_STATE_RECORD_HIGH_WATER ||
+      record->record_type == LC_POUCH_STATE_RECORD_DECISION || !output.ops ||
+      record->lifetime > record->index_seq ||
+      (record->payload_span.present && !record->lifetime) ||
+      !output.ops->append || !output.ops->tail || !output.ops->discard ||
+      (record->found && (record->retention == LC_I64_MIN ||
+                         (record->retention < 0 &&
+                          !lc_pouch_state_key_is_staged(record->key)))) ||
+      (encoded &&
+       (!record->found || !record->version || !record->payload_span.present ||
+        !encoded->read || !output.ops->patch || !leaf ||
+        (record->cipher_bytes && (!scratch || !scratch_bytes)))))
+    return lc_error_set(
+        error, LC_ERR_INVALID, 0L,
+        "snapshot record requires resolved state and private output", NULL,
+        NULL, "pouch");
+  key_length = strlen(record->key);
+  if (key_length > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
+      (record->payload_span.present &&
+       record->payload_span.payload_length != record->cipher_bytes))
+    return lc_error_set(
+        error, LC_ERR_INVALID, 0L,
+        "snapshot key or payload span exceeds its declared bounds", NULL, NULL,
+        "pouch");
+  rc = lc_pouch_record_io_tail(output, &start, error);
+  if (rc != LC_OK)
+    return rc;
+  memset(&span, 0, sizeof(span));
+  if (!record->found) {
+    type = record->record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE
+               ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
+               : LC_POUCH_STATE_RECORD_STATE_DELETE;
+  } else if (encoded) {
+    type = record->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT ||
+                   record->object_link
+               ? LC_POUCH_STATE_RECORD_OBJECT_PUT
+               : LC_POUCH_STATE_RECORD_STATE_PUT;
+    span = record->payload_span;
+    span.container_leaf = (char *)leaf;
+    span.record_offset = start;
+    span.payload_offset = 0;
+    ref = &span;
+  } else {
+    type = record->payload_span.present ? LC_POUCH_STATE_RECORD_STATE_LINK
+                                        : LC_POUCH_STATE_RECORD_STATE_META;
+    if (record->payload_span.present)
+      ref = &record->payload_span;
+  }
+  rc = lc_pouch_state_snapshot_encode(
+      allocator, record, type, ref,
+      encoded ? LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE : 0, &meta,
+      &meta_length, error);
+  if (rc == LC_OK &&
+      (start > (uint64_t)LC_I64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
+                   key_length ||
+       meta_length > (uint64_t)LC_I64_MAX - start -
+                         LC_POUCH_STATE_RECORD_HEADER_BYTES - key_length ||
+       (encoded &&
+        record->cipher_bytes > (uint64_t)LC_I64_MAX - start -
+                                   LC_POUCH_STATE_RECORD_HEADER_BYTES -
+                                   key_length - meta_length)))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "snapshot record exceeds local offset limit", NULL, NULL,
+                      "pouch");
+  if (rc == LC_OK) {
+    started = 1;
+    rc = lc_pouch_record_write_prefix(
+        output, type, record->key, key_length, meta, meta_length, 0, 0,
+        encoded ? LC_POUCH_RECORD_FLAG_PENDING : 0, error);
+  }
+  if (rc == LC_OK && encoded)
+    rc = lc_pouch_state_snapshot_copy_encoded(
+        output, encoded, record->cipher_bytes, scratch, scratch_bytes,
+        record->payload_span.payload_crc, error);
+  if (rc == LC_OK && encoded) {
+    span.payload_offset =
+        start + LC_POUCH_STATE_RECORD_HEADER_BYTES + key_length + meta_length;
+    rc =
+        lc_pouch_state_snapshot_encode(allocator, record, type, &span,
+                                       LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
+                                       &final_meta, &final_length, error);
+    if (rc == LC_OK && final_length != meta_length)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot metadata reservation changed size", NULL,
+                        NULL, "pouch");
+    if (rc == LC_OK)
+      rc = lc_pouch_record_finalize(output, start, type, record->key,
+                                    key_length, final_meta, final_length,
+                                    record->cipher_bytes,
+                                    record->payload_span.payload_crc, error);
+    if (rc == LC_OK) {
+      uint64_t end;
+      rc = lc_pouch_record_io_tail(output, &end, error);
+    }
+  }
+  if (rc != LC_OK && started)
+    output.ops->discard(output.context, start);
+  lc_free_with_allocator(allocator, meta);
+  lc_free_with_allocator(allocator, final_meta);
+  return rc;
+}
+
+static int lc_pouch_state_snapshot_write_record(
+    lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
+    const char *snapshot_leaf, int fd,
+    const lc_pouch_state_cache_record *record, unsigned char *io_buffer,
+    lc_error *error) {
+  lc_pouch_state_snapshot_input input;
+  lc_pouch_state_entry entry;
+  char *path = NULL;
+  int rc = LC_OK;
+  memset(&input, 0, sizeof(input));
+  input.fd = -1;
+  lc_pouch_state_entry_borrow_cache_record(record, &entry);
+  if (record->found && record->payload_span.present) {
+    path = lc_pouch_state_payload_span_path(&pouch->allocator,
+                                            manifest->namespace_path,
+                                            &record->payload_span, error);
+    if (!path)
+      return error && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+    if (record->payload_span.payload_offset > (uint64_t)LC_I64_MAX)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "snapshot source offset exceeds local limit", NULL,
+                        NULL, "pouch");
+    if (rc == LC_OK) {
+      input.fd = open(path, O_RDONLY);
+      if (input.fd < 0)
+        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                          "failed to open pouch snapshot source",
+                          strerror(errno), path, "pouch");
+    }
+    if (rc == LC_OK &&
+        lseek(input.fd, (off_t)record->payload_span.payload_offset, SEEK_SET) <
+            0)
+      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to seek pouch snapshot source", strerror(errno),
+                        path, "pouch");
+    input.source.impl = &input;
+    input.source.read = lc_pouch_state_snapshot_input_read;
+    input.pouch = pouch;
+    input.path = path;
+    input.remaining = record->payload_span.payload_length;
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_record_write_snapshot(
+        &pouch->allocator, lc_pouch_record_file_io(fd), snapshot_leaf, &entry,
+        path ? &input.source : NULL, io_buffer, LC_POUCH_STATE_FILE_CHUNK_BYTES,
+        error);
+  if (input.fd >= 0 && close(input.fd) != 0 && rc == LC_OK)
+    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                      "failed to close pouch snapshot source", strerror(errno),
+                      path, "pouch");
+  lc_free_with_allocator(&pouch->allocator, path);
   return rc;
 }
 
 static int lc_pouch_state_clean_projection_write_record(
     lc_pouch *pouch, const lc_pouch_state_cache_record *record, int fd,
     lc_error *error) {
-  unsigned char *meta;
-  size_t meta_len;
-  unsigned char record_type;
-  unsigned long payload_flags;
-  int rc;
-
-  if (pouch == NULL || record == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch clean projection record requires inputs", NULL,
-                        NULL, "pouch");
-  }
-  meta = NULL;
-  meta_len = 0U;
-  payload_flags = 0UL;
-  if (record->found) {
-    record_type = record->payload_span.present
-                      ? LC_POUCH_STATE_RECORD_STATE_LINK
-                      : LC_POUCH_STATE_RECORD_STATE_META;
-    if (record->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT) {
-      payload_flags |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
-    }
-    rc = lc_pouch_state_encode_payload_meta(
-        &pouch->allocator, record->version, record->updated_at_unix,
-        record->bytes, record->cipher_bytes, record->content_type, record->etag,
-        record->descriptor,
-        record->payload_span.present ? &record->payload_span : NULL,
-        record->payload_context, record->metadata, record->metadata_length,
-        payload_flags, record->has_query_hidden, record->query_hidden,
-        record->staged_delete_marker, record->retention, &meta, &meta_len,
-        error);
-  } else {
-    record_type = record->record_type == LC_POUCH_STATE_RECORD_OBJECT_DELETE
-                      ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
-                      : LC_POUCH_STATE_RECORD_STATE_DELETE;
-    rc = lc_pouch_state_encode_delete_meta(
-        &pouch->allocator, record->version, record->updated_at_unix,
-        record->etag, &meta, &meta_len, error);
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_meta_set_index_sequences(
-        &pouch->allocator, &meta, &meta_len, record->index_seq,
-        record->query_index_seq, error);
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_record_write_prefix(fd, record_type, record->key,
-                                            strlen(record->key), meta, meta_len,
-                                            0U, 0UL, 0UL, error);
-  }
-  lc_free_with_allocator(&pouch->allocator, meta);
-  return rc;
+  lc_pouch_state_entry entry;
+  lc_pouch_state_entry_borrow_cache_record(record, &entry);
+  return lc_pouch_state_record_write_snapshot(&pouch->allocator,
+                                              lc_pouch_record_file_io(fd), NULL,
+                                              &entry, NULL, NULL, 0, error);
 }
 
 static int lc_pouch_state_write_snapshot(
     lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
     const char *snapshot_leaf, lc_pouch_namespace_logstore *cache,
     const lc_pouch_state_compaction_capture *capture, lc_error *error) {
-  lc_pouch_state_cache_record **records;
+  lc_pouch_state_cache_record *ordered;
   char tmp_leaf[128];
   char *snapshot_path;
   char *tmp_path;
-  size_t record_count;
   size_t index;
   int fd;
   int rc;
@@ -10345,28 +12383,19 @@ static int lc_pouch_state_write_snapshot(
                         strerror(errno), NULL, NULL);
   }
   rc = LC_OK;
-  records = NULL;
-  record_count = 0U;
-  rc = lc_pouch_state_cache_record_index_build(pouch, cache, &records,
-                                               &record_count, error);
-  if (rc != LC_OK) {
-    (void)close(fd);
-    unlink(tmp_path);
-    lc_free_with_allocator(&pouch->allocator, snapshot_path);
-    lc_free_with_allocator(&pouch->allocator, tmp_path);
-    return rc;
-  }
-  rc = lc_pouch_state_snapshot_write_high_water(
-      fd, cache->max_version, cache->max_query_index_seq, error);
+  ordered = lc_pouch_state_order_bound(cache, NULL, 0);
+  rc = lc_pouch_state_record_write_high_water(
+      &pouch->allocator, lc_pouch_record_file_io(fd), cache->max_version,
+      cache->max_query_index_seq, error);
   for (index = 0U;
        rc == LC_OK &&
-       index < (capture != NULL ? capture->captured_count : record_count);
+       (capture != NULL ? index < capture->captured_count : ordered != NULL);
        ++index) {
     lc_pouch_state_cache_record *record;
 
     if (capture != NULL) {
-      record = lc_pouch_state_cache_record_index_find(
-          records, record_count, capture->captured_keys[index]);
+      record = lc_pouch_state_cache_record_find(cache,
+                                                capture->captured_keys[index]);
       if (!lc_pouch_state_compaction_record_ref_matches(
               record, capture->captured_record_containers[index],
               capture->captured_record_offsets[index])) {
@@ -10376,19 +12405,19 @@ static int lc_pouch_state_write_snapshot(
         break;
       }
     } else {
-      record = records[index];
+      record = ordered;
+      ordered = lc_pouch_state_order_next(ordered);
     }
     if (rc != LC_OK) {
       break;
     }
     rc = capture != NULL
-             ? lc_pouch_state_snapshot_write_record(pouch, cache->ns, manifest,
+             ? lc_pouch_state_snapshot_write_record(pouch, manifest,
                                                     snapshot_leaf, fd, record,
                                                     capture->io_buffer, error)
              : lc_pouch_state_clean_projection_write_record(pouch, record, fd,
                                                             error);
   }
-  lc_free_with_allocator(&pouch->allocator, records);
   if (rc == LC_OK && fsync(fd) != 0) {
     rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                       "failed to fsync pouch state snapshot", strerror(errno),
@@ -10412,130 +12441,6 @@ static int lc_pouch_state_write_snapshot(
   return rc;
 }
 
-static int lc_pouch_state_read_text_file(lc_pouch *pouch, const char *path,
-                                         char **out, size_t *out_length,
-                                         lc_error *error) {
-  char buffer[4096];
-  char *bytes;
-  FILE *fp;
-  size_t capacity;
-  size_t length;
-  int rc;
-
-  *out = NULL;
-  fp = fopen(path, "rb");
-  if (fp == NULL) {
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to open pouch text file", strerror(errno), path,
-                        NULL);
-  }
-  bytes = NULL;
-  capacity = 0U;
-  length = 0U;
-  rc = LC_OK;
-  while (!feof(fp)) {
-    size_t got;
-
-    got = fread(buffer, 1U, sizeof(buffer), fp);
-    if (got != 0U) {
-      if (length + got + 1U < length) {
-        rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch text file", NULL, path,
-                          NULL);
-        break;
-      }
-      if (length + got + 1U > capacity) {
-        char *grown;
-        size_t next_capacity;
-
-        next_capacity = capacity == 0U ? 4096U : capacity;
-        while (next_capacity < length + got + 1U) {
-          if (next_capacity > ((size_t)-1) / 2U) {
-            rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                              "failed to allocate pouch text file", NULL, path,
-                              NULL);
-            break;
-          }
-          next_capacity *= 2U;
-        }
-        if (rc != LC_OK) {
-          break;
-        }
-        grown = (char *)lc_realloc_with_allocator(&pouch->allocator, bytes,
-                                                  next_capacity);
-        if (grown == NULL) {
-          rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                            "failed to allocate pouch text file", NULL, path,
-                            NULL);
-          break;
-        }
-        bytes = grown;
-        capacity = next_capacity;
-      }
-      memcpy(bytes + length, buffer, got);
-      length += got;
-    }
-    if (ferror(fp)) {
-      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to read pouch text file", strerror(errno), path,
-                        NULL);
-      break;
-    }
-  }
-  if (fclose(fp) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch text file", strerror(errno), path,
-                      NULL);
-  }
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, bytes);
-    return rc;
-  }
-  if (bytes == NULL) {
-    bytes = lc_strdup_with_allocator(&pouch->allocator, "");
-    if (bytes == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch text file", NULL, path,
-                          NULL);
-    }
-  } else {
-    bytes[length] = '\0';
-  }
-  *out = bytes;
-  if (out_length != NULL) {
-    *out_length = length;
-  }
-  return LC_OK;
-}
-
-static void lc_pouch_state_compaction_capture_cleanup(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture) {
-  size_t index;
-
-  if (capture == NULL) {
-    return;
-  }
-  lc_free_with_allocator(&pouch->allocator, capture->manifest_text);
-  lc_free_with_allocator(&pouch->allocator, capture->io_buffer);
-  for (index = 0U; index < capture->candidate_count; ++index) {
-    lc_free_with_allocator(&pouch->allocator, capture->candidate_leaves[index]);
-  }
-  lc_free_with_allocator(&pouch->allocator, capture->candidate_leaves);
-  lc_free_with_allocator(&pouch->allocator, capture->candidate_snapshots);
-  lc_free_with_allocator(&pouch->allocator, capture->candidate_sizes);
-  lc_free_with_allocator(&pouch->allocator, capture->candidate_checksums);
-  for (index = 0U; index < capture->captured_count; ++index) {
-    lc_free_with_allocator(&pouch->allocator, capture->captured_keys[index]);
-    lc_free_with_allocator(&pouch->allocator,
-                           capture->captured_record_containers[index]);
-  }
-  lc_free_with_allocator(&pouch->allocator, capture->captured_keys);
-  lc_free_with_allocator(&pouch->allocator,
-                         capture->captured_record_containers);
-  lc_free_with_allocator(&pouch->allocator, capture->captured_record_offsets);
-  memset(capture, 0, sizeof(*capture));
-}
-
 static int lc_pouch_state_manifest_leaf_obsolete(
     const lc_pouch_namespace_manifest *manifest, const char *leaf,
     int snapshot) {
@@ -10557,342 +12462,6 @@ static int lc_pouch_state_manifest_leaf_obsolete(
   return 0;
 }
 
-static int lc_pouch_state_compaction_candidate_index(
-    const lc_pouch_state_compaction_capture *capture, const char *leaf) {
-  size_t index;
-
-  if (capture == NULL || leaf == NULL) {
-    return -1;
-  }
-  for (index = 0U; index < capture->candidate_count; ++index) {
-    if (capture->candidate_leaves[index] != NULL &&
-        strcmp(capture->candidate_leaves[index], leaf) == 0) {
-      return (int)index;
-    }
-  }
-  return -1;
-}
-
-static int lc_pouch_state_compaction_candidate_contains(
-    const lc_pouch_state_compaction_capture *capture, const char *leaf) {
-  return lc_pouch_state_compaction_candidate_index(capture, leaf) >= 0;
-}
-
-static int lc_pouch_state_compaction_candidate_add(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture,
-    const lc_pouch_namespace_manifest *manifest, const char *leaf, int snapshot,
-    lc_error *error) {
-  char *path;
-  char *leaf_copy;
-  uint64_t size = 0U;
-  int rc;
-
-  if (capture == NULL || leaf == NULL || leaf[0] == '\0') {
-    return LC_OK;
-  }
-  if (lc_pouch_state_compaction_candidate_contains(capture, leaf)) {
-    return LC_OK;
-  }
-  if (capture->candidate_count >= capture->candidate_capacity) {
-    char **next_leaves;
-    int *next_snapshots;
-    uint64_t *next_sizes;
-    unsigned long *next_checksums;
-    size_t next_capacity;
-
-    next_capacity = capture->candidate_capacity == 0U
-                        ? 8U
-                        : capture->candidate_capacity * 2U;
-    if (next_capacity <= capture->candidate_capacity) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "pouch compaction candidate list exceeds local limit",
-                          NULL, NULL, NULL);
-    }
-    next_leaves = (char **)lc_realloc_with_allocator(
-        &pouch->allocator, capture->candidate_leaves,
-        next_capacity * sizeof(capture->candidate_leaves[0]));
-    if (next_leaves == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction candidates",
-                          NULL, NULL, NULL);
-    }
-    capture->candidate_leaves = next_leaves;
-    next_snapshots = (int *)lc_realloc_with_allocator(
-        &pouch->allocator, capture->candidate_snapshots,
-        next_capacity * sizeof(capture->candidate_snapshots[0]));
-    if (next_snapshots == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction candidate "
-                          "types",
-                          NULL, NULL, NULL);
-    }
-    capture->candidate_snapshots = next_snapshots;
-    next_sizes = (uint64_t *)lc_realloc_with_allocator(
-        &pouch->allocator, capture->candidate_sizes,
-        next_capacity * sizeof(capture->candidate_sizes[0]));
-    if (next_sizes == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction candidate "
-                          "sizes",
-                          NULL, NULL, NULL);
-    }
-    capture->candidate_sizes = next_sizes;
-    next_checksums = (unsigned long *)lc_realloc_with_allocator(
-        &pouch->allocator, capture->candidate_checksums,
-        next_capacity * sizeof(capture->candidate_checksums[0]));
-    if (next_checksums == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction candidate "
-                          "checksums",
-                          NULL, NULL, NULL);
-    }
-    capture->candidate_checksums = next_checksums;
-    capture->candidate_capacity = next_capacity;
-  }
-  leaf_copy = lc_strdup_with_allocator(&pouch->allocator, leaf);
-  if (leaf_copy == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to copy pouch compaction candidate", NULL, NULL,
-                        NULL);
-  }
-  path = lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
-                                   snapshot ? "snapshots" : "segments", leaf);
-  if (path == NULL) {
-    lc_free_with_allocator(&pouch->allocator, leaf_copy);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch compaction candidate path",
-                        NULL, NULL, NULL);
-  }
-  rc = lc_pouch_state_file_size(path, &size, error);
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_file_checksum(
-        path, "capture", size, capture->io_buffer,
-        &capture->candidate_checksums[capture->candidate_count], error);
-  }
-  lc_free_with_allocator(&pouch->allocator, path);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, leaf_copy);
-    return rc;
-  }
-  if (size > LC_U64_MAX - capture->candidate_bytes) {
-    lc_free_with_allocator(&pouch->allocator, leaf_copy);
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch compaction candidate bytes overflow", NULL, NULL,
-                        "pouch");
-  }
-  capture->candidate_leaves[capture->candidate_count] = leaf_copy;
-  capture->candidate_snapshots[capture->candidate_count] = snapshot ? 1 : 0;
-  capture->candidate_sizes[capture->candidate_count] = size;
-  ++capture->candidate_count;
-  capture->candidate_bytes += size;
-  return LC_OK;
-}
-
-static int lc_pouch_state_compaction_build_candidates(
-    lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
-    lc_pouch_state_compaction_capture *capture, lc_error *error) {
-  unsigned long segment_index;
-  int rc;
-
-  if (manifest->latest_snapshot != NULL &&
-      !lc_pouch_state_manifest_leaf_obsolete(manifest,
-                                             manifest->latest_snapshot, 1)) {
-    rc = lc_pouch_state_compaction_candidate_add(
-        pouch, capture, manifest, manifest->latest_snapshot, 1, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-  }
-  for (segment_index = 0UL; segment_index < manifest->segment_count;
-       ++segment_index) {
-    const char *segment_leaf = manifest->segment_leaves[segment_index];
-
-    if (!lc_pouch_state_manifest_segment_visible(manifest, segment_leaf) ||
-        (manifest->active_segment != NULL &&
-         strcmp(segment_leaf, manifest->active_segment) == 0)) {
-      continue;
-    }
-    rc = lc_pouch_state_compaction_candidate_add(pouch, capture, manifest,
-                                                 segment_leaf, 0, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-  }
-  return LC_OK;
-}
-
-static void lc_pouch_state_compaction_candidate_remove_at(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture, size_t index) {
-  if (capture == NULL || index >= capture->candidate_count) {
-    return;
-  }
-  lc_free_with_allocator(&pouch->allocator, capture->candidate_leaves[index]);
-  if (capture->candidate_bytes >= capture->candidate_sizes[index]) {
-    capture->candidate_bytes -= capture->candidate_sizes[index];
-  } else {
-    capture->candidate_bytes = 0UL;
-  }
-  if (index + 1U < capture->candidate_count) {
-    memmove(capture->candidate_leaves + index,
-            capture->candidate_leaves + index + 1U,
-            (capture->candidate_count - index - 1U) *
-                sizeof(capture->candidate_leaves[0]));
-    memmove(capture->candidate_snapshots + index,
-            capture->candidate_snapshots + index + 1U,
-            (capture->candidate_count - index - 1U) *
-                sizeof(capture->candidate_snapshots[0]));
-    memmove(capture->candidate_sizes + index,
-            capture->candidate_sizes + index + 1U,
-            (capture->candidate_count - index - 1U) *
-                sizeof(capture->candidate_sizes[0]));
-    memmove(capture->candidate_checksums + index,
-            capture->candidate_checksums + index + 1U,
-            (capture->candidate_count - index - 1U) *
-                sizeof(capture->candidate_checksums[0]));
-  }
-  --capture->candidate_count;
-}
-
-static int lc_pouch_state_compaction_protect_live_links(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture,
-    lc_pouch_namespace_logstore *cache, int *blocked, lc_error *error) {
-  lc_pouch_state_cache_record *record;
-
-  (void)error;
-  if (blocked != NULL) {
-    *blocked = 0;
-  }
-  for (record = cache->records; record != NULL; record = record->next) {
-    int payload_candidate;
-    int record_candidate;
-
-    if (!record->payload_span.present ||
-        !lc_pouch_state_compaction_candidate_contains(
-            capture, record->payload_span.container_leaf)) {
-      continue;
-    }
-    record_candidate =
-        record->has_record_ref && lc_pouch_state_compaction_candidate_contains(
-                                      capture, record->record_container_leaf);
-    if (record_candidate) {
-      continue;
-    }
-    payload_candidate = lc_pouch_state_compaction_candidate_index(
-        capture, record->payload_span.container_leaf);
-    if (payload_candidate < 0) {
-      continue;
-    }
-    if (capture->candidate_snapshots[payload_candidate]) {
-      if (blocked != NULL) {
-        *blocked = 1;
-      }
-      return LC_OK;
-    }
-    lc_pouch_state_compaction_candidate_remove_at(pouch, capture,
-                                                  (size_t)payload_candidate);
-  }
-  return LC_OK;
-}
-
-static int lc_pouch_state_compaction_capture_record_add(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture,
-    const lc_pouch_state_cache_record *record, lc_error *error) {
-  char *key_copy;
-  char *container_copy;
-
-  if (capture->captured_count >= capture->captured_capacity) {
-    char **next_keys;
-    char **next_containers;
-    uint64_t *next_offsets;
-    size_t next_capacity;
-
-    next_capacity = capture->captured_capacity == 0U
-                        ? 32U
-                        : capture->captured_capacity * 2U;
-    if (next_capacity <= capture->captured_capacity) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "pouch compaction captured refs exceed local limit",
-                          NULL, NULL, NULL);
-    }
-    next_keys = (char **)lc_realloc_with_allocator(
-        &pouch->allocator, capture->captured_keys,
-        next_capacity * sizeof(capture->captured_keys[0]));
-    if (next_keys == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction captured keys",
-                          NULL, NULL, NULL);
-    }
-    capture->captured_keys = next_keys;
-    next_containers = (char **)lc_realloc_with_allocator(
-        &pouch->allocator, capture->captured_record_containers,
-        next_capacity * sizeof(capture->captured_record_containers[0]));
-    if (next_containers == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction captured "
-                          "containers",
-                          NULL, NULL, NULL);
-    }
-    capture->captured_record_containers = next_containers;
-    next_offsets = (uint64_t *)lc_realloc_with_allocator(
-        &pouch->allocator, capture->captured_record_offsets,
-        next_capacity * sizeof(capture->captured_record_offsets[0]));
-    if (next_offsets == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction captured "
-                          "offsets",
-                          NULL, NULL, NULL);
-    }
-    capture->captured_record_offsets = next_offsets;
-    capture->captured_capacity = next_capacity;
-  }
-  key_copy = lc_strdup_with_allocator(&pouch->allocator, record->key);
-  container_copy = lc_strdup_with_allocator(&pouch->allocator,
-                                            record->record_container_leaf);
-  if (key_copy == NULL || container_copy == NULL) {
-    lc_free_with_allocator(&pouch->allocator, key_copy);
-    lc_free_with_allocator(&pouch->allocator, container_copy);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to copy pouch compaction captured ref", NULL,
-                        NULL, NULL);
-  }
-  capture->captured_keys[capture->captured_count] = key_copy;
-  capture->captured_record_containers[capture->captured_count] = container_copy;
-  capture->captured_record_offsets[capture->captured_count] =
-      record->record_offset;
-  ++capture->captured_count;
-  return LC_OK;
-}
-
-static int lc_pouch_state_compaction_capture_records(
-    lc_pouch *pouch, lc_pouch_state_compaction_capture *capture,
-    lc_pouch_namespace_logstore *cache, lc_error *error) {
-  lc_pouch_state_cache_record **records;
-  size_t record_count;
-  size_t index;
-  int rc;
-
-  records = NULL;
-  record_count = 0U;
-  rc = lc_pouch_state_cache_record_index_build(pouch, cache, &records,
-                                               &record_count, error);
-  for (index = 0U; rc == LC_OK && index < record_count; ++index) {
-    lc_pouch_state_cache_record *record;
-
-    record = records[index];
-    if (!record->found || !record->has_record_ref) {
-      continue;
-    }
-    if (!lc_pouch_state_compaction_candidate_contains(
-            capture, record->record_container_leaf)) {
-      continue;
-    }
-    rc = lc_pouch_state_compaction_capture_record_add(pouch, capture, record,
-                                                      error);
-  }
-  lc_free_with_allocator(&pouch->allocator, records);
-  return rc;
-}
-
 static int lc_pouch_state_compaction_record_ref_matches(
     const lc_pouch_state_cache_record *record, const char *container,
     uint64_t offset) {
@@ -10900,147 +12469,6 @@ static int lc_pouch_state_compaction_record_ref_matches(
          record->record_container_leaf != NULL &&
          strcmp(record->record_container_leaf, container) == 0 &&
          record->record_offset == offset;
-}
-
-static int lc_pouch_state_compaction_capture_now(
-    lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
-    lc_pouch_state_compaction_capture *capture, lc_error *error) {
-  char *manifest_path;
-  int rc;
-
-  memset(capture, 0, sizeof(*capture));
-  manifest_path = lc_pouch_path_join(&pouch->allocator,
-                                     manifest->namespace_path, "manifest");
-  if (manifest_path == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch namespace manifest path",
-                        NULL, NULL, NULL);
-  }
-  rc = lc_pouch_state_read_text_file(pouch, manifest_path,
-                                     &capture->manifest_text, NULL, error);
-  lc_free_with_allocator(&pouch->allocator, manifest_path);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  capture->io_buffer = (unsigned char *)lc_alloc_with_allocator(
-      &pouch->allocator, LC_POUCH_STATE_FILE_CHUNK_BYTES);
-  if (capture->io_buffer == NULL) {
-    lc_pouch_state_compaction_capture_cleanup(pouch, capture);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch compaction I/O buffer", NULL,
-                        NULL, "pouch");
-  }
-  rc = lc_pouch_state_compaction_build_candidates(pouch, manifest, capture,
-                                                  error);
-  if (rc != LC_OK) {
-    lc_pouch_state_compaction_capture_cleanup(pouch, capture);
-  }
-  return rc;
-}
-
-static int lc_pouch_state_compaction_validate_candidates(
-    lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
-    const lc_pouch_state_compaction_capture *capture, lc_error *error) {
-  size_t index;
-
-  if (pouch == NULL || manifest == NULL || capture == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch compaction candidate validation requires "
-                        "inputs",
-                        NULL, NULL, NULL);
-  }
-  for (index = 0U; index < capture->candidate_count; ++index) {
-    char *path;
-    unsigned long checksum;
-    int rc;
-
-    path = lc_pouch_state_child_path(
-        &pouch->allocator, manifest->namespace_path,
-        capture->candidate_snapshots[index] ? "snapshots" : "segments",
-        capture->candidate_leaves[index]);
-    if (path == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch compaction candidate path",
-                          NULL, NULL, NULL);
-    }
-    checksum = 0UL;
-    rc = lc_pouch_state_file_checksum(path, "validation",
-                                      capture->candidate_sizes[index],
-                                      capture->io_buffer, &checksum, error);
-    lc_free_with_allocator(&pouch->allocator, path);
-    if (rc != LC_OK) {
-      return rc;
-    }
-    if (checksum != capture->candidate_checksums[index]) {
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch compaction validation drift", NULL, NULL,
-                          "pouch");
-    }
-  }
-  return LC_OK;
-}
-
-static int lc_pouch_state_compaction_validate_capture(
-    lc_pouch *pouch, const lc_pouch_namespace_manifest *manifest,
-    const lc_pouch_state_compaction_capture *before,
-    lc_pouch_namespace_logstore *cache, lc_error *error) {
-  lc_pouch_state_cache_record **records;
-  char *manifest_path;
-  char *manifest_text;
-  size_t record_count;
-  size_t index;
-  int rc;
-
-  records = NULL;
-  record_count = 0U;
-  manifest_text = NULL;
-  manifest_path = lc_pouch_path_join(&pouch->allocator,
-                                     manifest->namespace_path, "manifest");
-  if (manifest_path == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch namespace manifest path",
-                        NULL, NULL, NULL);
-  }
-  rc = lc_pouch_state_read_text_file(pouch, manifest_path, &manifest_text, NULL,
-                                     error);
-  lc_free_with_allocator(&pouch->allocator, manifest_path);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (before->manifest_text == NULL || manifest_text == NULL ||
-      strcmp(before->manifest_text, manifest_text) != 0) {
-    lc_free_with_allocator(&pouch->allocator, manifest_text);
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "pouch compaction validation drift", NULL, NULL,
-                        "pouch");
-  }
-  lc_free_with_allocator(&pouch->allocator, manifest_text);
-  rc = lc_pouch_state_compaction_validate_candidates(pouch, manifest, before,
-                                                     error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  rc = lc_pouch_state_cache_record_index_build(pouch, cache, &records,
-                                               &record_count, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  for (index = 0U; index < before->captured_count; ++index) {
-    lc_pouch_state_cache_record *record;
-
-    record = lc_pouch_state_cache_record_index_find(
-        records, record_count, before->captured_keys[index]);
-    if (!lc_pouch_state_compaction_record_ref_matches(
-            record, before->captured_record_containers[index],
-            before->captured_record_offsets[index])) {
-      lc_free_with_allocator(&pouch->allocator, records);
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "pouch compaction validation drift", NULL, NULL,
-                          "pouch");
-    }
-  }
-  lc_free_with_allocator(&pouch->allocator, records);
-  return LC_OK;
 }
 
 static int lc_pouch_maintenance_set_string(lc_pouch *pouch, char **target,
@@ -11071,35 +12499,6 @@ static int lc_pouch_maintenance_set_diagnostic(lc_pouch *pouch,
   }
   return lc_pouch_maintenance_set_string(pouch, &out->diagnostic, diagnostic,
                                          error);
-}
-
-static void lc_pouch_maintenance_set_diagnostic_best_effort(
-    lc_pouch *pouch, lc_pouch_maintenance_result *out, const char *diagnostic) {
-  char *copy;
-
-  if (out == NULL) {
-    return;
-  }
-  copy = lc_strdup_with_allocator(&pouch->allocator,
-                                  diagnostic != NULL ? diagnostic : "");
-  if (copy == NULL) {
-    return;
-  }
-  lc_free_with_allocator(&pouch->allocator, out->diagnostic);
-  out->diagnostic = copy;
-}
-
-static void lc_pouch_maintenance_mark_aborted(lc_pouch *pouch,
-                                              lc_pouch_maintenance_result *out,
-                                              const char *diagnostic) {
-  if (out == NULL) {
-    return;
-  }
-  out->aborted = 1;
-  out->compacted = 0;
-  out->skipped = 0;
-  lc_pouch_maintenance_set_diagnostic_best_effort(
-      pouch, out, diagnostic != NULL ? diagnostic : "compaction-aborted");
 }
 
 static lc_pouch_unix_seconds lc_pouch_maintenance_now_seconds(void) {
@@ -11271,26 +12670,26 @@ static int lc_pouch_state_retention_sweep(lc_pouch *pouch, const char *ns,
       failed_count != 0UL ? "retention-failures" : "retention-complete", error);
 }
 
-static int lc_pouch_state_compact_namespace(
-    lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
-    unsigned long *cleanup_deleted_count, unsigned long *cleanup_pending_count,
-    const char **abort_diagnostic, int *compacted_out, lc_error *error);
-
-static int lc_pouch_state_queue_compacted_files(
-    lc_pouch *pouch, lc_pouch_namespace_manifest *manifest, const char *ns,
-    const lc_pouch_state_compaction_capture *capture,
-    unsigned long *cleanup_deleted_count, unsigned long *cleanup_pending_count,
-    lc_error *error);
-
 static int lc_pouch_state_payload_container_is_valid(const char *leaf) {
   size_t len;
   size_t i;
   uint64_t segment_id;
+  uint64_t body_id = 0;
 
   if (leaf == NULL) {
     return 0;
   }
   len = strlen(leaf);
+  if (len == 29U && !strncmp(leaf, "body-", 5U) &&
+      !strcmp(leaf + 25U, ".log")) {
+    for (i = 5U; i < 25U; ++i) {
+      unsigned int digit = (unsigned int)(unsigned char)leaf[i] - '0';
+      if (digit > 9 || body_id > (LC_U64_MAX - digit) / 10)
+        return 0;
+      body_id = body_id * 10 + digit;
+    }
+    return body_id != 0;
+  }
   if (lc_pouch_namespace_parse_segment_leaf(leaf, &segment_id)) {
     return 1;
   }
@@ -11306,718 +12705,6 @@ static int lc_pouch_state_payload_container_is_valid(const char *leaf) {
   return 0;
 }
 
-static int lc_pouch_state_queue_compacted_files(
-    lc_pouch *pouch, lc_pouch_namespace_manifest *manifest, const char *ns,
-    const lc_pouch_state_compaction_capture *capture,
-    unsigned long *cleanup_deleted_count, unsigned long *cleanup_pending_count,
-    lc_error *error) {
-  size_t index;
-  uint64_t now_unix;
-  int rc;
-
-  if (capture == NULL) {
-    return LC_OK;
-  }
-  now_unix = (uint64_t)lc_pouch_maintenance_now_seconds();
-  if (now_unix == 0U) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch obsolete file timestamp is invalid", NULL, NULL,
-                        "pouch");
-  }
-  for (index = 0U; index < capture->candidate_count; ++index) {
-    if (capture->candidate_snapshots[index]) {
-      rc = lc_pouch_namespace_manifest_mark_obsolete_snapshot(
-          &pouch->allocator, manifest, capture->candidate_leaves[index],
-          now_unix, error);
-      if (rc != LC_OK) {
-        return rc;
-      }
-    } else {
-      rc = lc_pouch_namespace_manifest_mark_obsolete_segment(
-          &pouch->allocator, manifest, capture->candidate_leaves[index],
-          now_unix, error);
-      if (rc != LC_OK) {
-        return rc;
-      }
-    }
-  }
-  rc = lc_pouch_namespace_manifest_save(&pouch->allocator, ns, manifest, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  lc_pouch_state_source_cache_cleanup(pouch);
-  return lc_pouch_namespace_manifest_cleanup_obsolete(
-      &pouch->allocator, ns, manifest, now_unix,
-      pouch->compaction_delete_grace_seconds, cleanup_deleted_count,
-      cleanup_pending_count, error);
-}
-
-static int lc_pouch_state_compact_namespace_if_needed(
-    lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
-    int force, int terminal_reclaim, lc_pouch_maintenance_result *out,
-    lc_error *error) {
-  lc_pouch_generation oldest_history_acknowledged;
-  lc_pouch_generation current_history_index_seq;
-  unsigned long candidate_count;
-  uint64_t candidate_bytes;
-  unsigned long cleanup_deleted_count;
-  unsigned long cleanup_pending_count;
-  uint64_t compacted_segment_id;
-  uint64_t now_seconds;
-  uint64_t minimum_reclaimable_bytes;
-  unsigned long minimum_segment_count;
-  lc_pouch_state_compaction_capture capture;
-  lc_pouch_namespace_logstore candidate_cache;
-  int protected_snapshot_blocked;
-  int has_history_consumers;
-  int rc;
-
-  if (out != NULL) {
-    memset(out, 0, sizeof(*out));
-    rc = lc_pouch_maintenance_set_string(pouch, &out->ns, ns, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-  }
-  minimum_segment_count =
-      terminal_reclaim ? 1UL : pouch->compaction_min_segment_count;
-  minimum_reclaimable_bytes = terminal_reclaim
-                                  ? pouch->terminal_reclaim_min_bytes
-                                  : pouch->compaction_min_reclaimable_bytes;
-  cleanup_deleted_count = 0UL;
-  cleanup_pending_count = 0UL;
-  now_seconds = (uint64_t)lc_pouch_maintenance_now_seconds();
-  rc = lc_pouch_namespace_manifest_cleanup_obsolete(
-      &pouch->allocator, ns, manifest, now_seconds,
-      pouch->compaction_delete_grace_seconds, &cleanup_deleted_count,
-      &cleanup_pending_count, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (out != NULL) {
-    out->cleanup_deleted_count = cleanup_deleted_count;
-    out->cleanup_pending_count = cleanup_pending_count;
-  }
-  if (!force && !pouch->background_compaction_enabled) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[2];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "disabled");
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 2U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(pouch, out, "disabled", error);
-  }
-  has_history_consumers = 0;
-  oldest_history_acknowledged = 0U;
-  current_history_index_seq = 0U;
-  rc = lc_pouch_history_oldest_acknowledged(
-      pouch, ns, &has_history_consumers, &oldest_history_acknowledged, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (has_history_consumers) {
-    rc = lc_pouch_state_index_seq(pouch, ns, &current_history_index_seq, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-  }
-  if (has_history_consumers &&
-      oldest_history_acknowledged < current_history_index_seq) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_u64_field("ack", oldest_history_acknowledged);
-      fields[2] = lc_log_u64_field("current", current_history_index_seq);
-      lc_log_trace(pouch->logger, "compaction.skip.history_consumer", fields,
-                   3U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(
-        pouch, out, "history-consumer-behind", error);
-  }
-  if (terminal_reclaim && manifest->active_segment_id != LC_U64_MAX) {
-    char *active_path;
-    uint64_t active_size;
-
-    active_path =
-        lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
-                                  "segments", manifest->active_segment);
-    active_size = 0U;
-    if (active_path == NULL) {
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch terminal reclaim segment",
-                          NULL, NULL, "pouch");
-    }
-    rc = lc_pouch_state_file_size(active_path, &active_size, error);
-    lc_free_with_allocator(&pouch->allocator, active_path);
-    if (rc != LC_OK) {
-      return rc;
-    }
-    if (active_size >= pouch->terminal_reclaim_min_bytes) {
-      lc_pouch_namespace_logstore *cache;
-      char *next_active_path;
-      int next_active_fd;
-
-      rc = lc_pouch_namespace_manifest_rotate(&pouch->allocator, ns, manifest,
-                                              manifest->active_segment_id + 1U,
-                                              error);
-      if (rc != LC_OK) {
-        return rc;
-      }
-      next_active_path =
-          lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
-                                    "segments", manifest->active_segment);
-      if (next_active_path == NULL) {
-        return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                            "failed to allocate pouch terminal active segment",
-                            NULL, NULL, "pouch");
-      }
-      next_active_fd = open(next_active_path, O_WRONLY | O_CREAT, 0666);
-      if (next_active_fd < 0) {
-        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to create pouch terminal active segment",
-                          strerror(errno), next_active_path, "pouch");
-      } else if (close(next_active_fd) != 0) {
-        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to close pouch terminal active segment",
-                          strerror(errno), next_active_path, "pouch");
-      }
-      lc_free_with_allocator(&pouch->allocator, next_active_path);
-      if (rc != LC_OK) {
-        return rc;
-      }
-      cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
-      if (cache != NULL && cache->initialized &&
-          lc_pouch_state_cache_set_active_segment(pouch, cache, manifest, 0U,
-                                                  error) != LC_OK) {
-        lc_pouch_state_cache_invalidate_namespace(pouch, ns);
-        return error != NULL && error->code != LC_OK ? error->code
-                                                     : LC_ERR_INVALID;
-      }
-    }
-  }
-  candidate_count = 0UL;
-  {
-    unsigned long segment_index;
-
-    for (segment_index = 0UL; segment_index < manifest->segment_count;
-         ++segment_index) {
-      const char *segment_leaf = manifest->segment_leaves[segment_index];
-
-      if (lc_pouch_state_manifest_segment_visible(manifest, segment_leaf) &&
-          (manifest->active_segment == NULL ||
-           strcmp(segment_leaf, manifest->active_segment) != 0)) {
-        ++candidate_count;
-      }
-    }
-  }
-  if (out != NULL) {
-    out->candidate_segment_count = candidate_count;
-  }
-  if (candidate_count == 0UL) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[2];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "no-candidates");
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 2U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(pouch, out, "no-candidates",
-                                               error);
-  }
-  memset(&capture, 0, sizeof(capture));
-  memset(&candidate_cache, 0, sizeof(candidate_cache));
-  protected_snapshot_blocked = 0;
-  rc = lc_pouch_state_compaction_capture_now(pouch, manifest, &capture, error);
-  if (rc != LC_OK) {
-    lc_pouch_maintenance_mark_aborted(pouch, out, "candidate-read-aborted");
-    return rc;
-  }
-  candidate_cache.ns = lc_strdup_with_allocator(&pouch->allocator, ns);
-  if (candidate_cache.ns == NULL) {
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch compaction namespace name",
-                        NULL, NULL, NULL);
-  }
-  rc =
-      lc_pouch_state_cache_refresh(pouch, &candidate_cache, manifest, 1, error);
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_compaction_protect_live_links(
-        pouch, &capture, &candidate_cache, &protected_snapshot_blocked, error);
-  }
-  lc_free_with_allocator(&pouch->allocator, candidate_cache.ns);
-  candidate_cache.ns = NULL;
-  lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                            &candidate_cache);
-  if (rc != LC_OK) {
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_pouch_maintenance_mark_aborted(pouch, out, "candidate-read-aborted");
-    return rc;
-  }
-  candidate_bytes = capture.candidate_bytes;
-  candidate_count = (unsigned long)capture.candidate_count;
-  lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-  if (out != NULL) {
-    out->candidate_segment_count = candidate_count;
-    out->candidate_bytes = candidate_bytes;
-  }
-  if (protected_snapshot_blocked) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[2];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "protected-live-links");
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 2U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(pouch, out,
-                                               "protected-live-links", error);
-  }
-  if (candidate_count == 0UL) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[2];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "no-candidates");
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 2U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(pouch, out, "no-candidates",
-                                               error);
-  }
-  if (!force && candidate_count < minimum_segment_count) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "below-segment-threshold");
-      fields[2] = lc_log_u64_field("count", candidate_count);
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 3U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(
-        pouch, out, "below-segment-threshold", error);
-  }
-  if (!force && candidate_bytes < minimum_reclaimable_bytes) {
-    if (out != NULL) {
-      out->skipped = 1;
-    }
-    {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_str_field("reason", "below-reclaimable-threshold");
-      fields[2] = lc_log_u64_field("reclaim_bytes", candidate_bytes);
-      lc_log_trace(pouch->logger, "compaction.skip", fields, 3U);
-    }
-    return lc_pouch_maintenance_set_diagnostic(
-        pouch, out, "below-reclaimable-threshold", error);
-  }
-  compacted_segment_id = manifest->max_segment_id;
-  if (manifest->latest_snapshot_segment_id > compacted_segment_id) {
-    compacted_segment_id = manifest->latest_snapshot_segment_id;
-  }
-  if (compacted_segment_id == LC_U64_MAX) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch snapshot sequence overflow", NULL, NULL,
-                        "pouch");
-  }
-  ++compacted_segment_id;
-  {
-    pslog_field fields[4];
-
-    fields[0] = lc_log_str_field("ns", ns);
-    fields[1] = lc_log_u64_field("count", candidate_count);
-    fields[2] = lc_log_u64_field("reclaim_bytes", candidate_bytes);
-    fields[3] = lc_log_bool_field("force", force);
-    lc_log_debug(pouch->logger, "compaction.start", fields, 4U);
-  }
-  {
-    const char *abort_diagnostic;
-
-    abort_diagnostic = NULL;
-    rc = lc_pouch_state_compact_namespace(
-        pouch, ns, manifest, &cleanup_deleted_count, &cleanup_pending_count,
-        &abort_diagnostic, out != NULL ? &out->compacted : NULL, error);
-    if (rc != LC_OK) {
-      lc_pouch_maintenance_mark_aborted(pouch, out, abort_diagnostic);
-      {
-        pslog_field fields[4];
-
-        fields[0] = lc_log_str_field("ns", ns);
-        fields[1] = lc_log_str_field("reason", abort_diagnostic);
-        fields[2] = lc_log_error_field("error", error);
-        fields[3] = lc_log_code_field(error);
-        lc_log_error(pouch->logger, "compaction.error", fields, 4U);
-      }
-      return rc;
-    }
-    if (out != NULL && !out->compacted) {
-      out->skipped = 1;
-      return lc_pouch_maintenance_set_diagnostic(
-          pouch, out,
-          abort_diagnostic != NULL ? abort_diagnostic : "no-candidates", error);
-    }
-  }
-  if (out != NULL) {
-    out->compacted = 1;
-    out->compacted_segment_id = compacted_segment_id;
-    out->cleanup_deleted_count = cleanup_deleted_count;
-    out->cleanup_pending_count = cleanup_pending_count;
-  }
-  {
-    pslog_field fields[5];
-
-    fields[0] = lc_log_str_field("ns", ns);
-    fields[1] = lc_log_u64_field("segment", compacted_segment_id);
-    fields[2] = lc_log_u64_field("reclaim_bytes", candidate_bytes);
-    fields[3] = lc_log_u64_field("cleanup_deleted", cleanup_deleted_count);
-    fields[4] = lc_log_u64_field("pending", cleanup_pending_count);
-    lc_log_debug(pouch->logger, "compaction.complete", fields, 5U);
-  }
-  return lc_pouch_maintenance_set_diagnostic(pouch, out, "compacted", error);
-}
-
-static int lc_pouch_state_compact_namespace(
-    lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
-    unsigned long *cleanup_deleted_count, unsigned long *cleanup_pending_count,
-    const char **abort_diagnostic, int *compacted_out, lc_error *error) {
-  lc_pouch_namespace_logstore snapshot_cache;
-  lc_pouch_state_compaction_capture capture;
-  char *snapshot_leaf;
-  uint64_t compacted_segment_id;
-  int snapshot_installed;
-  int protected_snapshot_blocked;
-  int rc;
-
-  snapshot_installed = 0;
-  protected_snapshot_blocked = 0;
-  if (compacted_out != NULL) {
-    *compacted_out = 0;
-  }
-  if (abort_diagnostic != NULL) {
-    *abort_diagnostic = NULL;
-  }
-  if (manifest->segment_count == 0UL) {
-    return LC_OK;
-  }
-  memset(&snapshot_cache, 0, sizeof(snapshot_cache));
-  snapshot_cache.ns = lc_strdup_with_allocator(&pouch->allocator, ns);
-  if (snapshot_cache.ns == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch snapshot namespace name",
-                        NULL, NULL, NULL);
-  }
-  memset(&capture, 0, sizeof(capture));
-  rc = lc_pouch_state_compaction_capture_now(pouch, manifest, &capture, error);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "validation-read-aborted";
-    }
-    return rc;
-  }
-  rc = lc_pouch_state_cache_refresh(pouch, &snapshot_cache, manifest, 1, error);
-  if (rc != LC_OK) {
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "snapshot-refresh-aborted";
-    }
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    return rc;
-  }
-  rc = lc_pouch_state_compaction_protect_live_links(
-      pouch, &capture, &snapshot_cache, &protected_snapshot_blocked, error);
-  if (rc != LC_OK) {
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "candidate-protection-aborted";
-    }
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    return rc;
-  }
-  if (protected_snapshot_blocked || capture.candidate_count == 0U) {
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic =
-          protected_snapshot_blocked ? "protected-live-links" : "no-candidates";
-    }
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    return LC_OK;
-  }
-  /* An exclusive writer with live index maintenance carries a complete
-   * in-memory capture across each mutation, so its current manifest remains
-   * coupled to canonical state. A shared root, or any root opened with index
-   * maintenance disabled, can discard mutations that an existing manifest has
-   * not observed. Retire that derived manifest before compaction replaces the
-   * topology, so a later indexed reopen rebuilds from canonical state. */
-  if (!lc_pouch_single_writer_enabled(pouch) ||
-      !pouch->query_indexing_enabled) {
-    rc = lc_pouch_query_index_invalidate_namespace(pouch, ns, error);
-    if (rc != LC_OK) {
-      if (abort_diagnostic != NULL) {
-        *abort_diagnostic = "query-index-invalidation-aborted";
-      }
-      lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-      lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-      lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                                &snapshot_cache);
-      return rc;
-    }
-  }
-  rc = lc_pouch_state_compaction_capture_records(pouch, &capture,
-                                                 &snapshot_cache, error);
-  if (rc != LC_OK) {
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "capture-records-aborted";
-    }
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    return rc;
-  }
-  compacted_segment_id = manifest->max_segment_id;
-  if (manifest->latest_snapshot_segment_id > compacted_segment_id) {
-    compacted_segment_id = manifest->latest_snapshot_segment_id;
-  }
-  if (compacted_segment_id == LC_U64_MAX) {
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "snapshot-sequence-overflow";
-    }
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch snapshot sequence overflow", NULL, NULL,
-                        "pouch");
-  }
-  ++compacted_segment_id;
-  snapshot_leaf =
-      lc_pouch_namespace_snapshot_leaf(&pouch->allocator, compacted_segment_id);
-  if (snapshot_leaf == NULL) {
-    lc_free_with_allocator(&pouch->allocator, snapshot_leaf);
-    lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-    lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-    lc_pouch_namespace_logstore_clear_records(&pouch->allocator,
-                                              &snapshot_cache);
-    if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "snapshot-prepare-aborted";
-    }
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch state snapshot name", NULL,
-                        NULL, NULL);
-  }
-  rc = lc_pouch_state_write_snapshot(pouch, manifest, snapshot_leaf,
-                                     &snapshot_cache, &capture, error);
-  if (rc == LC_OK) {
-#ifdef LOCKDC_TEST_BUILD
-    if (lc_pouch_test_after_snapshot_write_hook != NULL) {
-      rc = lc_pouch_test_after_snapshot_write_hook(
-          lc_pouch_test_after_snapshot_write_context, error);
-    }
-#endif
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_cache_refresh(pouch, &snapshot_cache, manifest, 1,
-                                      error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_state_compaction_validate_capture(pouch, manifest, &capture,
-                                                      &snapshot_cache, error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_namespace_manifest_install_snapshot(
-          &pouch->allocator, ns, manifest, snapshot_leaf, compacted_segment_id,
-          error);
-      if (rc == LC_OK) {
-        snapshot_installed = 1;
-      } else if (abort_diagnostic != NULL) {
-        *abort_diagnostic = "snapshot-install-aborted";
-      }
-    } else if (abort_diagnostic != NULL) {
-      *abort_diagnostic = "validation-drift-aborted";
-    }
-  } else if (abort_diagnostic != NULL) {
-    *abort_diagnostic = "snapshot-write-aborted";
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_state_queue_compacted_files(pouch, manifest, ns, &capture,
-                                              cleanup_deleted_count,
-                                              cleanup_pending_count, error);
-    if (rc != LC_OK && abort_diagnostic != NULL) {
-      *abort_diagnostic = "obsolete-cleanup-aborted";
-    }
-  }
-  if (rc == LC_OK) {
-    lc_pouch_namespace_logstore *live_cache;
-
-    live_cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
-    if (live_cache != NULL) {
-      lc_pouch_namespace_logstore_clear_records(&pouch->allocator, live_cache);
-      live_cache->initialized = 0;
-      live_cache->max_segment_id = 0UL;
-      live_cache->segment_count = 0UL;
-      live_cache->max_version = 0UL;
-      live_cache->max_query_index_seq = 0UL;
-    }
-  }
-  if (rc == LC_OK) {
-    if (compacted_out != NULL) {
-      *compacted_out = 1;
-    }
-  } else if (!snapshot_installed) {
-    char *snapshot_path;
-
-    snapshot_path =
-        lc_pouch_state_child_path(&pouch->allocator, manifest->namespace_path,
-                                  "snapshots", snapshot_leaf);
-    if (snapshot_path != NULL) {
-      (void)unlink(snapshot_path);
-      lc_free_with_allocator(&pouch->allocator, snapshot_path);
-    }
-  }
-  lc_free_with_allocator(&pouch->allocator, snapshot_leaf);
-  lc_pouch_state_compaction_capture_cleanup(pouch, &capture);
-  lc_free_with_allocator(&pouch->allocator, snapshot_cache.ns);
-  snapshot_cache.ns = NULL;
-  lc_pouch_namespace_logstore_clear_records(&pouch->allocator, &snapshot_cache);
-  return rc;
-}
-
-static int lc_pouch_maintenance_run_locked(
-    lc_pouch *pouch, const lc_pouch_maintenance_options *options,
-    lc_pouch_maintenance_result *out, lc_error *error) {
-  lc_pouch_namespace_manifest manifest;
-  const char *ns;
-  unsigned long cleanup_deleted_count;
-  unsigned long cleanup_pending_count;
-  uint64_t now_seconds;
-  int force;
-  int rc;
-
-  if (out != NULL) {
-    memset(out, 0, sizeof(*out));
-  }
-  if (pouch == NULL || options == NULL || options->ns == NULL ||
-      options->ns[0] == '\0') {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch maintenance requires a namespace", NULL, NULL,
-                        NULL);
-  }
-  ns = options->ns;
-  force = options->force ? 1 : 0;
-  cleanup_deleted_count = 0UL;
-  cleanup_pending_count = 0UL;
-  {
-    pslog_field fields[3];
-
-    fields[0] = lc_log_str_field("ns", ns);
-    fields[1] = lc_log_bool_field("force", force);
-    fields[2] = lc_log_bool_field("cleanup_only", options->cleanup_only);
-    lc_log_debug(pouch->logger, "maintenance.start", fields, 3U);
-  }
-  rc = lc_pouch_namespace_ensure_layout(&pouch->allocator, pouch->root_path, ns,
-                                        error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path, ns,
-                                        &manifest, &cleanup_deleted_count,
-                                        &cleanup_pending_count, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  now_seconds = (uint64_t)lc_pouch_maintenance_now_seconds();
-  rc = lc_pouch_namespace_manifest_cleanup_obsolete(
-      &pouch->allocator, ns, &manifest, now_seconds,
-      pouch->compaction_delete_grace_seconds, &cleanup_deleted_count,
-      &cleanup_pending_count, error);
-  if (rc != LC_OK) {
-    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-    return rc;
-  }
-  if (out != NULL) {
-    out->cleanup_deleted_count = cleanup_deleted_count;
-    out->cleanup_pending_count = cleanup_pending_count;
-  }
-  if (options->retention_updated_before_unix > 0L) {
-    rc = lc_pouch_state_retention_sweep(
-        pouch, ns, options->retention_updated_before_unix, out, error);
-  } else if (options->cleanup_only) {
-    if (out != NULL) {
-      out->skipped = 1;
-      rc = lc_pouch_maintenance_set_string(pouch, &out->ns, ns, error);
-      if (rc != LC_OK) {
-        lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-        return rc;
-      }
-    }
-    rc = lc_pouch_maintenance_set_diagnostic(
-        pouch, out,
-        cleanup_pending_count != 0UL ? "cleanup-pending" : "cleanup-complete",
-        error);
-  } else {
-    rc = lc_pouch_state_compact_namespace_if_needed(
-        pouch, ns, &manifest, force, options->terminal_reclaim, out, error);
-    if (out != NULL) {
-      out->cleanup_deleted_count += cleanup_deleted_count;
-      out->cleanup_pending_count += cleanup_pending_count;
-    }
-  }
-  lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-  if (rc == LC_OK) {
-    pslog_field fields[7];
-
-    fields[0] = lc_log_str_field("ns", ns);
-    fields[1] =
-        lc_log_bool_field("compacted", out != NULL ? out->compacted : 0);
-    fields[2] = lc_log_bool_field("skipped", out != NULL ? out->skipped : 0);
-    fields[3] =
-        lc_log_str_field("reason", out != NULL ? out->diagnostic : NULL);
-    fields[4] = lc_log_u64_field("reclaim_bytes",
-                                 out != NULL ? out->candidate_bytes : 0UL);
-    fields[5] = lc_log_u64_field(
-        "cleanup_deleted", out != NULL ? out->cleanup_deleted_count : 0UL);
-    fields[6] = lc_log_u64_field(
-        "pending", out != NULL ? out->cleanup_pending_count : 0UL);
-    lc_log_debug(pouch->logger, "maintenance.complete", fields, 7U);
-  } else {
-    pslog_field fields[4];
-
-    fields[0] = lc_log_str_field("ns", ns);
-    fields[1] = lc_log_error_field("error", error);
-    fields[2] = lc_log_code_field(error);
-    fields[3] =
-        lc_log_str_field("detail", error != NULL ? error->detail : NULL);
-    lc_log_error(pouch->logger, "maintenance.error", fields, 4U);
-  }
-  return rc;
-}
-
 int lc_pouch_state_durable_scope_include_namespace_locked(lc_pouch *pouch,
                                                           const char *ns,
                                                           lc_error *error) {
@@ -12031,6 +12718,8 @@ int lc_pouch_state_durable_scope_include_namespace_locked(lc_pouch *pouch,
         error, LC_ERR_INVALID, 0L,
         "cleanup recovery durability requires scope and namespace authority",
         NULL, NULL, "pouch");
+  if (pouch->storage.ops != NULL)
+    return pouch->storage.ops->check(pouch->storage.context, error);
   rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path, ns,
                                         &manifest, NULL, NULL, error);
   if (rc != LC_OK)
@@ -12067,6 +12756,40 @@ int lc_pouch_state_durable_scope_include_namespace_locked(lc_pouch *pouch,
     lc_free_with_allocator(&pouch->allocator, path);
   }
   lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
+  return rc;
+}
+
+typedef struct lc_pouch_state_namespace_sync {
+  lc_pouch *pouch;
+  const char *ns;
+} lc_pouch_state_namespace_sync;
+static int lc_pouch_state_sync_namespace_locked(void *context,
+                                                lc_error *error) {
+  lc_pouch_state_namespace_sync *sync = context;
+  return lc_pouch_state_durable_scope_include_namespace_locked(sync->pouch,
+                                                               sync->ns, error);
+}
+int lc_pouch_state_sync_namespace(lc_pouch *pouch, const char *ns,
+                                  lc_error *error) {
+  lc_pouch_state_namespace_sync sync;
+  lc_pouch_state_commit_group *group = NULL;
+  int owned = 0, force_sync;
+  int rc = lc_pouch_state_commit_group_begin(pouch, &group, &owned, error);
+  if (rc != LC_OK)
+    return rc;
+  sync.pouch = pouch;
+  sync.ns = ns;
+  force_sync = group->force_sync;
+  group->force_sync = 1;
+  rc = lc_pouch_state_with_namespace_lock(
+      pouch, ns, lc_pouch_state_sync_namespace_locked, &sync, error);
+  /* Capture pins under namespace authority, then wait outside it. The xid
+   * authority retained by the caller prevents replacement of this handoff. */
+  if (rc == LC_OK)
+    rc = lc_pouch_state_durable_scope_barrier(group, error);
+  if (owned)
+    return lc_pouch_state_finish_commit_group_common(group, 1, rc, error);
+  group->force_sync = force_sync;
   return rc;
 }
 
@@ -12171,91 +12894,117 @@ int lc_pouch_state_retention_has_expiring_locked(lc_pouch *pouch,
   return rc;
 }
 
+typedef struct lc_pouch_storage_age_work {
+  lc_pouch *pouch;
+  const lc_pouch_maintenance_options *options;
+  lc_pouch_maintenance_result *out;
+} lc_pouch_storage_age_work;
+static int lc_pouch_storage_age_sweep(void *context, lc_error *error) {
+  lc_pouch_storage_age_work *work = context;
+  return lc_pouch_state_retention_sweep(
+      work->pouch, work->options->ns,
+      work->options->retention_updated_before_unix, work->out, error);
+}
+/* The common retention engine and worker own logical policy. The storage
+ * owner supplies physical snapshot/cleanup operations, without keeping the
+ * logical namespace lock across a producer-to-consumer copy. */
+static int lc_pouch_storage_maintenance_run(
+    lc_pouch *pouch, const lc_pouch_maintenance_options *options,
+    lc_pouch_maintenance_result *out, lc_error *error) {
+  const lc_pouch_storage_maintenance_ops *ops = pouch->storage.ops->maintenance;
+  lc_pouch_maintenance_result local_out = {0}, retention = {0};
+  lc_pouch_storage_age_work age;
+  lc_error local_error;
+  int rc, run_retention = !options->cleanup_only;
+  int background = options->background && !options->force;
+  lc_error_init(&local_error);
+  if (!error)
+    error = &local_error;
+  if (!out)
+    out = &local_out;
+  memset(out, 0, sizeof(*out));
+  if (!ops) {
+    rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                      "storage owner has no maintenance capability", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  out->ns = lc_strdup_with_allocator(&pouch->allocator, options->ns);
+  if (!out->ns) {
+    rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                      "cannot retain maintenance namespace", NULL, NULL,
+                      "pouch");
+    goto done;
+  }
+  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
+  if (rc != LC_OK)
+    goto done;
+  if (background && lc_pouch_compaction_stopping(pouch))
+    goto deferred;
+  if (run_retention && background && ops->retention_pending)
+    rc = ops->retention_pending(pouch->storage.context, options->ns,
+                                &run_retention, error);
+  if (rc == LC_OK && run_retention)
+    rc = lc_pouch_retention_run(pouch, options->ns,
+                                LC_POUCH_RETENTION_ATTEMPT_LIMIT, &retention,
+                                error);
+  if (rc == LC_OK && background && lc_pouch_compaction_stopping(pouch))
+    goto deferred;
+  if (rc == LC_OK)
+    rc = ops->state_run(pouch->storage.context, pouch, options, out, error);
+  if (rc == LC_OK && options->retention_updated_before_unix > 0) {
+    age.pouch = pouch;
+    age.options = options;
+    age.out = out;
+    rc = lc_pouch_state_with_namespace_lock(
+        pouch, options->ns, lc_pouch_storage_age_sweep, &age, error);
+  }
+  if (rc == LC_OK && background && lc_pouch_compaction_stopping(pouch))
+    goto deferred;
+  if (rc == LC_OK)
+    rc = lc_collection_maintenance_run(pouch, options, out, error);
+  goto finish;
+deferred:
+  if (!out->cleanup_pending_count)
+    out->cleanup_pending_count = 1;
+finish:
+  out->retention_scanned_count += retention.retention_scanned_count;
+  out->retention_expired_count += retention.retention_expired_count;
+  out->retention_deleted_state_count += retention.retention_deleted_state_count;
+  out->retention_failed_count += retention.retention_failed_count;
+  lc_pouch_writer_mode_operation_end(pouch);
+done:
+  lc_pouch_maintenance_result_cleanup(&pouch->allocator, &retention);
+  lc_pouch_maintenance_result_cleanup(&pouch->allocator, &local_out);
+  lc_error_cleanup(&local_error);
+  return rc;
+}
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+#include "lc_pouch_multifile_maintenance.h"
+#endif
+
 int lc_pouch_maintenance_run(lc_pouch *pouch,
                              const lc_pouch_maintenance_options *options,
                              lc_pouch_maintenance_result *out,
                              lc_error *error) {
-  lc_pouch_state_namespace_lock lock;
-  const char *ns;
-  lc_pouch_state_commit_group *commit_group;
-  lc_pouch_maintenance_result retention = {0};
-  int owns_commit_group;
-  int rc;
-
-  ns = options != NULL ? options->ns : NULL;
-  commit_group = NULL;
-  owns_commit_group = 0;
-  if (pouch == NULL || ns == NULL || ns[0] == '\0') {
-    return lc_pouch_maintenance_run_locked(pouch, options, out, error);
+  if (!pouch || !options || !options->ns || !*options->ns) {
+    if (out)
+      memset(out, 0, sizeof(*out));
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch maintenance requires a namespace", NULL, NULL,
+                        NULL);
   }
-  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (!options->cleanup_only) {
-    rc = lc_pouch_retention_run(pouch, ns, LC_POUCH_RETENTION_ATTEMPT_LIMIT,
-                                &retention, error);
-    if (out != NULL)
-      *out = retention;
-    if (rc != LC_OK) {
-      lc_pouch_writer_mode_operation_end(pouch);
-      return rc;
-    }
-  }
-  rc = lc_pouch_state_lock_namespace_for_mutation(pouch, ns, &lock, error);
-  if (rc != LC_OK) {
-    lc_pouch_writer_mode_operation_end(pouch);
-    return rc;
-  }
-  rc = lc_pouch_state_commit_group_begin(pouch, &commit_group,
-                                         &owns_commit_group, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_namespace_lock_release(&lock);
-    lc_pouch_writer_mode_operation_end(pouch);
-    return rc;
-  }
-  rc = lc_pouch_maintenance_run_locked(pouch, options, out, error);
-  if (out != NULL) {
-    out->retention_scanned_count += retention.retention_scanned_count;
-    out->retention_expired_count += retention.retention_expired_count;
-    out->retention_deleted_state_count +=
-        retention.retention_deleted_state_count;
-    out->retention_failed_count += retention.retention_failed_count;
-  }
-  rc = lc_pouch_state_finish_commit_group(commit_group, owns_commit_group, rc,
-                                          error);
-  if (rc == LC_OK && options->terminal_reclaim &&
-      (out == NULL || out->cleanup_pending_count == 0UL)) {
-    lc_error marker_error;
-
-    lc_error_init(&marker_error);
-#ifdef LOCKDC_TEST_BUILD
-    if (lc_pouch_test_before_terminal_reclaim_marker_remove_hook != NULL) {
-      (void)lc_pouch_test_before_terminal_reclaim_marker_remove_hook(
-          lc_pouch_test_before_terminal_reclaim_marker_remove_context,
-          &marker_error);
-    }
+  if (pouch->storage.ops)
+    return lc_pouch_storage_maintenance_run(pouch, options, out, error);
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+  return lc_pouch_multifile_maintenance_run(pouch, options, out, error);
+#else
+  if (out)
+    memset(out, 0, sizeof(*out));
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                      "storage owner has no maintenance capability", NULL, NULL,
+                      "pouch");
 #endif
-    if (marker_error.code == LC_OK && lc_pouch_terminal_reclaim_marker_remove(
-                                          pouch, ns, &marker_error) != LC_OK) {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_error_field("error", &marker_error);
-      fields[2] = lc_log_code_field(&marker_error);
-      lc_log_warn(pouch->logger, "compaction.terminal.marker.error", fields,
-                  3U);
-    }
-    lc_error_cleanup(&marker_error);
-  }
-  if (rc != LC_OK) {
-    lc_pouch_state_cache_invalidate_namespace(pouch, ns);
-  }
-  lc_pouch_state_namespace_lock_release(&lock);
-  lc_pouch_writer_mode_operation_end(pouch);
-  if (rc == LC_OK)
-    rc = lc_collection_maintenance_run(pouch, options, out, error);
-  return rc;
 }
 
 void lc_pouch_maintenance_result_cleanup(const lc_allocator *allocator,
@@ -12278,7 +13027,8 @@ static int lc_pouch_state_cache_apply_write(
     uint64_t cipher_bytes, const char *descriptor,
     lc_pouch_unix_seconds updated_at_unix, int has_query_hidden,
     int query_hidden, int staged_delete_marker, int found,
-    unsigned char record_type, lc_pouch_unix_seconds retention) {
+    unsigned char record_type, lc_pouch_unix_seconds retention,
+    uint64_t lifetime) {
   lc_pouch_namespace_logstore *cache;
   lc_pouch_state_entry entry;
   lc_error ignored;
@@ -12300,6 +13050,7 @@ static int lc_pouch_state_cache_apply_write(
   entry.metadata = (unsigned char *)metadata;
   entry.metadata_length = metadata_length;
   entry.index_seq = manifest->state_max_version;
+  entry.lifetime = lifetime;
   entry.version = version;
   entry.bytes = bytes;
   entry.cipher_bytes = cipher_bytes;
@@ -12312,7 +13063,7 @@ static int lc_pouch_state_cache_apply_write(
   entry.found = found;
   entry.record_type = record_type;
   lc_error_init(&ignored);
-  rc = lc_pouch_state_cache_apply_entry(pouch, cache, &entry, &ignored);
+  rc = lc_pouch_state_cache_apply_entry(pouch, cache, &entry, 0, &ignored);
   lc_error_cleanup(&ignored);
   if (rc != LC_OK) {
     lc_pouch_namespace_logstore_clear_records(&pouch->allocator, cache);
@@ -12337,7 +13088,7 @@ static int lc_pouch_state_append_tombstone(
     const char *key, const char *etag, lc_pouch_generation version,
     lc_pouch_unix_seconds updated_at_unix, unsigned char record_type,
     int query_index_from_index, lc_pouch_generation *index_seq_out,
-    lc_error *error) {
+    uint64_t lifetime, lc_error *error) {
   unsigned char *meta;
   size_t meta_len;
   lc_pouch_generation index_seq;
@@ -12362,11 +13113,17 @@ static int lc_pouch_state_append_tombstone(
                                                  &meta_len, 0UL, 0UL, error);
   }
   if (rc != LC_OK) {
+    lc_free_with_allocator(&pouch->allocator, meta);
+    return rc;
+  }
+  rc = lc_pouch_state_meta_set_lifetime(meta, meta_len, lifetime, error);
+  if (rc != LC_OK) {
+    lc_free_with_allocator(&pouch->allocator, meta);
     return rc;
   }
   rc = lc_pouch_state_append_binary_record(
       pouch, ns, manifest, delete_record_type, key, strlen(key), meta, meta_len,
-      0UL, query_index_from_index, error);
+      0UL, query_index_from_index, 0, 0, error);
   if (rc == LC_OK) {
     rc = lc_pouch_state_meta_index_seq(meta, meta_len, &index_seq, error);
   }
@@ -12394,7 +13151,8 @@ static int lc_pouch_state_append_record(
     uint64_t cipher_bytes, const char *descriptor,
     lc_pouch_unix_seconds updated_at_unix, int has_query_hidden,
     int query_hidden, int staged_delete_marker, lc_pouch_unix_seconds retention,
-    lc_pouch_generation query_index_seq, lc_error *error) {
+    lc_pouch_generation query_index_seq, const lc_pouch_state_entry *prior,
+    int maintenance_completion, lc_error *error) {
   unsigned char *meta;
   size_t meta_len;
   int rc;
@@ -12419,21 +13177,51 @@ static int lc_pouch_state_append_record(
         &pouch->allocator, &meta, &meta_len, 0UL, query_index_seq, error);
   }
   if (rc == LC_OK) {
-    rc = lc_pouch_state_append_binary_record(pouch, ns, manifest, record_type,
-                                             key, strlen(key), meta, meta_len,
-                                             query_index_seq, 0, error);
+    rc = lc_pouch_state_meta_set_lifetime(meta, meta_len, prior->lifetime,
+                                          error);
+  }
+  if (rc == LC_OK) {
+    rc = lc_pouch_state_append_binary_record(
+        pouch, ns, manifest, record_type, key, strlen(key), meta, meta_len,
+        query_index_seq, 0,
+        payload_span->present && !(prior->found && prior->payload_span.present),
+        maintenance_completion, error);
   }
   lc_free_with_allocator(&pouch->allocator, meta);
   return rc;
 }
 
+static void lc_pouch_state_finish_stage_cache(
+    lc_pouch *pouch, const char *ns,
+    const lc_pouch_namespace_manifest *manifest, const char *key,
+    const char *etag, lc_pouch_generation version,
+    lc_pouch_unix_seconds updated_at, uint64_t lifetime, int retired) {
+  if (retired) {
+    lc_pouch_namespace_logstore *cache =
+        lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+    if (cache && cache->initialized) {
+      lc_pouch_state_cache_record *row =
+          lc_pouch_state_cache_record_find(cache, key);
+      if (row)
+        lc_pouch_state_cache_remove(pouch, cache, row);
+      if (manifest->state_max_version > cache->max_version)
+        cache->max_version = manifest->state_max_version;
+    }
+  } else
+    (void)lc_pouch_state_cache_apply_write(
+        pouch, ns, manifest, key, NULL, etag, NULL, NULL, NULL, 0U, version,
+        0UL, 0UL, NULL, updated_at, 0, 0, 0, 0,
+        LC_POUCH_STATE_RECORD_STATE_DELETE, 0, lifetime);
+}
+
 static int lc_pouch_state_append_staged_commit_batch(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
     const char *key, const char *staged_key, const lc_pouch_state_entry *staged,
-    const unsigned char *metadata, size_t metadata_length,
-    lc_pouch_generation version, lc_pouch_generation decision_version,
-    lc_pouch_generation discard_version, lc_pouch_unix_seconds updated_at_unix,
-    unsigned char committed_record_type, char **committed_descriptor_out,
+    const lc_pouch_state_entry *committed, const unsigned char *metadata,
+    size_t metadata_length, lc_pouch_generation version,
+    lc_pouch_generation decision_version, lc_pouch_generation discard_version,
+    lc_pouch_unix_seconds updated_at_unix, unsigned char committed_record_type,
+    char **committed_descriptor_out,
     lc_pouch_generation *committed_index_seq_out, lc_error *error) {
   lc_pouch_state_binary_append_item items[3];
   unsigned char *link_meta;
@@ -12528,12 +13316,22 @@ static int lc_pouch_state_append_staged_commit_batch(
   }
   if (rc == LC_OK) {
     memset(items, 0, sizeof(items));
+    rc = lc_pouch_state_meta_set_lifetime(link_meta, link_meta_len,
+                                          committed->lifetime, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_meta_set_lifetime(delete_meta, delete_meta_len,
+                                            staged->lifetime, error);
+  }
+  if (rc == LC_OK) {
     items[0].record_type = committed_record_type;
     items[0].key = key;
     items[0].key_len = strlen(key);
     items[0].meta = link_meta;
     items[0].meta_len = link_meta_len;
     items[0].query_index_from_index = object_record ? 0 : 1;
+    items[0].lifetime_from_index =
+        staged->payload_span.present &&
+        !(committed->found && committed->payload_span.present);
     items[1].record_type = LC_POUCH_STATE_RECORD_DECISION;
     items[1].key = staged_key;
     items[1].key_len = strlen(staged_key);
@@ -12546,6 +13344,10 @@ static int lc_pouch_state_append_staged_commit_batch(
     items[2].meta_len = delete_meta_len;
     rc = lc_pouch_state_append_binary_records(pouch, ns, manifest, items, 3U,
                                               error);
+    if (rc == LC_OK)
+      lc_pouch_state_finish_stage_cache(
+          pouch, ns, manifest, staged_key, staged->etag, discard_version,
+          updated_at_unix, staged->lifetime, items[2].retired);
   }
   if (rc == LC_OK) {
     rc = lc_pouch_state_meta_index_seq(link_meta, link_meta_len,
@@ -12578,8 +13380,8 @@ static int lc_pouch_state_append_staged_delete_commit_batch(
     lc_pouch_generation committed_version, int delete_committed,
     const char *staged_etag, lc_pouch_generation decision_version,
     lc_pouch_generation discard_version, lc_pouch_unix_seconds updated_at_unix,
-    int object_record, lc_pouch_generation *committed_index_seq_out,
-    lc_error *error) {
+    int object_record, uint64_t committed_lifetime, uint64_t staged_lifetime,
+    lc_pouch_generation *committed_index_seq_out, lc_error *error) {
   lc_pouch_state_binary_append_item items[3];
   unsigned char *committed_delete_meta;
   unsigned char *decision_meta;
@@ -12631,6 +13433,13 @@ static int lc_pouch_state_append_staged_delete_commit_batch(
         &pouch->allocator, &staged_delete_meta, &staged_delete_meta_len, 0UL,
         0UL, error);
   }
+  if (rc == LC_OK && delete_committed)
+    rc = lc_pouch_state_meta_set_lifetime(committed_delete_meta,
+                                          committed_delete_meta_len,
+                                          committed_lifetime, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_lifetime(
+        staged_delete_meta, staged_delete_meta_len, staged_lifetime, error);
   if (rc == LC_OK) {
     memset(items, 0, sizeof(items));
     if (delete_committed) {
@@ -12658,6 +13467,10 @@ static int lc_pouch_state_append_staged_delete_commit_batch(
     ++item_count;
     rc = lc_pouch_state_append_binary_records(pouch, ns, manifest, items,
                                               item_count, error);
+    if (rc == LC_OK)
+      lc_pouch_state_finish_stage_cache(
+          pouch, ns, manifest, staged_key, staged_etag, discard_version,
+          updated_at_unix, staged_lifetime, items[item_count - 1U].retired);
   }
   if (rc == LC_OK && delete_committed && committed_index_seq_out != NULL) {
     rc = lc_pouch_state_meta_index_seq(committed_delete_meta,
@@ -12711,7 +13524,8 @@ static int lc_pouch_state_commit_staged_delete_locked(
   rc = lc_pouch_state_append_staged_delete_commit_batch(
       pouch, ns, manifest, key, staged_key, etag, version, delete_committed,
       staged->etag, decision_version, discard_version, updated_at_unix,
-      object_record, &committed_index_seq, error);
+      object_record, committed->lifetime, staged->lifetime,
+      &committed_index_seq, error);
   if (rc == LC_OK && delete_committed) {
     cache_manifest = *manifest;
     cache_manifest.state_max_version = committed_index_seq;
@@ -12720,13 +13534,7 @@ static int lc_pouch_state_commit_staged_delete_locked(
         version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
         object_record ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
                       : LC_POUCH_STATE_RECORD_STATE_DELETE,
-        0);
-  }
-  if (rc == LC_OK) {
-    (void)lc_pouch_state_cache_apply_write(
-        pouch, ns, manifest, staged_key, NULL, staged->etag, NULL, NULL, NULL,
-        0U, discard_version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
-        LC_POUCH_STATE_RECORD_STATE_DELETE, 0);
+        0, committed->lifetime);
   }
   if (rc == LC_OK && delete_committed) {
     out->etag = etag;
@@ -12747,7 +13555,7 @@ static int lc_pouch_state_append_staged_discard_batch(
     lc_pouch *pouch, const char *ns, lc_pouch_namespace_manifest *manifest,
     const char *staged_key, const char *etag,
     lc_pouch_generation decision_version, lc_pouch_generation tombstone_version,
-    lc_pouch_unix_seconds updated_at_unix, lc_error *error) {
+    lc_pouch_unix_seconds updated_at_unix, uint64_t lifetime, lc_error *error) {
   lc_pouch_state_binary_append_item items[2];
   unsigned char *decision_meta;
   unsigned char *delete_meta;
@@ -12778,6 +13586,10 @@ static int lc_pouch_state_append_staged_discard_batch(
   }
   if (rc == LC_OK) {
     memset(items, 0, sizeof(items));
+    rc = lc_pouch_state_meta_set_lifetime(delete_meta, delete_meta_len,
+                                          lifetime, error);
+  }
+  if (rc == LC_OK) {
     items[0].record_type = LC_POUCH_STATE_RECORD_DECISION;
     items[0].key = staged_key;
     items[0].key_len = strlen(staged_key);
@@ -12790,6 +13602,10 @@ static int lc_pouch_state_append_staged_discard_batch(
     items[1].meta_len = delete_meta_len;
     rc = lc_pouch_state_append_binary_records(pouch, ns, manifest, items, 2U,
                                               error);
+    if (rc == LC_OK)
+      lc_pouch_state_finish_stage_cache(pouch, ns, manifest, staged_key, etag,
+                                        tombstone_version, updated_at_unix,
+                                        lifetime, items[1].retired);
   }
   lc_free_with_allocator(&pouch->allocator, decision_meta);
   lc_free_with_allocator(&pouch->allocator, delete_meta);
@@ -12837,6 +13653,11 @@ static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *pouch,
                         "pouch and namespace",
                         NULL, NULL, NULL);
   }
+  if (pouch->storage.ops != NULL) {
+    rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 1, error);
   if (cache == NULL) {
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
@@ -12845,18 +13666,22 @@ static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *pouch,
     return LC_OK;
   }
   memset(&manifest, 0, sizeof(manifest));
-  rc = lc_pouch_namespace_manifest_open(&pouch->allocator, pouch->root_path, ns,
-                                        &manifest, NULL, NULL, error);
+  rc =
+      pouch->storage.ops != NULL
+          ? lc_pouch_state_cache_manifest_borrow(pouch, cache, &manifest, error)
+          : lc_pouch_namespace_manifest_open(&pouch->allocator,
+                                             pouch->root_path, ns, &manifest,
+                                             NULL, NULL, error);
   if (rc != LC_OK) {
     return rc;
   }
   decisions = NULL;
   recovered_count = 0UL;
-  rc = lc_pouch_state_collect_decisions(pouch, &manifest, &decisions, error);
+  rc = lc_pouch_state_collect_decisions(pouch, &manifest, cache, &decisions,
+                                        error);
   for (decision = decisions; rc == LC_OK && decision != NULL;
        decision = decision->next) {
     lc_pouch_state_entry staged;
-    lc_pouch_generation max_version;
     lc_pouch_generation tombstone_version;
     lc_pouch_unix_seconds updated_at_unix;
 
@@ -12867,27 +13692,29 @@ static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *pouch,
      * normal mode-aware lookup so shared writers and invalidated projections
      * still refresh under the mutation authority held by this caller. */
     rc = lc_pouch_state_cache_lookup(pouch, ns, &manifest, decision->staged_key,
-                                     &staged, &max_version, error);
+                                     &staged, NULL, error);
     if (rc != LC_OK) {
       lc_pouch_state_entry_cleanup(&pouch->allocator, &staged);
       break;
     }
-    if (!staged.found) {
+    /* A recreated stage belongs to a later attempt. Historical decisions
+     * cannot retire it, even when its logical generation starts at one. */
+    if (!staged.found || staged.index_seq >= decision->index_seq) {
       lc_pouch_state_entry_cleanup(&pouch->allocator, &staged);
       continue;
     }
-    (void)max_version;
     tombstone_version = staged.version + 1UL;
     updated_at_unix = lc_pouch_maintenance_now_seconds();
     rc = lc_pouch_state_append_tombstone(
         pouch, ns, &manifest, decision->staged_key, decision->etag,
         tombstone_version, updated_at_unix, LC_POUCH_STATE_RECORD_STATE_DELETE,
-        0, NULL, error);
+        0, NULL, staged.lifetime, error);
     if (rc == LC_OK) {
       (void)lc_pouch_state_cache_apply_write(
           pouch, ns, &manifest, decision->staged_key, NULL, decision->etag,
           NULL, NULL, NULL, 0U, tombstone_version, 0UL, 0UL, NULL,
-          updated_at_unix, 0, 0, 0, 0, LC_POUCH_STATE_RECORD_STATE_DELETE, 0);
+          updated_at_unix, 0, 0, 0, 0, LC_POUCH_STATE_RECORD_STATE_DELETE, 0,
+          staged.lifetime);
       recovered_count++;
     }
     lc_pouch_state_entry_cleanup(&pouch->allocator, &staged);
@@ -12911,16 +13738,32 @@ int lc_pouch_state_recover_staged_decisions(lc_pouch *pouch, const char *ns,
                                             lc_error *error) {
   lc_pouch_state_namespace_lock lock;
   lc_pouch_namespace_logstore *cache;
+  lc_pouch_state_cache_guard guard;
   int rc;
 
   if (pouch == NULL || ns == NULL || ns[0] == '\0') {
     return lc_pouch_state_recover_staged_decisions_locked(pouch, ns, error);
   }
-  cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
-  if (cache != NULL && cache->decision_recovery_checked) {
-    return LC_OK;
+  if (pouch->storage.ops != NULL && !pouch->storage.coordinated_namespaces) {
+    int checked = 0;
+    rc = lc_pouch_state_cache_guard_lock(pouch, ns, &guard, error);
+    if (rc == LC_OK) {
+      rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+      cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+      checked = rc == LC_OK && cache->decision_recovery_checked;
+      lc_pouch_state_cache_guard_unlock(pouch, &guard);
+    }
+    if (rc != LC_OK || checked)
+      return rc;
   }
-  rc = lc_pouch_state_lock_namespace_for_mutation(pouch, ns, &lock, error);
+  if (pouch->storage.ops == NULL) {
+    cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+    if (cache != NULL && cache->decision_recovery_checked) {
+      return LC_OK;
+    }
+  }
+  rc = lc_pouch_state_lock_namespace_for_mutation(
+      pouch, ns, LC_POUCH_NAMESPACE_FOREGROUND, &lock, error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -12929,13 +13772,230 @@ int lc_pouch_state_recover_staged_decisions(lc_pouch *pouch, const char *ns,
   return rc;
 }
 
+static int lc_pouch_state_storage_sink_write(lc_sink *sink, const void *bytes,
+                                             size_t length, lc_error *error) {
+  lc_pouch_record_io *io = sink->impl;
+  struct iovec part;
+  part.iov_base = (void *)bytes;
+  part.iov_len = length;
+  return lc_pouch_record_io_append(*io, &part, 1, error) == LC_OK;
+}
+
+static int lc_pouch_state_key_check(const char *key, lc_error *error) {
+  if (strlen(key) > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch state key exceeds local limit", NULL, NULL,
+                        "pouch");
+  return LC_OK;
+}
+
+static int lc_pouch_state_storage_append_open(
+    lc_pouch *pouch, lc_pouch_namespace_logstore *cache, uint64_t overhead,
+    enum lc_pouch_storage_append_mode mode, const lc_pouch_storage_batch *batch,
+    lc_pouch_namespace_manifest *manifest, lc_pouch_storage_append *append,
+    uint64_t *start, lc_error *error) {
+  char *leaf = NULL;
+  uint64_t target = pouch->segment_target_bytes > overhead
+                        ? pouch->segment_target_bytes - overhead + 1
+                        : 1;
+  int rc = pouch->storage.ops->append_begin(
+      pouch->storage.context, cache->storage_namespace, target, overhead, mode,
+      batch, append, error);
+  if (rc != LC_OK)
+    return rc;
+  if (cache->active_segment_leaf == NULL ||
+      strcmp(cache->active_segment_leaf, append->leaf) != 0) {
+    leaf = lc_strdup_with_allocator(&pouch->allocator, append->leaf);
+    if (leaf == NULL) {
+      pouch->storage.ops->append_close(pouch->storage.context, append);
+      lc_pouch_state_cache_invalidate_namespace(pouch, cache->ns);
+      return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                          "failed to retain container append segment", NULL,
+                          NULL, "pouch");
+    }
+  }
+  lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
+  memset(manifest, 0, sizeof(*manifest));
+  /* The owner keeps labels stable while its namespace capability is held.
+   * Reserve a logical cache copy before publication, without changing the
+   * committed projection while this private append is producing bytes. */
+  manifest->active_segment = leaf ? leaf : (char *)append->leaf;
+  manifest->borrowed = leaf == NULL;
+  manifest->active_segment_id = manifest->max_segment_id = append->segment;
+  manifest->segment_count = (unsigned long)append->segments;
+  manifest->state_max_version = cache->max_version;
+  *start = append->start;
+  return LC_OK;
+}
+typedef struct lc_pouch_state_control_admission {
+  lc_pouch_record_header header;
+  const char *key;
+  unsigned char *metadata;
+} lc_pouch_state_control_admission;
+static int lc_pouch_state_control_prefix(void *context, size_t index,
+                                         lc_pouch_record_header *header,
+                                         const void **key,
+                                         const void **metadata,
+                                         lc_error *error) {
+  lc_pouch_state_control_admission *admission = context;
+  if (index)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "control admission contains one record", NULL, NULL,
+                        "pouch");
+  *header = admission->header;
+  *key = admission->key;
+  *metadata = admission->metadata;
+  return LC_OK;
+}
+static void lc_pouch_state_storage_append_publish(
+    lc_pouch *pouch, lc_pouch_namespace_logstore *cache,
+    lc_pouch_namespace_manifest *manifest, lc_pouch_storage_append *append,
+    uint64_t tail) {
+  if (!manifest->borrowed) {
+    lc_free_with_allocator(&pouch->allocator, cache->active_segment_leaf);
+    cache->active_segment_leaf = manifest->active_segment;
+    manifest->active_segment = (char *)append->leaf;
+    manifest->borrowed = 1;
+  }
+  cache->active_segment_id = cache->max_segment_id = append->segment;
+  cache->storage_incarnation = append->incarnation;
+  cache->segment_count = (unsigned long)append->segments;
+  cache->active_segment_offset = tail;
+}
+
+/* Delete intents have metadata and a lifetime, but no application body. */
+static int lc_pouch_state_write_delete_intent(
+    lc_pouch *pouch, const char *ns, const char *key, lc_source *body,
+    const lc_pouch_state_write_options *options,
+    const lc_pouch_state_entry *current, lc_pouch_namespace_manifest *manifest,
+    lc_pouch_generation version, lc_pouch_unix_seconds updated,
+    lc_pouch_unix_seconds retention, lc_pouch_state_write_result *out,
+    lc_error *error) {
+  unsigned char *meta = NULL, byte;
+  size_t length = 0, got;
+  char *etag = NULL;
+  const char *content_type;
+  const unsigned char *metadata;
+  unsigned char *metadata_copy = NULL;
+  size_t metadata_length;
+  uint64_t lifetime;
+  lc_pouch_generation index = 0;
+  lc_error input_error;
+  lc_error *read_error = error;
+  int hidden, has_hidden, guard = 0, rc = LC_OK;
+  if (!body->read)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "delete intent requires a readable producer", NULL,
+                        NULL, "pouch");
+  if (!read_error) {
+    lc_error_init(&input_error);
+    read_error = &input_error;
+  }
+  got = body->read(body, &byte, 1, read_error);
+  rc = read_error->code;
+  if (!error)
+    lc_error_cleanup(&input_error);
+  if (rc != LC_OK)
+    return rc;
+  if (got)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "staged delete intent must have an empty body", NULL,
+                        NULL, "pouch");
+  content_type = options->content_type   ? options->content_type
+                 : current->content_type ? current->content_type
+                                         : "application/octet-stream";
+  metadata = options->has_metadata ? options->metadata : current->metadata;
+  metadata_length = options->has_metadata ? options->metadata_length
+                                          : current->metadata_length;
+  has_hidden = options->has_query_hidden || current->has_query_hidden;
+  hidden =
+      options->has_query_hidden ? options->query_hidden : current->query_hidden;
+  lifetime = current->found && (current->payload_span.present ||
+                                current->staged_delete_marker)
+                 ? current->lifetime
+                 : 0;
+  etag = lc_pouch_state_empty_etag(&pouch->allocator, error);
+  if (!etag)
+    return error && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  if (metadata_length) {
+    metadata_copy = lc_alloc_with_allocator(&pouch->allocator, metadata_length);
+    if (!metadata_copy) {
+      lc_free_with_allocator(&pouch->allocator, etag);
+      return lc_error_set(error, LC_ERR_NOMEM, 0,
+                          "cannot copy delete intent metadata", NULL, NULL,
+                          "pouch");
+    }
+    memcpy(metadata_copy, metadata, metadata_length);
+  }
+  rc = lc_pouch_state_encode_payload_meta(
+      &pouch->allocator, version, updated, 0, 0, content_type, etag, NULL, NULL,
+      NULL, metadata, metadata_length, 0, has_hidden, hidden, 1, retention,
+      &meta, &length, error);
+  if (rc == LC_OK && options->object_record)
+    meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_index_sequences(&pouch->allocator, &meta,
+                                                 &length, 0, 0, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_lifetime(meta, length, lifetime, error);
+  if (rc == LC_OK && options->query_index_operation_active &&
+      !options->object_record)
+    rc = lc_pouch_query_index_operation_begin(
+        pouch, ns, key, options->query_index_operation_id,
+        options->query_index_operation_expires_at_unix
+            ? *options->query_index_operation_expires_at_unix
+            : 0,
+        &guard, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_append_binary_record(
+        pouch, ns, manifest, LC_POUCH_STATE_RECORD_STATE_META, key, strlen(key),
+        meta, length, 0, 0, !lifetime, options->maintenance_completion, error);
+  if (rc == LC_OK) {
+    rc = lc_pouch_state_meta_index_seq(meta, length, &index, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_meta_lifetime(meta, length, index, &lifetime, error);
+  }
+  if (rc == LC_OK) {
+    (void)lc_pouch_state_cache_apply_write(
+        pouch, ns, manifest, key, content_type, etag, NULL, NULL, metadata,
+        metadata_length, version, 0, 0, NULL, updated, has_hidden, hidden, 1, 1,
+        options->object_record ? LC_POUCH_STATE_RECORD_OBJECT_PUT
+                               : LC_POUCH_STATE_RECORD_STATE_META,
+        retention, lifetime);
+    out->etag = etag;
+    etag = NULL;
+    out->index_seq = index;
+    out->version = version;
+    out->updated_at_unix = updated;
+    out->retention = retention;
+    out->metadata = metadata_copy;
+    out->metadata_length = metadata_length;
+    metadata_copy = NULL;
+    out->has_query_hidden = has_hidden;
+    out->query_hidden = hidden;
+    out->query_index_operation_guard_started = guard;
+  } else if (guard)
+    lc_pouch_query_index_operation_cancel(pouch, ns, key,
+                                          options->query_index_operation_id);
+  lc_free_with_allocator(&pouch->allocator, etag);
+  lc_free_with_allocator(&pouch->allocator, metadata_copy);
+  lc_free_with_allocator(&pouch->allocator, meta);
+  return rc;
+}
+typedef struct lc_pouch_state_lease_append {
+  lc_pouch_state_entry entry;
+  unsigned char *encoded;
+  size_t length;
+  lc_pouch_unix_seconds expires_at;
+} lc_pouch_state_lease_append;
+
 static int lc_pouch_state_write_resolved_locked(
     lc_pouch *pouch, const char *ns, const char *key, lc_source *body,
     const lc_pouch_state_write_options *options,
     lc_pouch_state_entry *prepared_current,
     lc_pouch_namespace_manifest *prepared_manifest,
-    int prepared_manifest_from_cache, lc_pouch_state_write_result *out,
-    lc_error *error) {
+    int prepared_manifest_from_cache, lc_pouch_state_lease_append *lease_append,
+    lc_pouch_state_write_result *out, lc_error *error) {
   lc_pouch_state_entry current;
   lc_pouch_namespace_logstore *cache;
   lc_pouch_namespace_manifest manifest;
@@ -12961,7 +14021,7 @@ static int lc_pouch_state_write_resolved_locked(
   uint64_t bytes;
   uint64_t cipher_bytes;
   unsigned long stored_crc;
-  uint64_t segment_size;
+  uint64_t segment_size = 0U;
   uint64_t payload_offset;
   uint64_t record_end;
   size_t meta_len;
@@ -12983,6 +14043,7 @@ static int lc_pouch_state_write_resolved_locked(
   int single_writer;
   int use_materialized_record;
   int materialized_transform_ready;
+  int control_admission;
   int namespace_locked;
   int streaming_projection_mutex_released;
   int projection_rc;
@@ -12994,6 +14055,9 @@ static int lc_pouch_state_write_resolved_locked(
   lc_pouch_state_precondition_view precondition_view;
   const unsigned char *body_batch_plain;
   size_t body_batch_plain_len;
+  lc_pouch_storage_append storage_append;
+  lc_pouch_record_io record_io;
+  lc_sink storage_sink;
 
   if (pouch == NULL || ns == NULL || ns[0] == '\0' || key == NULL ||
       key[0] == '\0' || body == NULL || out == NULL) {
@@ -13003,6 +14067,10 @@ static int lc_pouch_state_write_resolved_locked(
                         NULL, NULL, NULL);
   }
   memset(out, 0, sizeof(*out));
+  memset(&storage_append, 0, sizeof(storage_append));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   index_seq = 0UL;
   query_index_seq = 0UL;
   memset(&manifest, 0, sizeof(manifest));
@@ -13023,6 +14091,11 @@ static int lc_pouch_state_write_resolved_locked(
     return lc_pouch_state_body_append_schedule_locked(pouch, ns, key, body,
                                                       options, out, error);
   }
+  if (pouch->storage.ops != NULL) {
+    rc = lc_pouch_state_storage_prepare(pouch, ns, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
   if (use_prepared_current) {
     current = *prepared_current;
@@ -13034,9 +14107,10 @@ static int lc_pouch_state_write_resolved_locked(
     rc = LC_OK;
   } else {
     manifest_from_cache =
-        single_writer && cache != NULL && cache->initialized &&
-        cache->writer_mode_epoch == writer_mode_epoch &&
-        cache->namespace_path != NULL && cache->active_segment_leaf != NULL;
+        (pouch->storage.ops != NULL || single_writer) && cache != NULL &&
+        cache->initialized && cache->writer_mode_epoch == writer_mode_epoch &&
+        (pouch->storage.ops != NULL ||
+         (cache->namespace_path != NULL && cache->active_segment_leaf != NULL));
     if (manifest_from_cache) {
       rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, &manifest, error);
       if (rc == LC_OK) {
@@ -13142,6 +14216,14 @@ static int lc_pouch_state_write_resolved_locked(
   }
   descriptor = NULL;
   segment_path = NULL;
+  if (options && options->staged_delete_marker) {
+    rc = lc_pouch_state_write_delete_intent(
+        pouch, ns, key, body, options, &current, &manifest, version,
+        updated_at_unix, retention, out, error);
+    lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
+    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
+    return rc;
+  }
   append_lock.fd = -1;
   append_lock.process_mutex = NULL;
   append_lock.exclusive_gate = NULL;
@@ -13159,6 +14241,9 @@ static int lc_pouch_state_write_resolved_locked(
                             &materialized_plain_len) &&
       materialized_plain_len <= LC_POUCH_CRYPTO_MEMORY_TRANSFORM_MAX_BYTES;
   materialized_transform_ready = 0;
+  control_admission = pouch->storage.ops && options &&
+                      options->maintenance_completion &&
+                      use_materialized_record;
   streaming_projection_mutex_released = 0;
   content_type = options != NULL && options->content_type != NULL
                      ? options->content_type
@@ -13205,11 +14290,13 @@ static int lc_pouch_state_write_resolved_locked(
    * resident projection, so exclusive exact-key mutations perform it before
    * claiming the physical appender. Streaming sources deliberately stay out of
    * this path and retain direct source-to-segment flow below. */
-  if (use_materialized_record && single_writer && !namespace_locked) {
+  if (use_materialized_record &&
+      ((single_writer && !namespace_locked) || control_admission)) {
     bytes = (uint64_t)materialized_plain_len;
     cipher_bytes = 0UL;
     stored_crc = (unsigned long)crc32(0L, Z_NULL, 0);
-    lc_pouch_state_projection_mutex_unlock(pouch, ns);
+    if (!namespace_locked)
+      lc_pouch_state_projection_mutex_unlock(pouch, ns);
     rc = lc_pouch_crypto_transform_memory(
         &pouch->allocator, pouch->crypto, payload_context, materialized_plain,
         materialized_plain_len,
@@ -13223,7 +14310,9 @@ static int lc_pouch_state_write_resolved_locked(
         rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
       }
     }
-    projection_rc = lc_pouch_state_projection_mutex_lock(pouch, ns, error);
+    projection_rc = !namespace_locked
+                        ? lc_pouch_state_projection_mutex_lock(pouch, ns, error)
+                        : LC_OK;
     if (projection_rc != LC_OK && rc == LC_OK) {
       rc = projection_rc;
     }
@@ -13249,6 +14338,114 @@ static int lc_pouch_state_write_resolved_locked(
     lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
     return rc;
   }
+  fd = -1;
+  if (pouch->storage.ops != NULL) {
+    lc_pouch_state_control_admission admission;
+    lc_pouch_storage_batch batch;
+    lc_pouch_state_entry preview = {0};
+    enum lc_pouch_storage_append_mode mode = LC_POUCH_STORAGE_APPEND_PREFIX;
+    uint64_t required = LC_POUCH_RECORD_HEADER_BYTES + (uint64_t)strlen(key);
+    size_t length = 0;
+    memset(&admission, 0, sizeof(admission));
+    if (lease_append) {
+      mode = LC_POUCH_STORAGE_APPEND_FRAMED_PREFIX;
+      required += LC_POUCH_RECORD_HEADER_BYTES +
+                  (uint64_t)strlen(lease_append->entry.key) +
+                  lease_append->length;
+    } else if (control_admission) {
+      /* The caller supplied a bounded memory source. Its actual encoded body
+       * is ready, so admit the complete frame and changed-key checkpoint before
+       * writing any canonical bytes. A provisional fixed-width source label
+       * changes neither the final metadata width nor its deletion bound. */
+      preview.key = (char *)key;
+      preview.found = preview.seen = 1;
+      preview.record_type = put_record_type;
+      preview.version = version;
+      preview.updated_at_unix = updated_at_unix;
+      preview.bytes = bytes;
+      preview.cipher_bytes = cipher_bytes;
+      preview.content_type = (char *)content_type;
+      preview.etag = etag;
+      preview.descriptor = descriptor;
+      preview.payload_context = payload_context;
+      preview.metadata = (unsigned char *)metadata;
+      preview.metadata_length = metadata_length;
+      preview.has_query_hidden = has_query_hidden;
+      preview.query_hidden = query_hidden;
+      preview.retention = retention;
+      preview.has_query_index_seq = 1;
+      preview.query_index_seq = query_index_seq;
+      preview.payload_span.present = 1;
+      preview.payload_span.container_leaf = "seg-00000000000000000001.log";
+      preview.payload_span.payload_length = cipher_bytes;
+      preview.payload_span.payload_crc = stored_crc;
+      rc = lc_pouch_state_snapshot_encode(
+          &pouch->allocator, &preview, put_record_type, &preview.payload_span,
+          LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, &admission.metadata,
+          &length, error);
+      mode = LC_POUCH_STORAGE_APPEND_MAINTENANCE;
+      admission.header.payload_len = cipher_bytes;
+      admission.header.payload_crc = stored_crc;
+    } else if (options && options->maintenance_stream_bytes) {
+      /* A repeatable internal source provided its plaintext length. Fund a
+       * checked encoded upper bound and the key checkpoint before writing
+       * the pending prefix. The normal stream path fills and finalizes it. */
+      preview.payload_span.present = 1;
+      preview.payload_span.container_leaf = "seg-00000000000000000001.log";
+      admission.header.payload_len = lc_pouch_crypto_stream_bound(
+          pouch->crypto, options->maintenance_stream_bytes,
+          !options->disable_compression, NULL);
+      rc = lc_pouch_state_encode_payload_meta(
+          &pouch->allocator, version, updated_at_unix, 0UL, 0UL, content_type,
+          placeholder_etag, NULL, &preview.payload_span, payload_context,
+          metadata, metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
+          has_query_hidden, query_hidden, staged_delete_marker, retention,
+          &admission.metadata, &length, error);
+      if (rc == LC_OK)
+        rc = lc_pouch_state_meta_set_index_sequences(
+            &pouch->allocator, &admission.metadata, &length, 0UL,
+            query_index_seq, error);
+      mode = LC_POUCH_STORAGE_APPEND_MAINTENANCE_PREFIX;
+    }
+    if (rc == LC_OK && mode != LC_POUCH_STORAGE_APPEND_PREFIX &&
+        mode != LC_POUCH_STORAGE_APPEND_FRAMED_PREFIX) {
+      if (admission.header.payload_len > LC_U64_MAX - required - length)
+        rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                          "pouch completion exceeds its append size bound",
+                          NULL, NULL, "pouch");
+      else
+        required += length + admission.header.payload_len;
+      admission.key = key;
+      admission.header.type = put_record_type;
+      admission.header.key_len = (unsigned long)strlen(key);
+      admission.header.meta_len = (unsigned long)length;
+      batch.count = 1;
+      batch.prefix = lc_pouch_state_control_prefix;
+      batch.context = &admission;
+    }
+    cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_storage_append_open(
+          pouch, cache, required, mode,
+          mode == LC_POUCH_STORAGE_APPEND_PREFIX ||
+                  mode == LC_POUCH_STORAGE_APPEND_FRAMED_PREFIX
+              ? NULL
+              : &batch,
+          &manifest, &storage_append, &segment_size, error);
+    lc_free_with_allocator(&pouch->allocator, admission.metadata);
+    if (rc != LC_OK) {
+      lc_pouch_state_append_lock_release(&append_lock);
+      lc_free_with_allocator(&pouch->allocator, etag);
+      lc_free_with_allocator(&pouch->allocator, descriptor);
+      lc_free_with_allocator(&pouch->allocator, materialized_stored);
+      lc_free_with_allocator(&pouch->allocator, payload_context);
+      lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
+      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
+      return rc;
+    }
+    record_io = storage_append.io;
+    goto append_ready;
+  }
   /* Waiting behind an append may have advanced or rotated the active segment.
    * The exact-key precondition remains protected by its key lock, but the
    * physical manifest captured before the append authority is no longer safe to
@@ -13259,7 +14456,8 @@ static int lc_pouch_state_write_resolved_locked(
     cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
     if (cache != NULL && cache->initialized &&
         cache->writer_mode_epoch == writer_mode_epoch &&
-        cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+        (pouch->storage.ops != NULL || (cache->namespace_path != NULL &&
+                                        cache->active_segment_leaf != NULL))) {
       lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
       memset(&manifest, 0, sizeof(manifest));
       rc = lc_pouch_state_cache_manifest_borrow(pouch, cache, &manifest, error);
@@ -13391,19 +14589,31 @@ static int lc_pouch_state_write_resolved_locked(
     lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
     return rc;
   }
+  record_io = lc_pouch_record_file_io(fd);
+append_ready:
+  if (lease_append) {
+    lc_pouch_state_entry *entry = &lease_append->entry;
+    rc = lc_pouch_state_reserve_index_records(pouch, ns, &manifest, 1UL, 0,
+                                              &entry->index_seq, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_meta_set_index_sequences(
+          &pouch->allocator, &lease_append->encoded, &lease_append->length,
+          entry->index_seq, entry->query_index_seq, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_record_write_complete(
+          record_io, LC_POUCH_STATE_RECORD_STATE_META, entry->key,
+          strlen(entry->key), lease_append->encoded, lease_append->length, NULL,
+          0, 0, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_io_tail(record_io, &segment_size, error);
+    if (rc != LC_OK)
+      goto append_finish;
+  }
   rc = lc_pouch_state_payload_span_set(&pouch->allocator, &payload_span,
                                        manifest.active_segment, segment_size,
                                        0UL, 0UL, 0UL, error);
-  if (rc != LC_OK) {
-    lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                      retain_active_append_fd);
-    lc_free_with_allocator(&pouch->allocator, segment_path);
-    lc_pouch_state_append_lock_release(&append_lock);
-    lc_free_with_allocator(&pouch->allocator, payload_context);
-    lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-    return rc;
-  }
+  if (rc != LC_OK)
+    goto append_finish;
   rc = lc_pouch_state_encode_payload_meta(
       &pouch->allocator, version, updated_at_unix, 0UL, 0UL, content_type,
       placeholder_etag, NULL, &payload_span, payload_context, metadata,
@@ -13414,34 +14624,17 @@ static int lc_pouch_state_write_resolved_locked(
     rc = lc_pouch_state_meta_set_index_sequences(
         &pouch->allocator, &meta, &meta_len, 0UL, query_index_seq, error);
   }
-  if (rc != LC_OK) {
-    lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                      retain_active_append_fd);
-    lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-    lc_free_with_allocator(&pouch->allocator, payload_context);
-    lc_free_with_allocator(&pouch->allocator, segment_path);
-    lc_pouch_state_append_lock_release(&append_lock);
-    lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-    return rc;
-  }
+  if (rc != LC_OK)
+    goto append_finish;
   if (segment_size > LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES ||
       (uint64_t)strlen(key) >
           LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES - segment_size ||
       (uint64_t)meta_len > LC_U64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
                                segment_size - (uint64_t)strlen(key)) {
-    lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                      retain_active_append_fd);
-    lc_free_with_allocator(&pouch->allocator, meta);
-    lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-    lc_free_with_allocator(&pouch->allocator, payload_context);
-    lc_free_with_allocator(&pouch->allocator, segment_path);
-    lc_pouch_state_append_lock_release(&append_lock);
-    lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-    lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch state record offset exceeds u64", NULL, NULL,
-                        "pouch");
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "pouch state record offset exceeds u64", NULL, NULL,
+                      "pouch");
+    goto append_finish;
   }
   payload_offset = segment_size + LC_POUCH_STATE_RECORD_HEADER_BYTES +
                    (uint64_t)strlen(key) + (uint64_t)meta_len;
@@ -13515,6 +14708,10 @@ static int lc_pouch_state_write_resolved_locked(
               : index_seq,
           error);
     }
+    if (rc == LC_OK)
+      rc = lc_pouch_state_meta_set_lifetime(
+          final_meta, final_meta_len,
+          lc_pouch_state_body_lifetime(&current, index_seq), error);
     if (rc == LC_OK && cipher_bytes > LC_U64_MAX - payload_offset) {
       rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch state record offset exceeds u64", NULL, NULL,
@@ -13523,30 +14720,22 @@ static int lc_pouch_state_write_resolved_locked(
     if (rc == LC_OK) {
       record_end = payload_offset + cipher_bytes;
       rc = lc_pouch_state_record_write_complete(
-          fd, put_record_type, key, strlen(key), final_meta, final_meta_len,
-          materialized_stored, materialized_stored_len, stored_crc, error);
+          record_io, put_record_type, key, strlen(key), final_meta,
+          final_meta_len, materialized_stored, materialized_stored_len,
+          stored_crc, error);
     }
     if (rc == LC_OK) {
       lc_source_memory_consume(body);
       payload_offset = record_end;
-      rc = lc_pouch_state_defer_fsync(pouch, fd, error);
+      if (pouch->storage.ops == NULL)
+        rc = lc_pouch_state_defer_fsync(pouch, fd, error);
     }
   } else {
-    rc = lc_pouch_state_record_write_prefix(
-        fd, put_record_type, key, strlen(key), meta, meta_len, 0U, 0UL,
-        LC_POUCH_RECORD_FLAG_PENDING, error);
-    if (rc != LC_OK) {
-      lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                        retain_active_append_fd);
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-      lc_free_with_allocator(&pouch->allocator, payload_context);
-      lc_free_with_allocator(&pouch->allocator, segment_path);
-      lc_pouch_state_append_lock_release(&append_lock);
-      lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-      return rc;
-    }
+    rc = lc_pouch_record_write_prefix(record_io, put_record_type, key,
+                                      strlen(key), meta, meta_len, 0U, 0UL,
+                                      LC_POUCH_RECORD_FLAG_PENDING, error);
+    if (rc != LC_OK)
+      goto append_finish;
 
     bytes = 0UL;
     cipher_bytes = 0UL;
@@ -13554,49 +14743,24 @@ static int lc_pouch_state_write_resolved_locked(
     descriptor = NULL;
     hash_ctx = EVP_MD_CTX_new();
     if (hash_ctx == NULL) {
-      lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                        retain_active_append_fd);
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-      lc_free_with_allocator(&pouch->allocator, payload_context);
-      lc_free_with_allocator(&pouch->allocator, segment_path);
-      lc_pouch_state_append_lock_release(&append_lock);
-      lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch state payload hash context",
-                          NULL, NULL, "pouch");
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to allocate pouch state payload hash context",
+                        NULL, NULL, "pouch");
+      goto append_finish;
     }
     rc = lc_pouch_state_hash_source_init(&hash_source, body, hash_ctx, error);
     if (rc != LC_OK) {
       EVP_MD_CTX_free(hash_ctx);
-      lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                        retain_active_append_fd);
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-      lc_free_with_allocator(&pouch->allocator, payload_context);
-      lc_free_with_allocator(&pouch->allocator, segment_path);
-      lc_pouch_state_append_lock_release(&append_lock);
-      lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-      return rc;
+      goto append_finish;
     }
     crypto_context =
         lc_strdup_with_allocator(&pouch->allocator, payload_context);
     if (crypto_context == NULL) {
       EVP_MD_CTX_free(hash_ctx);
-      lc_pouch_state_append_fd_rollback(fd, segment_size,
-                                        retain_active_append_fd);
-      lc_free_with_allocator(&pouch->allocator, meta);
-      lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
-      lc_free_with_allocator(&pouch->allocator, payload_context);
-      lc_free_with_allocator(&pouch->allocator, segment_path);
-      lc_pouch_state_append_lock_release(&append_lock);
-      lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
-      lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
-      return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch state crypto context", NULL,
-                          NULL, NULL);
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
+                        "failed to allocate pouch state crypto context", NULL,
+                        NULL, NULL);
+      goto append_finish;
     }
     /* The append gate owns this byte range. Let independent keys capture
      * metadata and prepare values while this source flows directly into the
@@ -13605,10 +14769,20 @@ static int lc_pouch_state_write_resolved_locked(
       lc_pouch_state_projection_mutex_unlock(pouch, ns);
       streaming_projection_mutex_released = 1;
     }
-    rc = lc_pouch_crypto_stream_to_fd_crc_with_compression(
-        pouch->crypto, crypto_context, fd, &hash_source.pub, &bytes,
-        &cipher_bytes, &stored_crc, &descriptor,
-        options == NULL || !options->disable_compression, error);
+    if (pouch->storage.ops != NULL) {
+      memset(&storage_sink, 0, sizeof(storage_sink));
+      storage_sink.write = lc_pouch_state_storage_sink_write;
+      storage_sink.impl = &record_io;
+      rc = lc_pouch_crypto_stream_to_sink(
+          pouch->crypto, crypto_context, &storage_sink, &hash_source.pub,
+          &bytes, &cipher_bytes, &stored_crc, &descriptor,
+          options == NULL || !options->disable_compression, error);
+    } else {
+      rc = lc_pouch_crypto_stream_to_fd_crc_with_compression(
+          pouch->crypto, crypto_context, fd, &hash_source.pub, &bytes,
+          &cipher_bytes, &stored_crc, &descriptor,
+          options == NULL || !options->disable_compression, error);
+    }
     lc_free_with_allocator(&pouch->allocator, crypto_context);
     if (rc == LC_OK && hash_source.failed) {
       rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
@@ -13674,19 +14848,58 @@ static int lc_pouch_state_write_resolved_locked(
               : index_seq,
           error);
     }
+    if (rc == LC_OK)
+      rc = lc_pouch_state_meta_set_lifetime(
+          final_meta, final_meta_len,
+          lc_pouch_state_body_lifetime(&current, index_seq), error);
     if (rc == LC_OK) {
-      rc = lc_pouch_state_record_finalize(
-          fd, segment_size, put_record_type, key, strlen(key), final_meta,
-          final_meta_len, cipher_bytes, stored_crc, error);
+      rc = lc_pouch_record_finalize(
+          record_io, segment_size, put_record_type, key, strlen(key),
+          final_meta, final_meta_len, cipher_bytes, stored_crc, error);
     }
     if (rc == LC_OK) {
-      rc = lc_pouch_state_fd_end(
-          fd, &payload_offset,
-          "failed to restore pouch state segment append offset", error);
+      rc = lc_pouch_record_io_tail(record_io, &payload_offset, error);
     }
     if (rc == LC_OK) {
-      rc = lc_pouch_state_defer_fsync(pouch, fd, error);
+      if (pouch->storage.ops == NULL)
+        rc = lc_pouch_state_defer_fsync(pouch, fd, error);
     }
+  }
+append_finish:
+  if (rc == LC_OK && lease_append) {
+    lc_pouch_state_entry *entry = &lease_append->entry;
+    lc_pouch_unix_seconds now;
+    /* The lease identity is still locked, but the producer may have taken
+     * long enough for its grant to expire. Keep both records private. */
+    rc = lc_pouch_now_unix(&now, error);
+    if (rc == LC_OK && now >= lease_append->expires_at)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch lease validation failed", NULL, NULL, NULL);
+    if (rc == LC_OK && entry->updated_at_unix != updated_at_unix) {
+      /* Preserve the completion timestamp even for a long producer. */
+      entry->updated_at_unix = updated_at_unix;
+      lc_pouch_state_put64(lease_append->encoded + 8,
+                           (uint64_t)updated_at_unix);
+      rc = lc_pouch_record_finalize(
+          record_io, storage_append.start, LC_POUCH_STATE_RECORD_STATE_META,
+          entry->key, strlen(entry->key), lease_append->encoded,
+          lease_append->length, 0, 0, error);
+    }
+  }
+  if (rc == LC_OK && pouch->storage.ops != NULL) {
+    if (!namespace_locked)
+      lc_pouch_state_projection_mutex_unlock(pouch, ns);
+    rc = pouch->storage.ops->append_commit(
+        pouch->storage.context, &storage_append,
+        lc_pouch_state_storage_commit_mode(pouch), error);
+    if (!namespace_locked) {
+      projection_rc = lc_pouch_state_projection_mutex_lock(pouch, ns, error);
+      if (rc == LC_OK)
+        rc = projection_rc;
+    }
+    if (rc == LC_OK)
+      lc_pouch_state_storage_append_publish(pouch, cache, &manifest,
+                                            &storage_append, payload_offset);
   }
   if (rc == LC_OK && options != NULL && options->query_index_operation_active &&
       !options->object_record) {
@@ -13698,8 +14911,13 @@ static int lc_pouch_state_write_resolved_locked(
     rc = lc_pouch_query_index_operation_begin(
         pouch, ns, key, options->query_index_operation_id, expires_at_unix,
         &query_index_guard_started, error);
+    /* The typed append has already advanced the cache cursor. If index
+     * admission fails, the committed record still needs to enter the cache. */
+    if (rc != LC_OK && pouch->storage.ops != NULL)
+      cache->initialized = 0;
   }
-  if (!retain_active_append_fd && close(fd) != 0 && rc == LC_OK) {
+  if (pouch->storage.ops == NULL && !retain_active_append_fd &&
+      close(fd) != 0 && rc == LC_OK) {
     rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                       "failed to close pouch state segment", strerror(errno),
                       NULL, NULL);
@@ -13707,13 +14925,15 @@ static int lc_pouch_state_write_resolved_locked(
   if (!retain_active_append_fd) {
     fd = -1;
   }
-  if (rc != LC_OK) {
+  if (rc != LC_OK && pouch->storage.ops == NULL) {
     if (retain_active_append_fd) {
       lc_pouch_state_append_fd_rollback(fd, segment_size, 1);
     } else {
       lc_pouch_state_truncate_path_best_effort(segment_path, segment_size);
     }
   }
+  if (pouch->storage.ops != NULL)
+    pouch->storage.ops->append_close(pouch->storage.context, &storage_append);
   lc_pouch_state_append_lock_release(&append_lock);
   if (rc == LC_OK) {
     if (cache != NULL && cache->initialized &&
@@ -13725,7 +14945,8 @@ static int lc_pouch_state_write_resolved_locked(
         pouch, ns, &manifest, key, content_type, etag, &payload_span,
         payload_context, metadata, metadata_length, version, bytes,
         cipher_bytes, descriptor, updated_at_unix, has_query_hidden,
-        query_hidden, staged_delete_marker, 1, put_record_type, retention);
+        query_hidden, staged_delete_marker, 1, put_record_type, retention,
+        lc_pouch_state_body_lifetime(&current, index_seq));
   }
   if (rc == LC_OK) {
     out->etag = etag;
@@ -13778,7 +14999,7 @@ int lc_pouch_state_write_locked(lc_pouch *pouch, const char *ns,
                                 lc_pouch_state_write_result *out,
                                 lc_error *error) {
   return lc_pouch_state_write_resolved_locked(pouch, ns, key, body, options,
-                                              NULL, NULL, 0, out, error);
+                                              NULL, NULL, 0, NULL, out, error);
 }
 
 typedef struct lc_pouch_state_prepared_write_context {
@@ -14092,7 +15313,7 @@ static void lc_pouch_state_metadata_append_process(
   }
   if (!projection_held && rc == LC_OK && single_writer) {
     rc = lc_pouch_state_process_namespace_mutex_lock(
-        pouch, requests[0]->ns, &projection_mutex, &batch_error);
+        pouch, requests[0]->ns, 1, &projection_mutex, &batch_error);
     if (rc == LC_OK) {
       projection_locked = 1;
     }
@@ -14108,8 +15329,7 @@ static void lc_pouch_state_metadata_append_process(
   }
   if (rc != LC_OK) {
     for (index = 0U; index < count; ++index) {
-      lc_pouch_state_metadata_append_fail(requests[index], LC_ERR_TRANSPORT,
-                                          &batch_error);
+      lc_pouch_state_metadata_append_fail(requests[index], rc, &batch_error);
     }
     lc_pouch_state_append_lock_release(&append_lock);
     lc_pouch_state_shared_mutation_release(&shared_mutation);
@@ -14158,6 +15378,10 @@ static void lc_pouch_state_metadata_append_process(
       rc = lc_pouch_state_meta_set_index_sequences(
           &pouch->allocator, &items[index].meta, &items[index].meta_len, 0UL,
           request->current->query_index_seq, &batch_error);
+      if (rc == LC_OK)
+        rc = lc_pouch_state_meta_set_lifetime(
+            items[index].meta, items[index].meta_len,
+            request->current->lifetime, &batch_error);
       if (rc != LC_OK) {
         break;
       }
@@ -14219,7 +15443,8 @@ static void lc_pouch_state_metadata_append_process(
             request->current->descriptor, request->out->updated_at_unix,
             request->has_query_hidden, request->query_hidden,
             request->current->staged_delete_marker, 1,
-            LC_POUCH_STATE_RECORD_STATE_META, request->retention);
+            LC_POUCH_STATE_RECORD_STATE_META, request->retention,
+            request->current->lifetime);
         request->rc = LC_OK;
       } else {
         lc_pouch_state_write_result_cleanup(&pouch->allocator, request->out);
@@ -14251,11 +15476,35 @@ cleanup:
   lc_error_cleanup(&batch_error);
 }
 
+static uint64_t lc_pouch_state_metadata_request_bytes(
+    const lc_pouch_state_metadata_append_request *request) {
+  const lc_pouch_state_entry *current = request->current;
+  const char *strings[7];
+  uint64_t bytes = 512, amount;
+  size_t i;
+  strings[0] = request->key;
+  strings[1] = current->content_type;
+  strings[2] = current->etag;
+  strings[3] = current->descriptor;
+  strings[4] = current->payload_context;
+  strings[5] = current->payload_span.container_leaf;
+  strings[6] = NULL;
+  for (i = 0; i < 6; ++i) {
+    amount = strings[i] ? strlen(strings[i]) : 0;
+    if (amount > LC_U64_MAX - bytes)
+      return LC_U64_MAX;
+    bytes += amount;
+  }
+  amount = request->options.has_metadata ? request->options.metadata_length
+                                         : current->metadata_length;
+  return amount > LC_U64_MAX - bytes ? LC_U64_MAX : bytes + amount;
+}
 static void *lc_pouch_state_metadata_append_worker(void *context) {
   lc_pouch_state_metadata_append_batcher *batcher;
   lc_pouch_state_metadata_append_request
       *requests[LC_POUCH_STATE_METADATA_APPEND_BATCH_MAX];
   size_t count;
+  uint64_t bytes, limit, next;
 
   batcher = (lc_pouch_state_metadata_append_batcher *)context;
   pthread_mutex_lock(&batcher->mutex);
@@ -14268,8 +15517,16 @@ static void *lc_pouch_state_metadata_append_worker(void *context) {
       return NULL;
     }
     count = 0U;
+    bytes = 0;
+    limit = batcher->pouch->storage.ops && batcher->pouch->storage.ops->metadata
+                ? batcher->pouch->storage.ops->metadata->batch_bytes
+                : 0;
     while (batcher->head != NULL &&
            count < LC_POUCH_STATE_METADATA_APPEND_BATCH_MAX) {
+      next = limit ? lc_pouch_state_metadata_request_bytes(batcher->head) : 0;
+      if (count && limit && (next > limit || bytes > limit - next))
+        break;
+      bytes = next > LC_U64_MAX - bytes ? LC_U64_MAX : bytes + next;
       requests[count] = batcher->head;
       batcher->head = batcher->head->next;
       requests[count]->next = NULL;
@@ -14841,6 +16098,9 @@ static int lc_pouch_state_update_metadata_from_current_locked(
                         NULL, "pouch");
   }
   memset(out, 0, sizeof(*out));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   query_index_guard_started = 0;
   rc = LC_OK;
   if (options->view_precondition != NULL) {
@@ -14918,7 +16178,8 @@ static int lc_pouch_state_update_metadata_from_current_locked(
       updated_at_unix, has_query_hidden, query_hidden,
       current->staged_delete_marker,
       options->has_retention ? options->retention : current->retention,
-      current->query_index_seq, error);
+      current->query_index_seq, current, options->maintenance_completion,
+      error);
   if (rc == LC_OK) {
     rc = lc_pouch_state_metadata_write_result_build(
         pouch, manifest, current, options, version, updated_at_unix,
@@ -14938,7 +16199,7 @@ static int lc_pouch_state_update_metadata_from_current_locked(
         version, current->bytes, current->cipher_bytes, current->descriptor,
         updated_at_unix, has_query_hidden, query_hidden,
         current->staged_delete_marker, 1, LC_POUCH_STATE_RECORD_STATE_META,
-        out->retention);
+        out->retention, current->lifetime);
   }
   if (rc != LC_OK) {
     lc_pouch_state_write_result_cleanup(&pouch->allocator, out);
@@ -14986,6 +16247,9 @@ static int lc_pouch_state_metadata_append_schedule_from_current_locked(
                         NULL, NULL, "pouch");
   }
   memset(out, 0, sizeof(*out));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   query_index_guard_started = 0;
   if (options->view_precondition != NULL) {
     lc_pouch_state_precondition_view_from_entry(current, &precondition_view);
@@ -15088,13 +16352,18 @@ int lc_pouch_state_update_metadata_locked(
                         "namespace, key, options, and out",
                         NULL, NULL, NULL);
   }
+  memset(out, 0, sizeof(*out));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   memset(&current, 0, sizeof(current));
   memset(&manifest, 0, sizeof(manifest));
   current_is_borrowed = 0;
   /* A shared-root key mutation retains root-wide durable authority, so only
    * the exclusive fast path may transfer metadata publication to its
    * namespace-local worker. */
-  use_metadata_batcher = lc_pouch_state_metadata_batching_allowed(pouch, ns);
+  use_metadata_batcher = !options->maintenance_completion &&
+                         lc_pouch_state_metadata_batching_allowed(pouch, ns);
   if (use_metadata_batcher &&
       lc_pouch_state_cache_borrow_exclusive_record(pouch, ns, key, &current)) {
     current_is_borrowed = 1;
@@ -15141,6 +16410,9 @@ int lc_pouch_state_update_metadata_prepared_locked(
                         NULL, NULL, "pouch");
   }
   memset(out, 0, sizeof(*out));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   memset(&current, 0, sizeof(current));
   memset(&manifest, 0, sizeof(manifest));
   memset(&view, 0, sizeof(view));
@@ -15252,6 +16524,9 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
                         NULL, NULL, NULL);
   }
   memset(out, 0, sizeof(*out));
+  rc = lc_pouch_state_key_check(key, error);
+  if (rc != LC_OK)
+    return rc;
   index_seq = 0UL;
   query_index_guard_started = 0;
   rc = lc_pouch_state_manifest_lookup_cached_for_mutation(
@@ -15303,7 +16578,7 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
   /* A successful acquire creates a lease-only metadata projection. Removing
    * that projection is a no-op: it must preserve the active lease and report
    * the same no-state result as lockd disk. */
-  if (!current.payload_span.present) {
+  if (!current.payload_span.present && !current.staged_delete_marker) {
     out->index_seq = manifest.state_max_version;
     out->version = current.version;
     out->updated_at_unix = current.updated_at_unix;
@@ -15342,7 +16617,8 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
       options != NULL && options->object_record
           ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
           : current.record_type,
-      options == NULL || !options->object_record, &index_seq, error);
+      options == NULL || !options->object_record, &index_seq, current.lifetime,
+      error);
   if (rc == LC_OK) {
     (void)lc_pouch_state_cache_apply_write(
         pouch, ns, &manifest, key, NULL, etag, NULL, NULL, NULL, 0U, version,
@@ -15350,7 +16626,7 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
         options != NULL && options->object_record
             ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
             : current.record_type,
-        0);
+        0, current.lifetime);
   }
   if (rc == LC_OK) {
     out->etag = etag;
@@ -15368,6 +16644,55 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
     lc_pouch_query_index_operation_cancel(pouch, ns, key,
                                           options->query_index_operation_id);
   }
+  return rc;
+}
+
+typedef struct lc_pouch_object_retirement {
+  lc_pouch *pouch;
+  const char *ns;
+  const lc_pouch_state_object_ref *objects;
+  size_t count;
+} lc_pouch_object_retirement;
+
+static int lc_pouch_state_retire_objects_locked(void *context,
+                                                lc_error *error) {
+  lc_pouch_object_retirement *work = context;
+  lc_pouch_state_write_options options = {0};
+  size_t i;
+  int rc = LC_OK;
+  options.object_record = 1;
+  options.has_expected_version = 1;
+  for (i = 0; rc == LC_OK && i < work->count; ++i) {
+    const lc_pouch_state_object_ref *object = &work->objects[i];
+    lc_pouch_state_read_result current = {0};
+    lc_pouch_state_write_result deleted = {0};
+    rc = lc_pouch_state_read_metadata_locked(work->pouch, work->ns, object->key,
+                                             &current, error);
+    if (rc == LC_OK && current.found && current.version == object->version &&
+        current.index_seq == object->index_seq) {
+      options.expected_version = object->version;
+      rc = lc_pouch_state_delete_locked(work->pouch, work->ns, object->key,
+                                        &options, &deleted, error);
+    }
+    lc_pouch_state_read_result_cleanup(&work->pouch->allocator, &current);
+    lc_pouch_state_write_result_cleanup(&work->pouch->allocator, &deleted);
+  }
+  return rc;
+}
+
+int lc_pouch_state_retire_objects(lc_pouch *pouch, const char *ns,
+                                  const lc_pouch_state_object_ref *objects,
+                                  size_t count, lc_error *error) {
+  lc_pouch_object_retirement work;
+  int rc;
+  work.pouch = pouch;
+  work.ns = ns;
+  work.objects = objects;
+  work.count = count;
+  rc = lc_pouch_state_with_namespace_durable_batch(
+      pouch, ns, lc_pouch_state_retire_objects_locked, &work, error);
+  if (rc == LC_OK)
+    lc_pouch_compaction_note_mutation(pouch, ns, 1);
   return rc;
 }
 
@@ -15470,6 +16795,7 @@ typedef struct lc_pouch_state_prepared_stage_context {
   lc_pouch_state_stage_prepare_fn prepare;
   void *prepare_context;
   lc_pouch_state_stage_body_prepare_fn body_prepare;
+  const lc_pouch_state_stage_lease *lease_update;
   lc_pouch_state_write_result *out;
 } lc_pouch_state_prepared_stage_context;
 
@@ -15484,7 +16810,10 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
   lc_pouch_state_read_result committed_body;
   lc_pouch_state_read_result staged_body;
   lc_pouch_state_entry staged_entry;
+  lc_pouch_state_entry parent_entry = {0};
   lc_pouch_namespace_manifest manifest;
+  lc_pouch_namespace_manifest parent_manifest = {0};
+  lc_pouch_state_lease_append lease_append = {0};
   lc_pouch_state_write_options staged_write_options;
   lc_pouch_state_metadata_view committed_view;
   lc_pouch_state_metadata_view staged_view;
@@ -15496,7 +16825,6 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
   lc_pouch_unix_seconds operation_expires_at_unix;
   int apply;
   int query_index_guard_started;
-  int staged_entry_transferred;
   int rc;
 
   stage = (lc_pouch_state_prepared_stage_context *)context;
@@ -15525,9 +16853,13 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
   operation_expires_at_unix = 0L;
   apply = 1;
   query_index_guard_started = 0;
-  staged_entry_transferred = 0;
-  rc = lc_pouch_state_read_metadata_locked(stage->pouch, stage->ns, stage->key,
-                                           &committed, error);
+  if (stage->lease_update)
+    rc = lc_pouch_state_manifest_lookup_cached_for_mutation(
+        stage->pouch, stage->ns, stage->key, &parent_manifest, &parent_entry,
+        NULL, error);
+  else
+    rc = lc_pouch_state_read_metadata_locked(stage->pouch, stage->ns,
+                                             stage->key, &committed, error);
   if (rc == LC_OK) {
     staged_key = lc_pouch_state_staged_key(&stage->pouch->allocator, stage->key,
                                            stage->txn_id);
@@ -15549,11 +16881,38 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
     lease_source = &lease;
   }
   if (rc == LC_OK) {
-    lc_pouch_state_metadata_view_from_read_result(&committed, &committed_view);
     lc_pouch_state_metadata_view_from_entry(&staged_entry, &staged_view);
-    lc_pouch_state_metadata_view_from_read_result(lease_source, &lease_view);
+    if (stage->lease_update) {
+      lc_pouch_state_metadata_view_from_entry(&parent_entry, &committed_view);
+      lease_view = committed_view;
+    } else {
+      lc_pouch_state_metadata_view_from_read_result(&committed,
+                                                    &committed_view);
+      lc_pouch_state_metadata_view_from_read_result(lease_source, &lease_view);
+    }
     rc = stage->prepare(&committed_view, &staged_view, &lease_view,
                         stage->prepare_context, stage->options, &apply, error);
+  }
+  if (rc == LC_OK && apply && stage->lease_update) {
+    lc_pouch_state_entry *entry = &lease_append.entry;
+    *entry = parent_entry;
+    entry->metadata = (unsigned char *)stage->lease_update->metadata;
+    entry->metadata_length = stage->lease_update->metadata_length;
+    entry->updated_at_unix = lc_pouch_maintenance_now_seconds();
+    entry->version = entry->payload_span.present ? entry->version : 0UL;
+    entry->has_record_ref = 0;
+    lease_append.expires_at = stage->lease_update->expires_at;
+    rc = lc_pouch_state_retention_publish(stage->pouch, stage->ns, stage->key,
+                                          entry->retention, &entry->retention,
+                                          error);
+    if (rc == LC_OK)
+      rc = lc_pouch_state_snapshot_encode(
+          &stage->pouch->allocator, entry, LC_POUCH_STATE_RECORD_STATE_META,
+          &entry->payload_span, 0, &lease_append.encoded, &lease_append.length,
+          error);
+    entry->object_link |=
+        entry->record_type == LC_POUCH_STATE_RECORD_OBJECT_PUT;
+    entry->record_type = LC_POUCH_STATE_RECORD_STATE_META;
   }
   if (rc == LC_OK && apply) {
     body = stage->body;
@@ -15577,7 +16936,6 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
     }
   }
   if (rc == LC_OK && apply) {
-    staged_entry_transferred = 1;
     if (stage->options->query_index_operation_active &&
         !stage->options->object_record) {
       operation_expires_at_unix =
@@ -15598,7 +16956,16 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
       staged_write_options.suppress_query_index = 1;
       rc = lc_pouch_state_write_resolved_locked(
           stage->pouch, stage->ns, staged_key, body, &staged_write_options,
-          &staged_entry, &manifest, manifest.borrowed, stage->out, error);
+          &staged_entry, &manifest, manifest.borrowed,
+          stage->lease_update ? &lease_append : NULL, stage->out, error);
+      if (rc == LC_OK && stage->lease_update) {
+        lc_pouch_namespace_logstore *cache =
+            lc_pouch_namespace_logstore_find(stage->pouch, stage->ns, 0, NULL);
+        if (cache && cache->initialized &&
+            lc_pouch_state_cache_apply_entry(
+                stage->pouch, cache, &lease_append.entry, 0, NULL) != LC_OK)
+          lc_pouch_state_cache_invalidate_namespace(stage->pouch, stage->ns);
+      }
     }
     if (rc == LC_OK) {
       stage->out->query_index_operation_guard_started =
@@ -15612,10 +16979,12 @@ static int lc_pouch_state_stage_write_prepared_locked(void *context,
   lc_pouch_state_read_result_cleanup(&stage->pouch->allocator, &lease);
   lc_pouch_state_read_result_cleanup(&stage->pouch->allocator, &staged_body);
   lc_pouch_state_read_result_cleanup(&stage->pouch->allocator, &committed_body);
-  if (!staged_entry_transferred) {
-    lc_pouch_state_entry_cleanup(&stage->pouch->allocator, &staged_entry);
-    lc_pouch_namespace_manifest_cleanup(&stage->pouch->allocator, &manifest);
-  }
+  lc_pouch_state_entry_cleanup(&stage->pouch->allocator, &staged_entry);
+  lc_pouch_namespace_manifest_cleanup(&stage->pouch->allocator, &manifest);
+  lc_free_with_allocator(&stage->pouch->allocator, lease_append.encoded);
+  lc_pouch_state_entry_cleanup(&stage->pouch->allocator, &parent_entry);
+  lc_pouch_namespace_manifest_cleanup(&stage->pouch->allocator,
+                                      &parent_manifest);
   lc_pouch_state_read_result_cleanup(&stage->pouch->allocator, &committed);
   if (rc != LC_OK && query_index_guard_started) {
     lc_pouch_query_index_operation_cancel(stage->pouch, stage->ns, stage->key,
@@ -15630,6 +16999,7 @@ int lc_pouch_state_stage_write_prepared(
     lc_pouch_state_write_options *options,
     lc_pouch_state_stage_prepare_fn prepare, void *prepare_context,
     lc_pouch_state_stage_body_prepare_fn body_prepare,
+    const lc_pouch_state_stage_lease *lease_update,
     lc_pouch_state_write_result *out, lc_error *error) {
   lc_pouch_state_prepared_stage_context context;
 
@@ -15638,7 +17008,11 @@ int lc_pouch_state_stage_write_prepared(
       lease_key == NULL || lease_key[0] == '\0' ||
       ((body == NULL && body_prepare == NULL) ||
        (body != NULL && body_prepare != NULL)) ||
-      options == NULL || prepare == NULL || out == NULL) {
+      options == NULL || prepare == NULL || out == NULL ||
+      (lease_update &&
+       (!pouch->storage.ops || strcmp(key, lease_key) != 0 ||
+        options->staged_delete_marker || options->maintenance_completion ||
+        options->maintenance_stream_bytes))) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch prepared stage requires pouch, namespace, key, "
                         "transaction, lease key, body callback, options, "
@@ -15656,6 +17030,7 @@ int lc_pouch_state_stage_write_prepared(
   context.prepare = prepare;
   context.prepare_context = prepare_context;
   context.body_prepare = body_prepare;
+  context.lease_update = lease_update;
   context.out = out;
   return lc_pouch_state_with_namespace_lock(
       pouch, ns, lc_pouch_state_stage_write_prepared_locked, &context, error);
@@ -15848,7 +17223,7 @@ static int lc_pouch_state_stage_metadata_prepared_locked(void *context,
         current->staged_delete_marker,
         stage->options->has_retention ? stage->options->retention
                                       : current->retention,
-        0UL, error);
+        0UL, &staged, 0, error);
     if (rc == LC_OK) {
       rc = lc_pouch_state_metadata_write_result_build(
           stage->pouch, &manifest, current, stage->options, logical_version,
@@ -15881,7 +17256,11 @@ static int lc_pouch_state_stage_metadata_prepared_locked(void *context,
           logical_version, current->bytes, current->cipher_bytes,
           staged_descriptor, updated_at_unix, has_query_hidden, query_hidden,
           current->staged_delete_marker, 1, LC_POUCH_STATE_RECORD_STATE_META,
-          stage->out->retention);
+          stage->out->retention,
+          current->payload_span.present
+              ? lc_pouch_state_body_lifetime(&staged,
+                                             manifest.state_max_version)
+              : staged.lifetime);
     }
   }
   if (rc != LC_OK) {
@@ -16052,18 +17431,17 @@ static int lc_pouch_state_promote_staged_locked(
                                        error);
   if (rc != LC_OK)
     goto cleanup;
-  if (staged.retention > 0) {
-    rc = lc_pouch_retention_hint_ensure(pouch, ns, error);
-    if (rc != LC_OK)
-      goto cleanup;
-  }
+  rc = lc_pouch_state_retention_publish(pouch, ns, key, staged.retention,
+                                        &staged.retention, error);
+  if (rc != LC_OK)
+    goto cleanup;
   decision_version = staged.version + 1UL;
   discard_version = decision_version + 1UL;
   rc = lc_pouch_state_append_staged_commit_batch(
-      pouch, ns, &manifest, key, staged_key, &staged, promoted_metadata,
-      promoted_metadata_length, version, decision_version, discard_version,
-      updated_at_unix, committed_record_type, &committed_descriptor,
-      &committed_index_seq, error);
+      pouch, ns, &manifest, key, staged_key, &staged, &committed,
+      promoted_metadata, promoted_metadata_length, version, decision_version,
+      discard_version, updated_at_unix, committed_record_type,
+      &committed_descriptor, &committed_index_seq, error);
   if (rc != LC_OK) {
     goto cleanup;
   }
@@ -16080,11 +17458,10 @@ static int lc_pouch_state_promote_staged_locked(
       : lc_pouch_state_record_type_is_object(staged.record_type)
           ? LC_POUCH_STATE_RECORD_OBJECT_PUT
           : LC_POUCH_STATE_RECORD_STATE_PUT,
-      staged.retention);
-  (void)lc_pouch_state_cache_apply_write(
-      pouch, ns, &manifest, staged_key, NULL, staged.etag, NULL, NULL, NULL, 0U,
-      discard_version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
-      LC_POUCH_STATE_RECORD_STATE_DELETE, 0);
+      staged.retention,
+      staged.payload_span.present
+          ? lc_pouch_state_body_lifetime(&committed, committed_index_seq)
+          : committed.lifetime);
   out->etag = lc_strdup_with_allocator(&pouch->allocator, staged.etag);
   if (out->etag == NULL) {
     rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
@@ -16277,18 +17654,17 @@ int lc_pouch_state_commit_staged_locked(lc_pouch *pouch, const char *ns,
                                        &staged.retention, error);
   if (rc != LC_OK)
     goto cleanup;
-  if (staged.retention > 0) {
-    rc = lc_pouch_retention_hint_ensure(pouch, ns, error);
-    if (rc != LC_OK)
-      goto cleanup;
-  }
+  rc = lc_pouch_state_retention_publish(pouch, ns, key, staged.retention,
+                                        &staged.retention, error);
+  if (rc != LC_OK)
+    goto cleanup;
   decision_version = staged.version + 1UL;
   discard_version = decision_version + 1UL;
   rc = lc_pouch_state_append_staged_commit_batch(
-      pouch, ns, &manifest, key, staged_key, &staged, promoted_metadata,
-      promoted_metadata_length, version, decision_version, discard_version,
-      updated_at_unix, committed_record_type, &committed_descriptor,
-      &committed_index_seq, error);
+      pouch, ns, &manifest, key, staged_key, &staged, &committed,
+      promoted_metadata, promoted_metadata_length, version, decision_version,
+      discard_version, updated_at_unix, committed_record_type,
+      &committed_descriptor, &committed_index_seq, error);
   if (rc != LC_OK) {
     goto cleanup;
   }
@@ -16305,11 +17681,10 @@ int lc_pouch_state_commit_staged_locked(lc_pouch *pouch, const char *ns,
       : lc_pouch_state_record_type_is_object(staged.record_type)
           ? LC_POUCH_STATE_RECORD_OBJECT_PUT
           : LC_POUCH_STATE_RECORD_STATE_PUT,
-      staged.retention);
-  (void)lc_pouch_state_cache_apply_write(
-      pouch, ns, &manifest, staged_key, NULL, staged.etag, NULL, NULL, NULL, 0U,
-      discard_version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
-      LC_POUCH_STATE_RECORD_STATE_DELETE, 0);
+      staged.retention,
+      staged.payload_span.present
+          ? lc_pouch_state_body_lifetime(&committed, committed_index_seq)
+          : committed.lifetime);
   out->etag = lc_strdup_with_allocator(&pouch->allocator, staged.etag);
   if (out->etag == NULL) {
     rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
@@ -16448,13 +17823,7 @@ int lc_pouch_state_discard_staged_locked(lc_pouch *pouch, const char *ns,
     } else {
       rc = lc_pouch_state_append_staged_discard_batch(
           pouch, ns, &manifest, staged_key, etag, decision_version,
-          tombstone_version, updated_at_unix, error);
-      if (rc == LC_OK) {
-        (void)lc_pouch_state_cache_apply_write(
-            pouch, ns, &manifest, staged_key, NULL, etag, NULL, NULL, NULL, 0U,
-            tombstone_version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
-            LC_POUCH_STATE_RECORD_STATE_DELETE, 0);
-      }
+          tombstone_version, updated_at_unix, staged.lifetime, error);
       if (rc == LC_OK && discarded != NULL) {
         *discarded = 1;
       }
@@ -16501,8 +17870,15 @@ int lc_pouch_state_discard_staged(lc_pouch *pouch, const char *ns,
   return rc;
 }
 
+typedef enum lc_pouch_state_read_mode {
+  LC_POUCH_STATE_READ_METADATA,
+  LC_POUCH_STATE_READ_BODY,
+  LC_POUCH_STATE_READ_STAGED
+} lc_pouch_state_read_mode;
+
 static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
-                                        const char *key, int include_body,
+                                        const char *key,
+                                        lc_pouch_state_read_mode mode,
                                         lc_pouch_state_read_result *out,
                                         lc_error *error) {
   lc_pouch_namespace_logstore *cache;
@@ -16510,7 +17886,7 @@ static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
   lc_pouch_state_entry current;
   lc_pouch_namespace_manifest manifest;
   lc_pouch_state_cache_guard cache_guard;
-  int rc;
+  int rc, open_body, include_body = mode != LC_POUCH_STATE_READ_METADATA;
 
   if (pouch == NULL || ns == NULL || ns[0] == '\0' || key == NULL ||
       key[0] == '\0' || out == NULL) {
@@ -16524,7 +17900,9 @@ static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
   /* Decision records are durable transaction state. Recover them before the
    * read mutex so a direct read observes the same committed view as scans and
    * mutations, without recursively acquiring the read coordination. */
-  rc = lc_pouch_ensure_namespace(pouch, ns, error);
+  rc = pouch->storage.coordinated_namespaces
+           ? LC_OK
+           : lc_pouch_ensure_namespace(pouch, ns, error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -16539,14 +17917,17 @@ static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
     lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
     goto cleanup_unlocked;
   }
-  if (include_body && !current.payload_span.present) {
+  open_body = include_body && current.payload_span.present;
+  if (include_body && !open_body &&
+      !(mode == LC_POUCH_STATE_READ_STAGED && current.staged_delete_marker)) {
     lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
     lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
     goto cleanup_unlocked;
   }
   cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
   record = cache != NULL ? lc_pouch_state_cache_record_find(cache, key) : NULL;
-  if (include_body && lc_pouch_single_writer_enabled(pouch) && cache != NULL &&
+  if (open_body && pouch->storage.ops == NULL &&
+      lc_pouch_single_writer_enabled(pouch) && cache != NULL &&
       record != NULL) {
     char *payload_span_path;
     char *crypto_context;
@@ -16613,7 +17994,7 @@ static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
     }
   } else {
     rc = lc_pouch_state_read_result_from_entry(pouch, ns, &manifest, &current,
-                                               include_body, out, error);
+                                               open_body, out, error);
   }
   lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
   lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
@@ -16727,7 +18108,8 @@ int lc_pouch_state_read_metadata_view_locked(
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
   if (single_writer && cache != NULL && cache->initialized &&
       cache->writer_mode_epoch == writer_mode_epoch &&
-      cache->namespace_path != NULL && cache->active_segment_leaf != NULL) {
+      (pouch->storage.ops != NULL ||
+       (cache->namespace_path != NULL && cache->active_segment_leaf != NULL))) {
     record = lc_pouch_state_cache_record_find(cache, key);
     if (record != NULL && record->found) {
       out->found = 1;
@@ -16762,7 +18144,15 @@ int lc_pouch_state_read_metadata_view_locked(
 
 int lc_pouch_state_read(lc_pouch *pouch, const char *ns, const char *key,
                         lc_pouch_state_read_result *out, lc_error *error) {
-  return lc_pouch_state_read_internal(pouch, ns, key, 1, out, error);
+  return lc_pouch_state_read_internal(pouch, ns, key, LC_POUCH_STATE_READ_BODY,
+                                      out, error);
+}
+
+int lc_pouch_state_read_staged(lc_pouch *pouch, const char *ns, const char *key,
+                               lc_pouch_state_read_result *out,
+                               lc_error *error) {
+  return lc_pouch_state_read_internal(pouch, ns, key,
+                                      LC_POUCH_STATE_READ_STAGED, out, error);
 }
 
 int lc_pouch_state_copy(lc_pouch *pouch, const char *ns, const char *key,
@@ -16867,7 +18257,8 @@ int lc_pouch_state_read_metadata(lc_pouch *pouch, const char *ns,
                                  const char *key,
                                  lc_pouch_state_read_result *out,
                                  lc_error *error) {
-  return lc_pouch_state_read_internal(pouch, ns, key, 0, out, error);
+  return lc_pouch_state_read_internal(pouch, ns, key,
+                                      LC_POUCH_STATE_READ_METADATA, out, error);
 }
 
 static int lc_pouch_state_read_many_internal(
@@ -16876,9 +18267,7 @@ static int lc_pouch_state_read_many_internal(
     int copy_cached_body, lc_error *error) {
   lc_pouch_namespace_manifest manifest;
   lc_pouch_namespace_logstore *cache;
-  lc_pouch_state_cache_record **record_index;
   lc_pouch_state_read_many_snapshot *snapshots;
-  size_t record_index_count;
   size_t index;
   size_t snapshot_count;
   lc_pouch_state_cache_guard cache_guard;
@@ -16893,8 +18282,6 @@ static int lc_pouch_state_read_many_internal(
   }
   snapshots = NULL;
   snapshot_count = 0U;
-  record_index = NULL;
-  record_index_count = 0U;
   if (key_count > 0U) {
     snapshots = (lc_pouch_state_read_many_snapshot *)lc_calloc_with_allocator(
         &pouch->allocator, key_count, sizeof(*snapshots));
@@ -16905,7 +18292,9 @@ static int lc_pouch_state_read_many_internal(
     }
   }
   memset(&cache_guard, 0, sizeof(cache_guard));
-  rc = lc_pouch_ensure_namespace(pouch, ns, error);
+  rc = pouch->storage.coordinated_namespaces
+           ? LC_OK
+           : lc_pouch_ensure_namespace(pouch, ns, error);
   if (rc != LC_OK) {
     lc_pouch_state_read_many_snapshots_cleanup(&pouch->allocator, snapshots,
                                                snapshot_count);
@@ -16918,10 +18307,6 @@ static int lc_pouch_state_read_many_internal(
     return rc;
   }
   rc = lc_pouch_state_manifest_view(pouch, ns, &manifest, &cache, error);
-  if (rc == LC_OK && key_count > 8U) {
-    rc = lc_pouch_state_cache_record_index_build(pouch, cache, &record_index,
-                                                 &record_index_count, error);
-  }
   for (index = 0U; rc == LC_OK && index < key_count; ++index) {
     lc_pouch_state_entry current;
     lc_pouch_state_cache_record *record;
@@ -16933,10 +18318,7 @@ static int lc_pouch_state_read_many_internal(
       break;
     }
     memset(&current, 0, sizeof(current));
-    record = record_index != NULL
-                 ? lc_pouch_state_cache_record_index_find(
-                       record_index, record_index_count, keys[index])
-                 : lc_pouch_state_cache_record_find(cache, keys[index]);
+    record = lc_pouch_state_cache_record_find(cache, keys[index]);
     rc = lc_pouch_state_entry_from_cache_record(pouch, record, &current, error);
     if (rc == LC_OK) {
       rc = lc_pouch_state_read_many_snapshot_from_entry(
@@ -16948,7 +18330,6 @@ static int lc_pouch_state_read_many_internal(
     }
     lc_pouch_state_entry_cleanup(&pouch->allocator, &current);
   }
-  lc_free_with_allocator(&pouch->allocator, record_index);
   lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
   lc_pouch_state_cache_guard_unlock(pouch, &cache_guard);
   if (rc == LC_OK) {
@@ -16956,6 +18337,17 @@ static int lc_pouch_state_read_many_internal(
       lc_pouch_state_read_result read_result;
 
       memset(&read_result, 0, sizeof(read_result));
+      if (snapshots[index].encoded != NULL) {
+        lc_source *encoded = snapshots[index].encoded;
+        snapshots[index].encoded = NULL;
+        rc = lc_pouch_crypto_source_from_source(
+            pouch->crypto, snapshots[index].crypto_context,
+            snapshots[index].binding_context, encoded,
+            snapshots[index].payload_span.payload_length,
+            snapshots[index].descriptor, &snapshots[index].body, error);
+        if (rc != LC_OK)
+          break;
+      }
       if (snapshots[index].found) {
         if (include_body) {
           read_result.body = snapshots[index].body;
@@ -16974,6 +18366,9 @@ static int lc_pouch_state_read_many_internal(
         read_result.retention = snapshots[index].retention;
         read_result.has_query_hidden = snapshots[index].has_query_hidden;
         read_result.query_hidden = snapshots[index].query_hidden;
+        read_result.has_body = snapshots[index].payload_span.present;
+        read_result.staged_delete_marker =
+            snapshots[index].staged_delete_marker;
         read_result.found = 1;
         snapshots[index].content_type = NULL;
         snapshots[index].etag = NULL;
@@ -17053,21 +18448,19 @@ void lc_pouch_state_scan_summaries_result_cleanup(
   memset(result, 0, sizeof(*result));
 }
 
-int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
-                                  const char *start_after, size_t limit,
-                                  lc_pouch_state_scan_summary_visit_fn visitor,
-                                  void *context,
-                                  lc_pouch_state_scan_summaries_result *out,
-                                  lc_error *error) {
+int lc_pouch_state_scan_summaries_prefix(
+    lc_pouch *pouch, const char *ns, const char *prefix,
+    const char *start_after, size_t limit, int keys_only,
+    lc_pouch_state_scan_summary_visit_fn visitor, void *context,
+    lc_pouch_state_scan_summaries_result *out, lc_error *error) {
   lc_pouch_namespace_manifest manifest;
   lc_pouch_namespace_logstore *cache;
-  lc_pouch_state_cache_record **record_index;
+  lc_pouch_state_cache_record *record;
   lc_pouch_state_scan_body_snapshot *snapshots;
-  size_t record_index_count;
   size_t snapshot_count;
   size_t snapshot_capacity;
   size_t index;
-  size_t next_index;
+  size_t prefix_length = prefix ? strlen(prefix) : 0U;
   lc_pouch_state_cache_guard cache_guard;
   int rc;
 
@@ -17082,8 +18475,6 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
   if (limit == 0U) {
     limit = 2048U;
   }
-  record_index = NULL;
-  record_index_count = 0U;
   snapshots = NULL;
   snapshot_count = 0U;
   snapshot_capacity = 0U;
@@ -17093,33 +18484,28 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
     return rc;
   }
   rc = lc_pouch_state_manifest_view(pouch, ns, &manifest, &cache, error);
+  record = NULL;
   if (rc == LC_OK) {
-    rc = lc_pouch_state_cache_record_index_build(pouch, cache, &record_index,
-                                                 &record_index_count, error);
+    if (prefix && (!start_after || strcmp(start_after, prefix) < 0))
+      record = lc_pouch_state_order_bound(cache, prefix, 0);
+    else
+      record = lc_pouch_state_order_bound(cache, start_after, 1);
   }
-  index = rc == LC_OK ? lc_pouch_state_cache_record_index_start_after(
-                            record_index, record_index_count, start_after)
-                      : 0U;
-  for (; rc == LC_OK && index < record_index_count && snapshot_count < limit;
-       ++index) {
-    lc_pouch_state_cache_record *record;
-
-    record = record_index[index];
-    if (record == NULL || !record->found) {
+  for (; rc == LC_OK && record && snapshot_count < limit;
+       record = lc_pouch_state_order_next(record)) {
+    if (prefix && strncmp(record->key, prefix, prefix_length))
+      break;
+    if (!record->found) {
       continue;
     }
     rc = lc_pouch_state_scan_body_snapshot_append(
-        pouch, &snapshots, &snapshot_count, &snapshot_capacity, &manifest,
-        record, error);
+        pouch, &snapshots, &snapshot_count, &snapshot_capacity, limit,
+        keys_only, cache, &manifest, record, error);
   }
   if (rc == LC_OK && snapshot_count > 0U) {
-    next_index = index;
-    while (next_index < record_index_count &&
-           (record_index[next_index] == NULL ||
-            !record_index[next_index]->found)) {
-      ++next_index;
-    }
-    if (next_index < record_index_count) {
+    while (record && !record->found)
+      record = lc_pouch_state_order_next(record);
+    if (record && (!prefix || !strncmp(record->key, prefix, prefix_length))) {
       out->truncated = 1;
       out->next_start_after = lc_strdup_with_allocator(
           &pouch->allocator, snapshots[snapshot_count - 1U].key);
@@ -17130,7 +18516,6 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
       }
     }
   }
-  lc_free_with_allocator(&pouch->allocator, record_index);
   lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
   lc_pouch_state_cache_guard_unlock(pouch, &cache_guard);
   for (index = 0U; rc == LC_OK && index < snapshot_count; ++index) {
@@ -17148,7 +18533,7 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
     entry.retention = snapshots[index].retention;
     entry.has_query_hidden = snapshots[index].has_query_hidden;
     entry.query_hidden = snapshots[index].query_hidden;
-    entry.opaque = &snapshots[index];
+    entry.opaque = keys_only ? NULL : &snapshots[index];
     rc = visitor(&entry, context, error);
     if (rc != LC_OK) {
       break;
@@ -17181,6 +18566,16 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
   return rc;
 }
 
+int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
+                                  const char *start_after, size_t limit,
+                                  lc_pouch_state_scan_summary_visit_fn visitor,
+                                  void *context,
+                                  lc_pouch_state_scan_summaries_result *out,
+                                  lc_error *error) {
+  return lc_pouch_state_scan_summaries_prefix(
+      pouch, ns, NULL, start_after, limit, 0, visitor, context, out, error);
+}
+
 static int lc_pouch_state_visit_internal(lc_pouch *pouch, const char *ns,
                                          const char *prefix,
                                          lc_pouch_state_visit_fn visitor,
@@ -17210,7 +18605,9 @@ static int lc_pouch_state_visit_internal(lc_pouch *pouch, const char *ns,
       return rc;
     }
   } else {
-    rc = lc_pouch_ensure_namespace(pouch, ns, error);
+    rc = pouch->storage.coordinated_namespaces
+             ? LC_OK
+             : lc_pouch_ensure_namespace(pouch, ns, error);
     if (rc != LC_OK) {
       return rc;
     }
@@ -17224,10 +18621,15 @@ static int lc_pouch_state_visit_internal(lc_pouch *pouch, const char *ns,
   snapshot_capacity = 0U;
   prefix_length = prefix != NULL ? strlen(prefix) : 0U;
   rc = lc_pouch_state_manifest_view(pouch, ns, &manifest, &cache, error);
-  for (record = rc == LC_OK ? cache->records : NULL; record != NULL;
-       record = record->next) {
-    if (!record->found ||
-        (prefix != NULL && strncmp(record->key, prefix, prefix_length) != 0)) {
+  for (record = rc == LC_OK
+                    ? (prefix ? lc_pouch_state_order_bound(cache, prefix, 0)
+                              : cache->records)
+                    : NULL;
+       record != NULL;
+       record = prefix ? lc_pouch_state_order_next(record) : record->next) {
+    if (prefix && strncmp(record->key, prefix, prefix_length))
+      break;
+    if (!record->found) {
       continue;
     }
     rc = lc_pouch_state_visit_snapshot_append(
@@ -17307,6 +18709,55 @@ int lc_pouch_state_visit_prefix(lc_pouch *pouch, const char *ns,
                                        error);
 }
 
+int lc_pouch_state_payload_keys_locked(lc_pouch *pouch, const char *ns,
+                                       const char *prefix, const char *after,
+                                       char **keys, size_t limit, size_t *count,
+                                       lc_error *error) {
+  lc_pouch_namespace_manifest manifest;
+  lc_pouch_namespace_logstore *cache;
+  lc_pouch_state_cache_record *record;
+  size_t length, found = 0, i;
+  int rc;
+  if (!pouch || !ns || !prefix || !*prefix || !keys || !count || !limit ||
+      limit > LC_POUCH_STATE_KEY_WINDOW ||
+      !lc_pouch_state_namespace_lock_is_held(pouch, ns))
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "payload key window requires namespace authority", NULL,
+                        NULL, "pouch");
+  *count = 0;
+  memset(keys, 0, limit * sizeof(*keys));
+  length = strlen(prefix);
+  rc = lc_pouch_state_manifest_view(pouch, ns, &manifest, &cache, error);
+  record =
+      rc == LC_OK
+          ? lc_pouch_state_order_bound(
+                cache, after && strcmp(after, prefix) >= 0 ? after : prefix,
+                after && strcmp(after, prefix) >= 0)
+          : NULL;
+  for (; rc == LC_OK && record && found < limit;
+       record = lc_pouch_state_order_next(record)) {
+    if (strncmp(record->key, prefix, length))
+      break;
+    if (!record->found || !record->payload_span.present)
+      continue;
+    keys[found] = lc_strdup_with_allocator(&pouch->allocator, record->key);
+    if (!keys[found])
+      rc = lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot copy payload key window", NULL, NULL, "pouch");
+    else
+      ++found;
+  }
+  lc_pouch_namespace_manifest_cleanup(&pouch->allocator, &manifest);
+  if (rc == LC_OK)
+    *count = found;
+  else
+    for (i = 0; i < found; ++i) {
+      lc_free_with_allocator(&pouch->allocator, keys[i]);
+      keys[i] = NULL;
+    }
+  return rc;
+}
+
 int lc_pouch_state_visible_count(lc_pouch *pouch, const char *ns, size_t *count,
                                  lc_error *error) {
   lc_pouch_namespace_manifest manifest;
@@ -17371,7 +18822,9 @@ int lc_pouch_state_visit_since(lc_pouch *pouch, const char *ns,
   snapshots = NULL;
   snapshot_count = 0U;
   snapshot_capacity = 0U;
-  rc = lc_pouch_ensure_namespace(pouch, ns, error);
+  rc = pouch->storage.coordinated_namespaces
+           ? LC_OK
+           : lc_pouch_ensure_namespace(pouch, ns, error);
   if (rc != LC_OK) {
     goto cleanup;
   }
@@ -17427,6 +18880,27 @@ cleanup:
   return rc;
 }
 
+static int lc_pouch_state_storage_sequences(lc_pouch *pouch, const char *ns,
+                                            lc_pouch_generation *index,
+                                            lc_pouch_generation *query,
+                                            lc_error *error) {
+  lc_pouch_state_cache_guard guard;
+  lc_pouch_namespace_logstore *cache;
+  int rc = lc_pouch_state_cache_guard_lock(pouch, ns, &guard, error);
+  if (rc != LC_OK)
+    return rc;
+  rc = lc_pouch_state_storage_prepare_query(pouch, ns, index ? NULL : query,
+                                            error);
+  if (rc == LC_OK && index) {
+    cache = lc_pouch_namespace_logstore_find(pouch, ns, 0, NULL);
+    *index = cache->max_version;
+    if (query)
+      *query = cache->max_query_index_seq;
+  }
+  lc_pouch_state_cache_guard_unlock(pouch, &guard);
+  return rc;
+}
+
 int lc_pouch_state_index_seq(lc_pouch *pouch, const char *ns,
                              lc_pouch_generation *out, lc_error *error) {
   lc_pouch_namespace_manifest manifest;
@@ -17448,6 +18922,8 @@ int lc_pouch_state_index_seq(lc_pouch *pouch, const char *ns,
                         NULL, NULL, NULL);
   }
   *out = 0UL;
+  if (pouch->storage.ops != NULL)
+    return lc_pouch_state_storage_sequences(pouch, ns, out, NULL, error);
   checkpoint = 0UL;
   checkpoint_query = 0UL;
   checkpoint_identity = 0U;
@@ -17538,6 +19014,8 @@ int lc_pouch_state_query_index_seq(lc_pouch *pouch, const char *ns,
                         NULL, NULL, "pouch");
   }
   *out = 0UL;
+  if (pouch->storage.ops != NULL)
+    return lc_pouch_state_storage_sequences(pouch, ns, NULL, out, error);
   memset(&cache_guard, 0, sizeof(cache_guard));
   single_writer = lc_pouch_single_writer_snapshot(pouch, &writer_mode_epoch);
   /* The exclusive owner updates this projection in the same mutation path
@@ -17722,7 +19200,8 @@ static int lc_pouch_collection_id_valid(const char *id) {
 
 struct lc_pouch_collection_writer {
   lc_pouch *pouch;
-  int fd;
+  lc_pouch_record_io output;
+  lc_sink storage_sink;
   int started;
   int finished;
   lc_pouch_unix_seconds retention;
@@ -17751,8 +19230,8 @@ void lc_pouch_collection_writer_close(lc_pouch_collection_writer *writer) {
   EVP_MD_CTX_free(writer->body.hash);
   lc_free_with_allocator(&pouch->allocator, writer->metadata);
   if (writer->started && !writer->record.published)
-    lc_pouch_state_append_fd_rollback(writer->fd, writer->record.record_offset,
-                                      1);
+    writer->output.ops->discard(writer->output.context,
+                                writer->record.record_offset);
   lc_free_with_allocator(&pouch->allocator, writer);
 }
 
@@ -17768,8 +19247,7 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
   size_t binding_length, meta_length = 0U;
   int rc = lc_pouch_now_unix(&now, error);
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(writer->fd, &record->record_offset,
-                               "failed to seek collection segment tail", error);
+    rc = lc_pouch_record_io_tail(writer->output, &record->record_offset, error);
   memset(&span, 0, sizeof(span));
   span.present = 1;
   span.container_leaf = (char *)container_leaf;
@@ -17788,6 +19266,9 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
         0, 0, 0, writer->retention != 0, &writer->metadata, &meta_length,
         error);
+  if (rc == LC_OK)
+    meta_length =
+        lc_pouch_state_remove_lifetime(writer->metadata, meta_length, 0);
   if (rc == LC_OK &&
       record->record_offset > (uint64_t)LC_I64_MAX -
                                   LC_POUCH_STATE_RECORD_HEADER_BYTES -
@@ -17801,16 +19282,25 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
                              LC_POUCH_STATE_RECORD_HEADER_BYTES +
                              strlen(record->append_id) + meta_length;
     writer->started = 1;
-    rc = lc_pouch_state_record_write_prefix(
-        writer->fd, LC_POUCH_STATE_RECORD_STATE_PUT, record->append_id,
+    rc = lc_pouch_record_write_prefix(
+        writer->output, LC_POUCH_STATE_RECORD_STATE_PUT, record->append_id,
         strlen(record->append_id), writer->metadata, meta_length, 0, 0,
         LC_POUCH_RECORD_FLAG_PENDING, error);
   }
   return rc;
 }
 
+static int lc_pouch_collection_storage_write(lc_sink *self, const void *bytes,
+                                             size_t count, lc_error *error) {
+  lc_pouch_collection_writer *writer = self->impl;
+  struct iovec part;
+  part.iov_base = (void *)bytes;
+  part.iov_len = count;
+  return lc_pouch_record_io_append(writer->output, &part, 1, error) == LC_OK;
+}
+
 static int lc_pouch_collection_writer_open_output(
-    lc_pouch *pouch, int fd, const char *container_leaf,
+    lc_pouch *pouch, lc_pouch_record_io output, const char *container_leaf,
     const char *collection_id, const char *append_id, uint64_t position,
     uint64_t generation, lc_pouch_unix_seconds retention,
     int has_collection_retention, lc_pouch_unix_seconds collection_retention,
@@ -17822,11 +19312,14 @@ static int lc_pouch_collection_writer_open_output(
   int n, rc;
   if (out != NULL)
     *out = NULL;
-  if (pouch == NULL || out == NULL || fd < -1 ||
+  if (pouch == NULL || out == NULL ||
       !lc_pouch_collection_id_valid(append_id) ||
       !lc_xid_is_valid(collection_id) || retention == LC_I64_MIN ||
       (has_collection_retention && collection_retention == LC_I64_MIN) ||
-      (fd >= 0 && !lc_pouch_state_payload_container_is_valid(container_leaf)))
+      (output.ops &&
+       (!output.ops->append || !output.ops->patch || !output.ops->tail ||
+        !output.ops->discard ||
+        !lc_pouch_state_payload_container_is_valid(container_leaf))))
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "collection writer arguments are invalid", NULL, NULL,
                         "pouch");
@@ -17836,7 +19329,9 @@ static int lc_pouch_collection_writer_open_output(
                         "failed to allocate collection record writer", NULL,
                         NULL, "pouch");
   writer->pouch = pouch;
-  writer->fd = fd;
+  writer->output = output;
+  writer->storage_sink.write = lc_pouch_collection_storage_write;
+  writer->storage_sink.impl = writer;
   writer->retention = retention;
   writer->parent = collection_retention;
   strcpy(writer->collection_id, collection_id);
@@ -17874,15 +19369,16 @@ static int lc_pouch_collection_writer_open_output(
     rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                       "failed to initialize collection payload hash", NULL,
                       NULL, "pouch");
-  if (rc == LC_OK && fd >= 0)
-    rc = lc_pouch_crypto_writer_open(pouch->crypto, record->context, fd, 1,
-                                     &writer->codec, error);
+  if (rc == LC_OK && output.ops)
+    rc = lc_pouch_crypto_writer_open_sink(pouch->crypto, record->context,
+                                          &writer->storage_sink, &writer->codec,
+                                          error);
   writer->body.encoded =
       destination ? destination : lc_pouch_crypto_writer_sink(writer->codec);
   if (rc == LC_OK)
     rc = lc_collection_json_writer_open(
         &writer->body.hash_sink, &pouch->allocator, &writer->json, error);
-  if (rc == LC_OK && fd >= 0)
+  if (rc == LC_OK && output.ops)
     rc = lc_pouch_collection_writer_start(writer, container_leaf, error);
   if (rc != LC_OK)
     lc_pouch_collection_writer_close(writer);
@@ -17892,15 +19388,15 @@ static int lc_pouch_collection_writer_open_output(
 }
 
 int lc_pouch_collection_writer_open(
-    lc_pouch *pouch, int fd, const char *container_leaf,
+    lc_pouch *pouch, lc_pouch_record_io output, const char *container_leaf,
     const char *collection_id, const char *append_id, uint64_t position,
     uint64_t generation, lc_pouch_unix_seconds retention,
     int has_collection_retention, lc_pouch_unix_seconds collection_retention,
     lc_pouch_collection_writer **out, lc_error *error) {
   return lc_pouch_collection_writer_open_output(
-      pouch, fd, container_leaf, collection_id, append_id, position, generation,
-      retention, has_collection_retention, collection_retention, NULL, NULL,
-      out, error);
+      pouch, output, container_leaf, collection_id, append_id, position,
+      generation, retention, has_collection_retention, collection_retention,
+      NULL, NULL, out, error);
 }
 
 int lc_pouch_collection_writer_open_sink(
@@ -17909,9 +19405,9 @@ int lc_pouch_collection_writer_open_sink(
     int has_collection_retention, lc_pouch_unix_seconds collection_retention,
     lc_pouch_collection_writer **out, lc_error *error) {
   return lc_pouch_collection_writer_open_output(
-      pouch, -1, NULL, collection_id, append_id, 0, 0, retention,
-      has_collection_retention, collection_retention, destination, context, out,
-      error);
+      pouch, lc_pouch_record_file_io(-1), NULL, collection_id, append_id, 0, 0,
+      retention, has_collection_retention, collection_retention, destination,
+      context, out, error);
 }
 
 int lc_pouch_collection_writer_storage(lc_pouch_collection_writer *writer,
@@ -18000,7 +19496,7 @@ int lc_pouch_collection_writer_publish(lc_pouch_collection_writer *writer,
   size_t binding_length, meta_length;
   int n, rc;
   if (writer == NULL || out == NULL || !writer->finished || !writer->started ||
-      writer->fd < 0 || writer->record.etag[0] == '\0' ||
+      !writer->output.ops || writer->record.etag[0] == '\0' ||
       writer->record.published || position == 0U || generation == 0U ||
       !lc_pouch_state_payload_container_is_valid(container_leaf))
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -18058,49 +19554,51 @@ int lc_pouch_collection_writer_publish(lc_pouch_collection_writer *writer,
         record->descriptor[0] != '\0' ? record->descriptor : NULL, &span,
         record->context, binding, binding_length,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
-        0, 0, 0, record->retention, writer->metadata, record->metadata_length,
-        &meta, &meta_length, error);
+        0, 0, 0, record->retention, writer->metadata,
+        record->metadata_length + 8U, &meta, &meta_length, error);
+  if (rc == LC_OK)
+    rc =
+        lc_pouch_state_meta_set_index_seq(meta, meta_length, generation, error);
+  if (rc == LC_OK)
+    meta_length = lc_pouch_state_remove_lifetime(meta, meta_length, 0);
   if (rc == LC_OK && meta_length != record->metadata_length)
     rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                       "collection state metadata reservation changed size",
                       NULL, "collection_corrupt", "pouch");
   if (rc == LC_OK) {
-    rc =
-        lc_pouch_state_meta_set_index_seq(meta, meta_length, generation, error);
-    if (rc == LC_OK)
-      rc = lc_pouch_state_record_finalize(
-          writer->fd, record->record_offset,
-          record->kind ? record->kind : LC_POUCH_STATE_RECORD_STATE_PUT,
-          record->append_id, strlen(record->append_id), meta, meta_length,
-          record->stream_extents ? 0 : record->stored_bytes,
-          record->stream_extents ? 0 : record->stored_crc, error);
+    rc = lc_pouch_record_finalize(
+        writer->output, record->record_offset,
+        record->kind ? record->kind : LC_POUCH_STATE_RECORD_STATE_PUT,
+        record->append_id, strlen(record->append_id), meta, meta_length,
+        record->stream_extents ? 0 : record->stored_bytes,
+        record->stream_extents ? 0 : record->stored_crc, error);
     record->published = rc == LC_OK;
   }
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(writer->fd, &record->next_offset,
-                               "failed to restore collection append offset",
-                               error);
+    rc = lc_pouch_record_io_tail(writer->output, &record->next_offset, error);
   *out = *record;
   lc_free_with_allocator(&writer->pouch->allocator, descriptor);
   return rc;
 }
 
 int lc_pouch_collection_writer_attach(lc_pouch_collection_writer *writer,
-                                      int fd, const char *leaf,
-                                      lc_error *error) {
-  if (!writer || writer->started || writer->fd >= 0 || fd < 0)
+                                      lc_pouch_record_io output,
+                                      const char *leaf, lc_error *error) {
+  if (!writer || writer->started || writer->output.ops || !output.ops ||
+      !output.ops->append || !output.ops->patch || !output.ops->tail ||
+      !output.ops->discard || !lc_pouch_state_payload_container_is_valid(leaf))
     return lc_error_set(error, LC_ERR_INVALID, 0,
                         "collection writer cannot attach canonical output",
                         NULL, NULL, "pouch");
-  writer->fd = fd;
+  writer->output = output;
   return lc_pouch_collection_writer_start(writer, leaf, error);
 }
 
 int lc_pouch_collection_writer_publish_stream(
-    lc_pouch_collection_writer *writer, int fd, const char *leaf,
-    uint64_t segment, uint64_t offset, uint64_t extents, uint64_t root_bytes,
-    unsigned int height, uint64_t position, uint64_t generation,
-    lc_pouch_collection_record *out, lc_error *error) {
+    lc_pouch_collection_writer *writer, lc_pouch_record_io output,
+    const char *leaf, uint64_t segment, uint64_t offset, uint64_t extents,
+    uint64_t root_bytes, unsigned int height, uint64_t position,
+    uint64_t generation, lc_pouch_collection_record *out, lc_error *error) {
   int rc;
   if (!writer || !writer->finished || writer->started || !extents || !segment ||
       !root_bytes || height >= LC_COLLECTION_CHUNK_LEVELS)
@@ -18114,8 +19612,7 @@ int lc_pouch_collection_writer_publish_stream(
   writer->record.stream_height = height;
   writer->record.kind = LC_POUCH_COLLECTION_STREAM;
   writer->record.stored_crc = 0;
-  writer->fd = fd;
-  rc = lc_pouch_collection_writer_start(writer, leaf, error);
+  rc = lc_pouch_collection_writer_attach(writer, output, leaf, error);
   if (rc == LC_OK)
     rc = lc_pouch_collection_writer_publish(writer, leaf, position, generation,
                                             out, error);
@@ -18160,7 +19657,7 @@ int lc_pouch_collection_writer_consume(lc_pouch_collection_writer *writer,
 }
 
 int lc_pouch_collection_record_append(
-    lc_pouch *pouch, int fd, const char *container_leaf,
+    lc_pouch *pouch, lc_pouch_record_io output, const char *container_leaf,
     const char *collection_id, const char *append_id, uint64_t position,
     uint64_t generation, lc_pouch_unix_seconds retention,
     int has_collection_retention, lc_pouch_unix_seconds collection_retention,
@@ -18170,14 +19667,14 @@ int lc_pouch_collection_record_append(
   if (out != NULL)
     memset(out, 0, sizeof(*out));
   if (pouch == NULL || source == NULL || source->read == NULL || out == NULL ||
-      fd < 0 || position == 0U || generation == 0U)
+      !output.ops || position == 0U || generation == 0U)
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "collection state append arguments are invalid", NULL,
                         NULL, "pouch");
-  rc = lc_pouch_collection_writer_open(pouch, fd, container_leaf, collection_id,
-                                       append_id, position, generation,
-                                       retention, has_collection_retention,
-                                       collection_retention, &writer, error);
+  rc = lc_pouch_collection_writer_open(
+      pouch, output, container_leaf, collection_id, append_id, position,
+      generation, retention, has_collection_retention, collection_retention,
+      &writer, error);
   if (rc == LC_OK)
     rc = lc_pouch_collection_writer_consume(writer, pouch, source, out, error);
   if (rc == LC_OK)
@@ -18188,7 +19685,7 @@ int lc_pouch_collection_record_append(
 }
 
 int lc_pouch_collection_record_metadata(
-    lc_pouch *pouch, int fd, const char *container_leaf,
+    lc_pouch *pouch, lc_pouch_record_io output, const char *container_leaf,
     const lc_pouch_collection_record *current, uint64_t previous_segment,
     uint64_t generation, lc_pouch_unix_seconds retention,
     lc_pouch_collection_record *out, lc_error *error) {
@@ -18200,7 +19697,7 @@ int lc_pouch_collection_record_metadata(
   size_t length;
   size_t binding_length;
   int rc, started;
-  if (pouch == NULL || fd < 0 || current == NULL || out == NULL ||
+  if (pouch == NULL || !output.ops || current == NULL || out == NULL ||
       current == out || !current->published || current->deleted ||
       current->position == 0U || previous_segment == 0U ||
       generation <= current->generation || retention == LC_I64_MIN ||
@@ -18243,35 +19740,35 @@ int lc_pouch_collection_record_metadata(
   if (rc == LC_OK)
     rc = lc_pouch_state_meta_set_index_seq(meta, length, generation, error);
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(
-        fd, &start, "failed to seek collection metadata tail", error);
+    length = lc_pouch_state_remove_lifetime(meta, length, 0);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_tail(output, &start, error);
   if (rc == LC_OK) {
     out->record_offset = start;
     out->metadata_length = length;
     out->updated_at_unix = now;
     started = 1;
-    rc = lc_pouch_state_record_write_prefix(
-        fd, LC_POUCH_STATE_RECORD_STATE_META, current->append_id,
+    rc = lc_pouch_record_write_prefix(
+        output, LC_POUCH_STATE_RECORD_STATE_META, current->append_id,
         strlen(current->append_id), meta, length, 0U, 0U,
         LC_POUCH_RECORD_FLAG_PENDING, error);
   }
   if (rc == LC_OK) {
-    rc = lc_pouch_state_record_finalize(
-        fd, start, LC_POUCH_STATE_RECORD_STATE_META, current->append_id,
+    rc = lc_pouch_record_finalize(
+        output, start, LC_POUCH_STATE_RECORD_STATE_META, current->append_id,
         strlen(current->append_id), meta, length, 0U, 0U, error);
     out->published = rc == LC_OK;
   }
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(fd, &out->next_offset,
-                               "failed to restore collection metadata offset",
-                               error);
+    rc = lc_pouch_record_io_tail(output, &out->next_offset, error);
   if (rc != LC_OK && started && !out->published)
-    lc_pouch_state_append_fd_rollback(fd, start, 1);
+    output.ops->discard(output.context, start);
   lc_free_with_allocator(&pouch->allocator, meta);
   return rc;
 }
 
-int lc_pouch_collection_record_delete(lc_pouch *pouch, int fd,
+int lc_pouch_collection_record_delete(lc_pouch *pouch,
+                                      lc_pouch_record_io output,
                                       const lc_pouch_collection_record *current,
                                       uint64_t generation,
                                       lc_pouch_collection_record *out,
@@ -18285,7 +19782,7 @@ int lc_pouch_collection_record_delete(lc_pouch *pouch, int fd,
   size_t binding_length;
   int rc;
   int started;
-  if (pouch == NULL || fd < 0 || current == NULL || out == NULL ||
+  if (pouch == NULL || !output.ops || current == NULL || out == NULL ||
       !current->published || current->position == 0U ||
       !lc_pouch_collection_id_valid(current->append_id)) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -18322,8 +19819,7 @@ int lc_pouch_collection_record_delete(lc_pouch *pouch, int fd,
   start = 0U;
   rc = lc_pouch_now_unix(&now, error);
   if (rc == LC_OK) {
-    rc = lc_pouch_state_fd_end(
-        fd, &start, "failed to seek collection deletion tail", error);
+    rc = lc_pouch_record_io_tail(output, &start, error);
   }
   if (rc == LC_OK) {
     rc = lc_pouch_state_encode_delete_meta(&pouch->allocator, current->position,
@@ -18351,62 +19847,51 @@ int lc_pouch_collection_record_delete(lc_pouch *pouch, int fd,
         lc_pouch_state_put64(meta + trailer + 20U,
                              (uint64_t)current->collection_retention);
       length += binding_length;
-      out->metadata_length = length;
       rc = lc_pouch_state_meta_set_index_seq(meta, length, generation, error);
     }
   }
   if (rc == LC_OK) {
+    length = lc_pouch_state_remove_lifetime(meta, length, 0);
+    out->metadata_length = length;
     out->record_offset = start;
     out->updated_at_unix = now;
     started = 1;
-    rc = lc_pouch_state_record_write_prefix(
-        fd, LC_POUCH_STATE_RECORD_STATE_DELETE, current->append_id,
+    rc = lc_pouch_record_write_prefix(
+        output, LC_POUCH_STATE_RECORD_STATE_DELETE, current->append_id,
         strlen(current->append_id), meta, length, 0U, 0U,
         LC_POUCH_RECORD_FLAG_PENDING, error);
   }
   if (rc == LC_OK) {
-    rc = lc_pouch_state_record_finalize(
-        fd, start, LC_POUCH_STATE_RECORD_STATE_DELETE, current->append_id,
+    rc = lc_pouch_record_finalize(
+        output, start, LC_POUCH_STATE_RECORD_STATE_DELETE, current->append_id,
         strlen(current->append_id), meta, length, 0U, 0U, error);
     out->published = rc == LC_OK;
   }
   if (rc == LC_OK) {
-    rc = lc_pouch_state_fd_end(fd, &out->next_offset,
-                               "failed to restore collection deletion offset",
-                               error);
+    rc = lc_pouch_record_io_tail(output, &out->next_offset, error);
   }
   if (rc != LC_OK && started && !out->published) {
-    lc_pouch_state_append_fd_rollback(fd, start, 1);
+    output.ops->discard(output.context, start);
   }
   lc_free_with_allocator(&pouch->allocator, meta);
   return rc;
 }
 
+static int lc_pouch_collection_record_read_bytes(lc_pouch_record_io input,
+                                                 uint64_t offset, void *bytes,
+                                                 size_t length,
+                                                 lc_error *error) {
+  struct iovec part;
+  part.iov_base = bytes;
+  part.iov_len = length;
+  return lc_pouch_record_io_read(input, offset, &part, 1, error);
+}
+
 static int lc_pouch_collection_record_pread(int fd, uint64_t offset,
                                             unsigned char *bytes, size_t length,
                                             lc_error *error) {
-  size_t done;
-  ssize_t got;
-  if (offset > (uint64_t)LC_I64_MAX || length > (uint64_t)LC_I64_MAX - offset) {
-    return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "collection record offset exceeds file range", NULL,
-                        "collection_corrupt", "pouch");
-  }
-  done = 0U;
-  while (done < length) {
-    got = pread(fd, bytes + done, length - done, (off_t)(offset + done));
-    if (got < 0 && errno == EINTR) {
-      continue;
-    }
-    if (got <= 0) {
-      return lc_error_set(error, got == 0 ? LC_ERR_PROTOCOL : LC_ERR_TRANSPORT,
-                          0L, "failed to read collection state bytes",
-                          got < 0 ? strerror(errno) : NULL,
-                          got == 0 ? "collection_corrupt" : NULL, "pouch");
-    }
-    done += (size_t)got;
-  }
-  return LC_OK;
+  return lc_pouch_collection_record_read_bytes(lc_pouch_record_file_io(fd),
+                                               offset, bytes, length, error);
 }
 
 static int lc_pouch_collection_record_text(char *out, size_t capacity,
@@ -18420,50 +19905,24 @@ static int lc_pouch_collection_record_text(char *out, size_t capacity,
   return 1;
 }
 
-static int lc_pouch_collection_read_pair(int fd, uint64_t offset,
-                                         void *metadata, size_t metadata_size,
-                                         void *body, size_t body_size,
-                                         lc_error *error) {
+static int lc_pouch_collection_read_pair(lc_pouch_record_io input,
+                                         uint64_t offset, void *metadata,
+                                         size_t metadata_size, void *body,
+                                         size_t body_size, lc_error *error) {
   struct iovec parts[2];
-  size_t used;
-  ssize_t n;
-  int first = 0;
   parts[0].iov_base = metadata;
   parts[0].iov_len = metadata_size;
   parts[1].iov_base = body;
   parts[1].iov_len = body_size;
-  while (first < 2) {
-    if (!parts[first].iov_len) {
-      ++first;
-      continue;
-    }
-    n = preadv(fd, parts + first, 2 - first, (off_t)offset);
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return lc_error_set(error, n ? LC_ERR_TRANSPORT : LC_ERR_PROTOCOL, 0L,
-                          "failed to read collection record prefix", NULL,
-                          "collection_corrupt", "pouch");
-    offset += (size_t)n;
-    used = (size_t)n;
-    while (first < 2 && used >= parts[first].iov_len) {
-      used -= parts[first].iov_len;
-      ++first;
-    }
-    if (first < 2) {
-      parts[first].iov_base = (unsigned char *)parts[first].iov_base + used;
-      parts[first].iov_len -= used;
-    }
-  }
-  return LC_OK;
+  return lc_pouch_record_io_read(input, offset, parts, 2, error);
 }
 
 static int lc_pouch_collection_record_read_internal(
-    int fd, uint64_t offset, uint64_t file_end, const char *container_leaf,
-    lc_pouch_collection_record *out, void *body_prefix, size_t capacity,
-    size_t *body_size, lc_error *error) {
+    lc_pouch_record_io input, uint64_t offset, uint64_t file_end,
+    const char *container_leaf, lc_pouch_collection_record *out,
+    void *body_prefix, size_t capacity, size_t *body_size, lc_error *error) {
   unsigned char prefix[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES];
+  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES + 8U];
   const unsigned char *meta;
   const unsigned char *cursor;
   lc_pouch_record_header header;
@@ -18474,13 +19933,14 @@ static int lc_pouch_collection_record_read_internal(
   size_t context_length;
   size_t used;
   size_t binding_length;
+  size_t raw_meta_length, meta_length;
   size_t i;
   size_t prefetched = 0;
   uint64_t metadata_end;
   int rc;
   if (body_size)
     *body_size = 0;
-  if (fd < 0 || out == NULL ||
+  if (!input.ops || !input.ops->read || out == NULL ||
       !lc_pouch_state_payload_container_is_valid(container_leaf)) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "collection record read arguments are invalid", NULL,
@@ -18490,8 +19950,8 @@ static int lc_pouch_collection_record_read_internal(
   if (offset > file_end || file_end - offset < sizeof(prefix)) {
     goto corrupt;
   }
-  rc = lc_pouch_collection_record_pread(fd, offset, prefix, sizeof(prefix),
-                                        error);
+  rc = lc_pouch_collection_record_read_bytes(input, offset, prefix,
+                                             sizeof(prefix), error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -18538,8 +19998,8 @@ static int lc_pouch_collection_record_read_internal(
           header.payload_len > LC_COLLECTION_CHUNK_PAGE ||
           header.payload_len % LC_COLLECTION_CHUNK_TUPLE)
         goto corrupt;
-      rc = lc_pouch_collection_record_pread(fd, offset + sizeof(prefix), bytes,
-                                            8, error);
+      rc = lc_pouch_collection_record_read_bytes(input, offset + sizeof(prefix),
+                                                 bytes, 8, error);
       if (rc != LC_OK)
         return rc;
       if (lc_pouch_state_get64(bytes) >= LC_COLLECTION_CHUNK_LEVELS - 1)
@@ -18553,7 +20013,7 @@ static int lc_pouch_collection_record_read_internal(
     return LC_OK;
   }
   if (header.flags != 0U || header.key_len == 0U || header.key_len > 128U ||
-      header.meta_len < 18U + LC_POUCH_STATE_INDEX_TRAILER_BYTES ||
+      header.meta_len < 18U + LC_POUCH_LEGACY_INDEX_TRAILER_BYTES ||
       header.meta_len > LC_POUCH_COLLECTION_META_BYTES ||
       (header.type != LC_POUCH_STATE_RECORD_STATE_PUT &&
        header.type != LC_POUCH_STATE_RECORD_STATE_META &&
@@ -18576,16 +20036,24 @@ static int lc_pouch_collection_record_read_internal(
         header.payload_len < capacity ? (size_t)header.payload_len : capacity;
   }
   if (prefetched)
-    rc = lc_pouch_collection_read_pair(fd, offset + sizeof(prefix), bytes,
+    rc = lc_pouch_collection_read_pair(input, offset + sizeof(prefix), bytes,
                                        header.key_len + header.meta_len,
                                        body_prefix, prefetched, error);
   else
-    rc = lc_pouch_collection_record_pread(fd, offset + sizeof(prefix), bytes,
-                                          header.key_len + header.meta_len,
-                                          error);
+    rc = lc_pouch_collection_record_read_bytes(
+        input, offset + sizeof(prefix), bytes, header.key_len + header.meta_len,
+        error);
   if (rc != LC_OK) {
     return rc;
   }
+  raw_meta_length = header.meta_len;
+  meta_length = raw_meta_length;
+  rc = lc_pouch_state_expand_legacy_trailer(bytes + header.key_len,
+                                            LC_POUCH_COLLECTION_META_BYTES + 8U,
+                                            &meta_length, error);
+  if (rc != LC_OK)
+    return rc;
+  header.meta_len = (unsigned long)meta_length;
   if (!lc_pouch_collection_record_text(out->append_id, sizeof(out->append_id),
                                        bytes, header.key_len) ||
       !lc_pouch_collection_id_valid(out->append_id)) {
@@ -18596,7 +20064,7 @@ static int lc_pouch_collection_record_read_internal(
   out->updated_at_unix =
       lc_pouch_state_decode_unix_seconds(lc_pouch_state_get64(meta + 8U));
   out->kind = header.type;
-  out->metadata_length = header.meta_len;
+  out->metadata_length = raw_meta_length;
   out->record_offset = offset;
   out->next_offset = metadata_end + header.payload_len;
   rc = lc_pouch_state_meta_index_seq(meta, header.meta_len, &out->generation,
@@ -18812,22 +20280,24 @@ corrupt:
                       "collection_corrupt", "pouch");
 }
 
-int lc_pouch_collection_record_read(int fd, uint64_t offset, uint64_t file_end,
+int lc_pouch_collection_record_read(lc_pouch_record_io input, uint64_t offset,
+                                    uint64_t file_end,
                                     const char *container_leaf,
                                     lc_pouch_collection_record *out,
                                     lc_error *error) {
   return lc_pouch_collection_record_read_internal(
-      fd, offset, file_end, container_leaf, out, NULL, 0, NULL, error);
+      input, offset, file_end, container_leaf, out, NULL, 0, NULL, error);
 }
 
-int lc_pouch_collection_record_read_prefix(int fd, uint64_t offset,
-                                           uint64_t file_end,
+int lc_pouch_collection_record_read_prefix(lc_pouch_record_io input,
+                                           uint64_t offset, uint64_t file_end,
                                            const char *container_leaf,
                                            lc_pouch_collection_record *out,
                                            void *prefix, size_t capacity,
                                            size_t *size, lc_error *error) {
-  return lc_pouch_collection_record_read_internal(
-      fd, offset, file_end, container_leaf, out, prefix, capacity, size, error);
+  return lc_pouch_collection_record_read_internal(input, offset, file_end,
+                                                  container_leaf, out, prefix,
+                                                  capacity, size, error);
 }
 
 int lc_pouch_collection_record_check_body(
@@ -18857,14 +20327,15 @@ int lc_pouch_collection_record_check_body(
 }
 
 int lc_pouch_collection_record_copy_source(
-    lc_pouch *pouch, int source_fd, int payload_fd,
+    lc_pouch *pouch, lc_pouch_record_io input, lc_pouch_record_io payload,
     const lc_pouch_collection_record *relocated_stream, const char *source_leaf,
-    const lc_pouch_collection_record *current, int destination_fd,
+    const lc_pouch_collection_record *current, lc_pouch_record_io output,
     const char *destination_leaf, unsigned char *buffer, size_t capacity,
     lc_pouch_collection_record *out, lc_error *error) {
   lc_pouch_collection_record source;
   lc_pouch_collection_record body;
-  struct stat body_stat;
+  uint64_t body_end;
+  struct iovec part;
   unsigned char meta[LC_POUCH_COLLECTION_META_BYTES];
   uint64_t start;
   uint64_t metadata_offset;
@@ -18878,18 +20349,21 @@ int lc_pouch_collection_record_copy_source(
   unsigned long crc;
   unsigned char type;
   int rc;
-  if (pouch == NULL || source_fd < 0 || destination_fd < 0 ||
-      source_fd == destination_fd || current == NULL || out == NULL ||
-      current == out || !current->published || buffer == NULL ||
-      capacity == 0U ||
-      (!current->deleted && (payload_fd < 0 || payload_fd == destination_fd)) ||
+  if (pouch == NULL || !input.ops || !output.ops ||
+      (input.ops == output.ops && input.context == output.context) ||
+      current == NULL || out == NULL || current == out || !current->published ||
+      buffer == NULL || capacity == 0U ||
+      (!current->deleted &&
+       (!payload.ops ||
+        (payload.ops == output.ops && payload.context == output.context))) ||
       !lc_pouch_state_payload_container_is_valid(destination_leaf))
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "collection relocation requires distinct files, record "
-                        "and bounded buffer",
-                        NULL, NULL, "pouch");
+    return lc_error_set(
+        error, LC_ERR_INVALID, 0L,
+        "collection relocation requires distinct owners, record "
+        "and bounded buffer",
+        NULL, NULL, "pouch");
   memset(out, 0, sizeof(*out));
-  rc = lc_pouch_collection_record_read(source_fd, current->record_offset,
+  rc = lc_pouch_collection_record_read(input, current->record_offset,
                                        current->next_offset, source_leaf,
                                        &source, error);
   if (rc != LC_OK)
@@ -18906,13 +20380,12 @@ int lc_pouch_collection_record_copy_source(
         "collection relocation source differs from its committed identity",
         NULL, "collection_corrupt", "pouch");
   if (source.metadata_only) {
-    if (fstat(payload_fd, &body_stat) != 0 || body_stat.st_size < 0)
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to inspect collection payload reference",
-                          NULL, NULL, "pouch");
-    rc = lc_pouch_collection_record_read(
-        payload_fd, source.payload_record_offset, (uint64_t)body_stat.st_size,
-        source.payload_container, &body, error);
+    rc = lc_pouch_record_io_tail(payload, &body_end, error);
+    if (rc != LC_OK)
+      return rc;
+    rc = lc_pouch_collection_record_read(payload, source.payload_record_offset,
+                                         body_end, source.payload_container,
+                                         &body, error);
     if (rc != LC_OK)
       return rc;
     rc = lc_pouch_collection_record_check_body(&source, &body, error);
@@ -18943,14 +20416,12 @@ int lc_pouch_collection_record_copy_source(
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "collection relocation metadata exceeds its bound",
                         NULL, "collection_corrupt", "pouch");
-  rc = lc_pouch_collection_record_pread(source_fd, metadata_offset, meta,
-                                        meta_length, error);
+  rc = lc_pouch_collection_record_read_bytes(input, metadata_offset, meta,
+                                             meta_length, error);
   if (rc != LC_OK)
     return rc;
   start = 0U;
-  rc = lc_pouch_state_fd_end(destination_fd, &start,
-                             "failed to seek collection relocation output",
-                             error);
+  rc = lc_pouch_record_io_tail(output, &start, error);
   if (rc != LC_OK)
     return rc;
   out->record_offset = start;
@@ -19003,8 +20474,8 @@ int lc_pouch_collection_record_copy_source(
   }
   out->kind = type;
   out->metadata_length = meta_length;
-  rc = lc_pouch_state_record_write_prefix(
-      destination_fd, type, source.append_id, strlen(source.append_id), meta,
+  rc = lc_pouch_record_write_prefix(
+      output, type, source.append_id, strlen(source.append_id), meta,
       meta_length, source.stream_extents ? 0 : source.stored_bytes,
       source.stored_crc, LC_POUCH_RECORD_FLAG_PENDING, error);
   remaining = source.stream_extents ? 0 : source.stored_bytes;
@@ -19014,11 +20485,13 @@ int lc_pouch_collection_record_copy_source(
     capacity = LC_POUCH_STATE_FILE_CHUNK_BYTES;
   while (rc == LC_OK && remaining != 0U) {
     want = remaining < (uint64_t)capacity ? (size_t)remaining : capacity;
-    rc = lc_pouch_collection_record_pread(payload_fd, offset, buffer, want,
-                                          error);
+    rc = lc_pouch_collection_record_read_bytes(payload, offset, buffer, want,
+                                               error);
     if (rc == LC_OK) {
       crc = (unsigned long)crc32((uLong)crc, buffer, (uInt)want);
-      rc = lc_pouch_state_write_all(destination_fd, buffer, want, error);
+      part.iov_base = buffer;
+      part.iov_len = want;
+      rc = lc_pouch_record_io_append(output, &part, 1, error);
     }
     if (rc == LC_OK)
       rc = lc_pouch_state_compaction_throttle(pouch, want, error);
@@ -19031,28 +20504,27 @@ int lc_pouch_collection_record_copy_source(
                      "collection relocation source payload checksum is invalid",
                      NULL, "collection_corrupt", "pouch");
   if (rc == LC_OK) {
-    rc = lc_pouch_state_record_finalize(
-        destination_fd, start, type, source.append_id, strlen(source.append_id),
-        meta, meta_length, source.stream_extents ? 0 : source.stored_bytes,
+    rc = lc_pouch_record_finalize(
+        output, start, type, source.append_id, strlen(source.append_id), meta,
+        meta_length, source.stream_extents ? 0 : source.stored_bytes,
         source.stored_crc, error);
     out->published = rc == LC_OK;
   }
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(
-        destination_fd, &out->next_offset,
-        "failed to restore collection relocation append offset", error);
+    rc = lc_pouch_record_io_tail(output, &out->next_offset, error);
   if (rc != LC_OK && !out->published)
-    lc_pouch_state_append_fd_rollback(destination_fd, start, 1);
+    output.ops->discard(output.context, start);
   return rc;
 }
 
 int lc_pouch_collection_record_copy(
-    lc_pouch *pouch, int source_fd, int payload_fd, const char *source_leaf,
-    const lc_pouch_collection_record *current, int destination_fd,
-    const char *destination_leaf, unsigned char *buffer, size_t capacity,
-    lc_pouch_collection_record *out, lc_error *error) {
+    lc_pouch *pouch, lc_pouch_record_io input, lc_pouch_record_io payload,
+    const char *source_leaf, const lc_pouch_collection_record *current,
+    lc_pouch_record_io output, const char *destination_leaf,
+    unsigned char *buffer, size_t capacity, lc_pouch_collection_record *out,
+    lc_error *error) {
   return lc_pouch_collection_record_copy_source(
-      pouch, source_fd, payload_fd, NULL, source_leaf, current, destination_fd,
+      pouch, input, payload, NULL, source_leaf, current, output,
       destination_leaf, buffer, capacity, out, error);
 }
 
@@ -19079,17 +20551,17 @@ static char *lc_ps_recode_binding(lc_pouch_recode *work,
       lc_pouch_state_payload_class(entry->record_type, entry->object_link));
 }
 
-static int lc_ps_recode_meta(lc_pouch_recode *work,
+static int lc_ps_recode_meta(const lc_allocator *allocator,
                              const lc_pouch_state_entry *entry,
                              const lc_pouch_state_payload_span *span,
-                             const char *descriptor, unsigned char **meta,
-                             size_t *length, lc_error *error) {
+                             const char *descriptor, int omit_lifetime,
+                             unsigned char **meta, size_t *length,
+                             lc_error *error) {
   const unsigned char *metadata = entry->metadata;
   size_t metadata_length = entry->metadata_length;
   int rc;
   rc = lc_pouch_state_encode_payload_meta(
-      &work->pouch->allocator, entry->version, entry->updated_at_unix,
-      entry->bytes,
+      allocator, entry->version, entry->updated_at_unix, entry->bytes,
       span && span->present ? span->payload_length : entry->cipher_bytes,
       entry->content_type, entry->etag, descriptor, span,
       entry->payload_context, metadata, metadata_length,
@@ -19101,341 +20573,267 @@ static int lc_ps_recode_meta(lc_pouch_recode *work,
       (*meta)[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
     rc = entry->has_query_index_seq
              ? lc_pouch_state_meta_set_index_sequences(
-                   &work->pouch->allocator, meta, length, entry->index_seq,
+                   allocator, meta, length, entry->index_seq,
                    entry->query_index_seq, error)
              : lc_pouch_state_meta_set_index_seq(*meta, *length,
                                                  entry->index_seq, error);
   }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_meta_set_lifetime(*meta, *length, entry->lifetime,
+                                          error);
+  if (rc == LC_OK && omit_lifetime)
+    *length = lc_pouch_state_remove_lifetime(*meta, *length,
+                                             entry->has_query_index_seq);
   return rc;
 }
 
 static int lc_ps_recode_body(lc_pouch_recode *work, lc_pouch_recode_file *file,
                              const lc_pouch_state_entry *entry, int fd,
                              const char *destination_leaf, lc_error *error) {
-  lc_pouch_state_payload_span span = entry->payload_span;
-  lc_pouch_collection_body body;
-  unsigned char output_type = entry->record_type;
-  lc_pouch_crypto_writer *codec = NULL;
-  lc_source *source = NULL;
-  char *binding = NULL, *descriptor = NULL, *rebound = NULL, *etag = NULL;
-  const char *context;
-  unsigned char *meta = NULL, *chunk = NULL;
-  size_t length = 0, reserved = 0, got;
-  lc_u64 start = 0, plain = 0, stored = 0;
-  unsigned long crc = 0;
-  int rc;
-  memset(&body, 0, sizeof(body));
-  binding = lc_ps_recode_binding(work, file, entry);
+  lc_pouch_state_entry result = {0};
+  char *binding = lc_ps_recode_binding(work, file, entry);
+  int input = -1, rc;
   if (!binding)
-    return LC_ERR_NOMEM;
-  context = entry->payload_context && *entry->payload_context
-                ? entry->payload_context
-                : binding;
-  rc = lc_pouch_state_fd_end(fd, &start, "failed to locate converted payload",
-                             error);
-  span.container_leaf = (char *)destination_leaf;
-  span.record_offset = start;
-  span.payload_offset = 0;
-  span.payload_length = 0;
-  span.payload_crc = 0;
-  if (rc == LC_OK)
-    rc = lc_ps_recode_meta(work, entry, &span, NULL, &meta, &reserved, error);
-  if (rc == LC_OK) {
-    span.payload_offset =
-        start + LC_POUCH_RECORD_HEADER_BYTES + strlen(entry->key) + reserved;
-    rc = lc_pouch_state_record_write_prefix(
-        fd, output_type, entry->key, strlen(entry->key), meta, reserved, 0, 0,
-        LC_POUCH_RECORD_FLAG_PENDING, error);
-  }
-  lc_free_with_allocator(&work->pouch->allocator, meta);
-  meta = NULL;
-  if (rc == LC_OK)
-    rc = lc_pouch_crypto_source_from_file_span(
-        work->pouch->crypto, context, binding, file->source,
-        entry->payload_span.payload_offset, entry->payload_span.payload_length,
-        entry->descriptor, &source, error);
-  if (rc == LC_OK)
-    rc = lc_pouch_crypto_writer_open(work->pouch->crypto, context, fd, 1,
-                                     &codec, error);
-  body.hash = EVP_MD_CTX_new();
-  body.hash_sink.write = lc_pouch_collection_hash_write;
-  body.encoded = lc_pouch_crypto_writer_sink(codec);
-  if (rc == LC_OK &&
-      (!body.hash || EVP_DigestInit_ex(body.hash, EVP_sha256(), NULL) != 1))
-    rc = lc_error_set(error, LC_ERR_NOMEM, 0,
-                      "failed to initialize conversion hash", NULL, NULL,
-                      "pouch");
-  if (rc == LC_OK) {
-    chunk = lc_alloc_with_allocator(&work->pouch->allocator, 65536);
-    if (!chunk)
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0,
-                        "failed to allocate conversion input chunk", NULL, NULL,
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "failed to allocate conversion binding", NULL, NULL,
                         "pouch");
-  }
-  while (rc == LC_OK) {
-    got = source->read(source, chunk, 65536, error);
-    if (error && error->code != LC_OK) {
-      rc = error->code;
-      break;
-    }
-    if (got == 0)
-      break;
-    if (!body.hash_sink.write(&body.hash_sink, chunk, got, error))
-      rc = error && error->code != LC_OK ? error->code : LC_ERR_TRANSPORT;
-  }
+  input = open(file->source, O_RDONLY);
+  rc = input < 0 ? lc_error_set(error, LC_ERR_TRANSPORT, 0,
+                                "failed to open conversion payload",
+                                strerror(errno), NULL, "pouch")
+                 : LC_OK;
   if (rc == LC_OK)
-    rc = lc_pouch_crypto_writer_finish(codec, &plain, &stored, &crc,
-                                       &descriptor, error);
-  if (rc == LC_OK) {
-    etag = lc_pouch_state_hash_final(&work->pouch->allocator, body.hash, error);
-    if (!etag)
-      rc = LC_ERR_NOMEM;
-    else if (plain != entry->bytes || strcmp(etag, entry->etag))
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                        "conversion payload integrity check failed", entry->key,
-                        NULL, "pouch");
-  }
-  if (rc == LC_OK && descriptor && strcmp(context, binding)) {
-    rc = lc_pouch_crypto_rebind_descriptor(work->pouch->crypto, descriptor,
-                                           context, binding, &rebound, error);
-    if (rc == LC_OK) {
-      lc_free_with_allocator(&work->pouch->allocator, descriptor);
-      descriptor = rebound;
-      rebound = NULL;
-    }
-  }
-  span.payload_length = stored;
-  span.payload_crc = crc;
-  if (rc == LC_OK)
-    rc = lc_ps_recode_meta(work, entry, &span, descriptor, &meta, &length,
-                           error);
-  if (rc == LC_OK && length != reserved)
-    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                      "converted metadata changed reservation size", NULL, NULL,
-                      "pouch");
-  if (rc == LC_OK)
-    rc = lc_pouch_state_record_finalize(fd, start, output_type, entry->key,
-                                        strlen(entry->key), meta, length,
-                                        stored, crc, error);
-  lc_source_close(source);
-  lc_pouch_crypto_writer_close(codec);
-  EVP_MD_CTX_free(body.hash);
+    rc = lc_pouch_state_record_recode_impl(
+        &work->pouch->allocator, work->pouch->crypto, work->pouch->crypto,
+        lc_pouch_record_file_io(input), lc_pouch_record_file_io(fd),
+        destination_leaf, entry, binding, 0, work->pouch->legacy_state_format,
+        &result, error);
+  if (input >= 0)
+    (void)close(input);
+  lc_pouch_state_entry_cleanup(&work->pouch->allocator, &result);
   lc_free_with_allocator(&work->pouch->allocator, binding);
-  lc_free_with_allocator(&work->pouch->allocator, descriptor);
-  lc_free_with_allocator(&work->pouch->allocator, rebound);
-  lc_free_with_allocator(&work->pouch->allocator, etag);
-  lc_free_with_allocator(&work->pouch->allocator, meta);
-  lc_free_with_allocator(&work->pouch->allocator, chunk);
   return rc;
 }
 
-int lc_pouch_collection_recode_record(lc_pouch_recode *work,
-                                      lc_pouch_recode_file *file, int source_fd,
-                                      lc_u64 offset, lc_u64 limit, int fd,
-                                      const char *destination_leaf,
-                                      lc_error *error) {
-  lc_pouch_state_entry entry, modified;
-  lc_pouch_collection_record current, converted, body;
-  lc_pouch_state_payload_span span;
-  lc_pouch_recode_file *owner;
-  lc_pouch_recode_offset *location, *root;
-  lc_pouch_record_header header;
-  lc_collection_unit unit;
-  struct stat st;
-  FILE *fp = NULL;
-  unsigned char binding[LC_POUCH_COLLECTION_STREAM_BINDING_BYTES], prefix[32];
+static int lc_pouch_collection_record_recode_inner(
+    lc_pouch *pouch, lc_pouch_crypto *from, lc_pouch_crypto *crypto,
+    const char *collection, lc_pouch_record_io input, const char *source_leaf,
+    lc_u64 offset, lc_u64 limit, const lc_collection_recode_links *links,
+    lc_pouch_record_io output, const char *destination_leaf,
+    lc_pouch_collection_record *out, lc_error *error) {
+  lc_pouch_state_entry entry = {0}, modified, encoded = {0};
+  lc_pouch_collection_record current, converted;
+  lc_pouch_state_payload_span span = {0};
+  const lc_pouch_collection_record *body;
+  const lc_collection_recode_stream *stream;
+  unsigned char binding[LC_POUCH_COLLECTION_STREAM_BINDING_BYTES];
   unsigned char scratch[1024];
   unsigned char *meta = NULL;
   size_t length = 0;
-  lc_u64 start = 0, end = 0;
-  char leaf[64], manifest[256], *path = NULL, *root_descriptor = NULL;
-  int rc, found, truncated, parser_fd = -1, body_fd = -1;
-  memset(&entry, 0, sizeof(entry));
-  rc = lc_pouch_collection_record_read(source_fd, offset, limit, file->leaf,
+  lc_u64 start = 0, end = 0, next = 0;
+  char context[512], version[32], *descriptor = NULL;
+  lc_error local;
+  int rc, found = 0, truncated = 0, started = 0, matches = 0;
+  if (!pouch || !collection || !lc_xid_is_valid(collection) || !out ||
+      !input.ops || !input.ops->read || !output.ops || !output.ops->read ||
+      !output.ops->append || !output.ops->patch || !output.ops->tail ||
+      !output.ops->discard ||
+      (input.ops == output.ops && input.context == output.context) ||
+      !lc_pouch_state_payload_container_is_valid(destination_leaf))
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "collection conversion requires distinct byte owners",
+                        NULL, NULL, "pouch");
+  lc_error_init(&local);
+  if (!error)
+    error = &local;
+  rc = lc_pouch_collection_record_read(input, offset, limit, source_leaf,
                                        &current, error);
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(
-        fd, &start, "failed to locate converted collection record", error);
+    rc = lc_pouch_record_io_tail(output, &start, error);
   if (rc != LC_OK)
     goto done;
   if (current.deleted) {
+    started = 1;
     rc = lc_pouch_collection_record_copy(
-        work->pouch, source_fd, source_fd, file->leaf, &current, fd,
-        destination_leaf, scratch, sizeof(scratch), &converted, error);
-    goto done;
+        pouch, input, input, source_leaf, &current, output, destination_leaf,
+        scratch, sizeof(scratch), &converted, error);
+    goto result;
   }
-  parser_fd = dup(source_fd);
-  fp = parser_fd >= 0 ? fdopen(parser_fd, "rb") : NULL;
-  if (!fp && parser_fd >= 0)
-    (void)close(parser_fd);
-  if (!fp || fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0,
-                      "failed to open collection conversion metadata",
-                      strerror(errno), NULL, "pouch");
-    goto done;
-  }
-  rc = lc_pouch_state_read_next_record(fp, &work->pouch->allocator, file->leaf,
-                                       0, 1, &work->state_scratch, limit,
-                                       &entry, &found, &truncated, error);
+  /* Body integrity is verified by its decoder. Metadata references and STREAM
+   * records have no inline body to scan during this bounded metadata read. */
+  rc = lc_pouch_state_record_read_with_crc(
+      input, &pouch->allocator, source_leaf, offset, limit, 0, 0, NULL, NULL, 1,
+      &entry, &next, &found, &truncated, error);
+  if (rc == LC_OK && (!found || truncated || next != current.next_offset))
+    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                      "collection conversion record is incomplete", NULL,
+                      "collection_corrupt", "pouch");
   if (rc != LC_OK)
     goto done;
-  if (!found || truncated) {
-    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                      "published collection conversion record is incomplete",
-                      file->source, "collection_corrupt", "pouch");
-    goto done;
-  }
   if (!current.metadata_only && !current.stream_extents) {
-    rc = lc_ps_recode_body(work, file, &entry, fd, destination_leaf, error);
-    goto done;
+    if (lc_u64_format_base10(entry.version, version, sizeof(version)) < 0 ||
+        snprintf(context, sizeof(context), "collection:%s:%s:%s", collection,
+                 entry.key, version) >= (int)sizeof(context)) {
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "collection conversion binding exceeds its bound", NULL,
+                        "collection_corrupt", "pouch");
+      goto done;
+    }
+    started = 1;
+    rc = lc_pouch_state_record_recode_impl(
+        &pouch->allocator, from, crypto, input, output, destination_leaf,
+        &entry, context, 0, 1, &encoded, error);
+    goto readback;
   }
   converted = current;
-  memset(&span, 0, sizeof(span));
+  span.present = 1;
   if (current.metadata_only) {
-    rc = lc_pouch_recode_lookup(work, file->scope, current.payload_container,
-                                current.payload_record_offset, &owner,
-                                &location, error);
-    if (rc == LC_OK)
-      path =
-          lc_pouch_recode_location(work, owner, location->segment, leaf, error);
-    if (rc == LC_OK && !path)
-      rc = LC_ERR_NOMEM;
-    if (rc == LC_OK) {
-      body_fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (body_fd < 0 || fstat(body_fd, &st) != 0 || st.st_size < 0)
-        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0,
-                          "failed to inspect converted collection body",
-                          strerror(errno), NULL, "pouch");
-    }
-    if (rc == LC_OK)
-      rc = lc_pouch_collection_record_read(
-          body_fd, location->after, (lc_u64)st.st_size, leaf, &body, error);
-    if (rc == LC_OK &&
-        (body.deleted || body.metadata_only ||
-         body.position != current.position ||
-         body.published_at != current.published_at ||
-         body.generation > current.generation || body.bytes != current.bytes ||
-         body.stream_extents != current.stream_extents ||
-         body.stream_height != current.stream_height ||
-         memcmp(body.manifest, current.manifest, sizeof(body.manifest)) ||
-         strcmp(body.append_id, current.append_id) ||
-         strcmp(body.etag, current.etag) ||
-         strcmp(body.context, current.context)))
+    body = links ? links->body : NULL;
+    if (!body || body->deleted || body->metadata_only || !body->published ||
+        body->position != current.position ||
+        body->published_at != current.published_at ||
+        body->generation > current.generation || body->bytes != current.bytes ||
+        body->stream_extents != current.stream_extents ||
+        memcmp(body->manifest, current.manifest, sizeof(body->manifest)) ||
+        strcmp(body->append_id, current.append_id) ||
+        strcmp(body->etag, current.etag) ||
+        strcmp(body->context, current.context) ||
+        (!!current.previous_segment != !!links->previous_segment)) {
       rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                        "converted collection reference changed identity", NULL,
-                        "collection_corrupt", "pouch");
-    if (rc == LC_OK) {
-      span.present = 1;
-      span.container_leaf = leaf;
-      span.record_offset = body.payload_record_offset;
-      span.payload_offset = body.payload_offset;
-      span.payload_length = body.stored_bytes;
-      span.payload_crc = body.stored_crc;
-      converted.stream_segment = body.stream_segment;
-      converted.stream_offset = body.stream_offset;
-      converted.stream_root_bytes = body.stream_root_bytes;
-      strcpy(converted.descriptor, body.descriptor);
-    }
-    if (rc == LC_OK && current.previous_segment) {
-      char previous_leaf[64];
-      rc = lc_collection_record_leaf(current.previous_segment, previous_leaf,
-                                     error);
-      if (rc == LC_OK)
-        rc = lc_pouch_recode_lookup(work, file->scope, previous_leaf,
-                                    current.previous_offset, &owner, &location,
-                                    error);
-      if (rc == LC_OK) {
-        converted.previous_segment = location->segment;
-        converted.previous_offset = location->after;
-      }
-    }
-  } else {
-    rc = lc_collection_record_leaf(current.stream_segment, leaf, error);
-    if (rc == LC_OK)
-      rc = lc_pouch_recode_lookup(work, file->scope, leaf,
-                                  current.stream_offset, &owner, &root, error);
-    if (rc == LC_OK && (root->units != current.stream_extents ||
-                        !root->first_segment || !root->stored))
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                        "converted collection index changed its unit count",
+                        "converted collection body changed logical identity",
                         NULL, "collection_corrupt", "pouch");
-    if (rc == LC_OK)
-      path = lc_pouch_recode_location(work, owner, root->first_segment, leaf,
-                                      error);
-    if (rc == LC_OK && !path)
-      rc = LC_ERR_NOMEM;
-    if (rc == LC_OK) {
-      body_fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (body_fd < 0)
-        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0,
-                          "failed to open converted collection manifest unit",
-                          strerror(errno), NULL, "pouch");
+      goto done;
     }
-    if (rc == LC_OK)
-      rc = lc_pouch_collection_record_pread(body_fd, root->first_offset, prefix,
-                                            sizeof(prefix), error);
-    if (rc == LC_OK)
-      rc = lc_pouch_record_header_decode(prefix, &header, error);
-    if (rc == LC_OK)
-      rc = lc_collection_unit_read(body_fd, root->first_offset,
-                                   header.payload_len, &unit, error);
-    if (rc == LC_OK)
-      rc = lc_collection_unit_binding(&current, file->collection_id, NULL,
-                                      manifest, error);
-    if (rc == LC_OK && (unit.ordinal || strcmp(unit.context, current.context)))
+    span.container_leaf = (char *)body->payload_container;
+    span.record_offset = body->payload_record_offset;
+    span.payload_offset = body->payload_offset;
+    span.payload_length = body->stored_bytes;
+    span.payload_crc = body->stored_crc;
+    converted.stream_segment = body->stream_segment;
+    converted.stream_offset = body->stream_offset;
+    converted.stream_root_bytes = body->stream_root_bytes;
+    converted.stream_height = body->stream_height;
+    strcpy(converted.descriptor, body->descriptor);
+    converted.previous_segment = links->previous_segment;
+    converted.previous_offset = links->previous_offset;
+    rc = lc_pouch_crypto_descriptor_matches(crypto, body->descriptor, &matches,
+                                            error);
+    if (rc == LC_OK && !matches)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                        "converted collection body has another codec policy",
+                        NULL, NULL, "pouch");
+    if (rc != LC_OK)
+      goto done;
+  } else {
+    stream = links ? links->stream : NULL;
+    if (!stream || !stream->root.segment || !stream->stored ||
+        stream->units != current.stream_extents || stream->first.ordinal ||
+        !stream->first.plain || stream->first.plain > current.bytes ||
+        !stream->first.stored || stream->first.stored > stream->stored ||
+        strcmp(stream->first.context, current.context) ||
+        (stream->first.etag[0] && strcmp(stream->first.etag, current.etag)) ||
+        stream->height >= LC_COLLECTION_CHUNK_LEVELS ||
+        (!stream->height &&
+         (stream->units != 1 || stream->root.bytes != stream->stored)) ||
+        (stream->height && (!stream->root.bytes ||
+                            stream->root.bytes > LC_COLLECTION_CHUNK_PAGE ||
+                            stream->root.bytes % LC_COLLECTION_CHUNK_TUPLE))) {
       rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
-                        "converted collection manifest changed identity", NULL,
-                        "collection_corrupt", "pouch");
-    if (rc == LC_OK && unit.descriptor[0])
-      rc = lc_pouch_crypto_rebind_descriptor(work->pouch->crypto,
-                                             unit.descriptor, unit.context,
-                                             manifest, &root_descriptor, error);
-    if (rc == LC_OK) {
-      converted.stream_segment = root->segment;
-      converted.stream_offset = root->after;
-      converted.stream_root_bytes =
-          current.stream_height ? current.stream_root_bytes : root->stored;
-      strcpy(converted.descriptor, root_descriptor ? root_descriptor : "");
-      span.present = 1;
-      span.container_leaf = (char *)destination_leaf;
-      span.record_offset = start;
-      span.payload_length = root->stored;
+                        "converted collection index changed logical identity",
+                        NULL, "collection_corrupt", "pouch");
+      goto done;
     }
+    rc = lc_pouch_crypto_descriptor_matches(crypto, stream->first.descriptor,
+                                            &matches, error);
+    if (rc == LC_OK && !matches)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                        "converted collection unit has another codec policy",
+                        NULL, NULL, "pouch");
+    if (rc == LC_OK)
+      rc = lc_collection_unit_binding(&current, collection, NULL, context,
+                                      error);
+    if (rc == LC_OK && stream->first.descriptor[0])
+      rc = lc_pouch_crypto_rebind_descriptor(crypto, stream->first.descriptor,
+                                             stream->first.context, context,
+                                             &descriptor, error);
+    if (rc != LC_OK)
+      goto done;
+    converted.stream_segment = stream->root.segment;
+    converted.stream_offset = stream->root.offset;
+    converted.stream_root_bytes = stream->root.bytes;
+    converted.stream_height = stream->height;
+    strcpy(converted.descriptor, descriptor ? descriptor : "");
+    span.container_leaf = (char *)destination_leaf;
+    span.record_offset = start;
+    span.payload_length = stream->stored;
   }
-  if (rc != LC_OK)
-    goto done;
   modified = entry;
   modified.cipher_bytes = span.payload_length;
   modified.metadata = binding;
   modified.metadata_length = lc_pouch_collection_record_binding(
       binding, &converted, current.published_at, converted.previous_segment,
       converted.previous_offset);
-  rc = lc_ps_recode_meta(work, &modified, &span, converted.descriptor, &meta,
-                         &length, error);
+  rc = lc_ps_recode_meta(&pouch->allocator, &modified, &span,
+                         converted.descriptor, 1, &meta, &length, error);
   if (rc == LC_OK && !current.metadata_only) {
-    span.payload_offset = start + 32U + strlen(entry.key) + length;
-    lc_pouch_state_put64(meta + 40U, span.payload_offset);
+    if (start > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) ||
+        length > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) - start)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                        "converted collection metadata exceeds offset range",
+                        NULL, NULL, "pouch");
+    else
+      lc_pouch_state_put64(meta + 40U,
+                           start + 32U + strlen(entry.key) + length);
+  }
+  if (rc == LC_OK) {
+    started = 1;
+    rc = lc_pouch_record_write_prefix(output, current.kind, entry.key,
+                                      strlen(entry.key), meta, length, 0, 0,
+                                      LC_POUCH_RECORD_FLAG_PENDING, error);
   }
   if (rc == LC_OK)
-    rc = lc_pouch_state_record_write_prefix(fd, current.kind, entry.key,
-                                            strlen(entry.key), meta, length, 0,
-                                            0, 0, error);
+    rc = lc_pouch_record_finalize(output, start, current.kind, entry.key,
+                                  strlen(entry.key), meta, length, 0, 0, error);
+readback:
   if (rc == LC_OK)
-    rc = lc_pouch_state_fd_end(
-        fd, &end, "failed to finish converted collection metadata", error);
+    rc = lc_pouch_record_io_tail(output, &end, error);
   if (rc == LC_OK)
-    rc = lc_pouch_collection_record_read(fd, start, end, destination_leaf,
+    rc = lc_pouch_collection_record_read(output, start, end, destination_leaf,
                                          &converted, error);
+result:
+  if (rc == LC_OK)
+    *out = converted;
 done:
-  if (fp)
-    (void)fclose(fp);
-  if (body_fd >= 0)
-    (void)close(body_fd);
-  lc_free_with_allocator(&work->pouch->allocator, path);
-  lc_free_with_allocator(&work->pouch->allocator, root_descriptor);
-  lc_free_with_allocator(&work->pouch->allocator, meta);
-  lc_pouch_state_entry_cleanup(&work->pouch->allocator, &entry);
+  if (rc != LC_OK && started)
+    output.ops->discard(output.context, start);
+  lc_free_with_allocator(&pouch->allocator, descriptor);
+  lc_free_with_allocator(&pouch->allocator, meta);
+  lc_pouch_state_entry_cleanup(&pouch->allocator, &entry);
+  lc_pouch_state_entry_cleanup(&pouch->allocator, &encoded);
+  lc_error_cleanup(&local);
   return rc;
+}
+
+int lc_pouch_collection_record_recode(
+    lc_pouch *pouch, lc_pouch_crypto *crypto, const char *collection,
+    lc_pouch_record_io input, const char *source_leaf, lc_u64 offset,
+    lc_u64 limit, const lc_collection_recode_links *links,
+    lc_pouch_record_io output, const char *destination_leaf,
+    lc_pouch_collection_record *out, lc_error *error) {
+  return lc_pouch_collection_record_recode_inner(
+      pouch, crypto, crypto, collection, input, source_leaf, offset, limit,
+      links, output, destination_leaf, out, error);
+}
+
+int lc_pouch_collection_record_rekey(
+    lc_pouch *pouch, lc_pouch_crypto *crypto, const char *collection,
+    lc_pouch_record_io input, const char *source_leaf, lc_u64 offset,
+    lc_u64 limit, const lc_collection_recode_links *links,
+    lc_pouch_record_io output, const char *destination_leaf,
+    lc_pouch_collection_record *out, lc_error *error) {
+  return lc_pouch_collection_record_recode_inner(
+      pouch, pouch ? pouch->crypto : NULL, crypto, collection, input,
+      source_leaf, offset, limit, links, output, destination_leaf, out, error);
 }
 
 int lc_pouch_state_recode_file(lc_pouch_recode *work,
@@ -19460,8 +20858,8 @@ int lc_pouch_state_recode_file(lc_pouch_recode *work,
   while (rc == LC_OK) {
     before = (lc_u64)ftello(fp);
     rc = lc_pouch_state_read_next_record(
-        fp, &work->pouch->allocator, file->leaf, file->active, 1,
-        &work->state_scratch, limit, &entry, &found, &truncated, error);
+        fp, work->pouch, file->leaf, file->active, 1, &work->state_scratch,
+        limit, &entry, &found, &truncated, error);
     if (rc == LC_OK && !found && truncated && before < limit) {
       /* Preserve a checkpoint at the committed end before an incomplete
        * unpublished suffix, as well as the physical EOF boundary. */
@@ -19486,8 +20884,10 @@ int lc_pouch_state_recode_file(lc_pouch_recode *work,
       /* Reserve final descriptor room now; a second pass resolves old spans
        * to their already encoded bodies, including forward references. */
       file->has_refs = 1;
-      rc = lc_ps_recode_meta(work, &entry, &entry.payload_span,
-                             entry.descriptor, &meta, &length, error);
+      rc = lc_ps_recode_meta(&work->pouch->allocator, &entry,
+                             &entry.payload_span, entry.descriptor,
+                             work->pouch->legacy_state_format, &meta, &length,
+                             error);
       if (rc == LC_OK)
         rc = lc_pouch_state_record_write_prefix(fd, entry.record_type,
                                                 entry.key, strlen(entry.key),
@@ -19562,9 +20962,9 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
   limit = rc == LC_OK ? (lc_u64)st.st_size : 0;
   while (rc == LC_OK) {
     start = (lc_u64)ftello(fp);
-    rc = lc_pouch_state_read_next_record(fp, &work->pouch->allocator,
-                                         file->leaf, 0, 0, NULL, limit, &entry,
-                                         &found, &truncated, error);
+    rc = lc_pouch_state_read_next_record(fp, work->pouch, file->leaf, 0, 0,
+                                         NULL, limit, &entry, &found,
+                                         &truncated, error);
     if (rc != LC_OK || !found)
       break;
     if ((entry.record_type == LC_POUCH_STATE_RECORD_STATE_LINK ||
@@ -19582,9 +20982,9 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
           rc = LC_ERR_TRANSPORT;
       }
       if (rc == LC_OK)
-        rc = lc_pouch_state_read_next_record(
-            body_fp, &work->pouch->allocator, owner->leaf, 0, 0, NULL,
-            (lc_u64)st.st_size, &body, &found, &truncated, error);
+        rc = lc_pouch_state_read_next_record(body_fp, work->pouch, owner->leaf,
+                                             0, 0, NULL, (lc_u64)st.st_size,
+                                             &body, &found, &truncated, error);
       if (body_fp) {
         (void)fclose(body_fp);
         body_fp = NULL;
@@ -19617,9 +21017,10 @@ int lc_pouch_state_recode_refs(lc_pouch_recode *work,
                                                new_binding, &descriptor, error);
       if (rc == LC_OK) {
         span = body.payload_span;
-        rc = lc_ps_recode_meta(work, &entry, &span,
-                               descriptor ? descriptor : body.descriptor, &meta,
-                               &length, error);
+        rc = lc_ps_recode_meta(&work->pouch->allocator, &entry, &span,
+                               descriptor ? descriptor : body.descriptor,
+                               work->pouch->legacy_state_format, &meta, &length,
+                               error);
         if (rc == LC_OK && length != reserved)
           rc = LC_ERR_PROTOCOL;
         if (rc == LC_OK)

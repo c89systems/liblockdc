@@ -6,12 +6,17 @@
 #include "lc_intcompat.h"
 #include "lc_log.h"
 #include "lc_pouch_format.h"
+#include "lc_pouch_index_store.h"
 #include "lc_pouch_internal.h"
 #include "lc_pouch_namespace.h"
 #include "lc_pouch_path.h"
 #include "lc_pouch_query_index.h"
 #include "lc_pouch_recode.h"
 #include "lc_pouch_retention.h"
+#ifdef LOCKDC_POUCH_CONTAINER
+#include "backup.h"
+#include "migration.h"
+#endif
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -31,8 +36,6 @@
 #include <unistd.h>
 
 #if defined(__linux__)
-#include <poll.h>
-#include <sys/inotify.h>
 #include <sys/vfs.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) ||     \
     defined(__OpenBSD__) || defined(__DragonFly__)
@@ -183,8 +186,8 @@ static void lc_pouch_fsync_deadline(struct timespec *deadline, long delay_ns) {
 }
 #endif
 
-static uint64_t lc_pouch_elapsed_ns(const struct timespec *started,
-                                    const struct timespec *finished) {
+uint64_t lc_pouch_elapsed_ns(const struct timespec *started,
+                             const struct timespec *finished) {
   uint64_t seconds;
   uint64_t nanos;
 
@@ -786,6 +789,20 @@ static int lc_pouch_terminal_reclaim_marker_path(lc_pouch *pouch,
   return LC_OK;
 }
 
+static int lc_pouch_storage_work_take(lc_pouch *pouch,
+                                      enum lc_pouch_storage_work_kind kind,
+                                      char **saved_cursor, char **ns,
+                                      lc_error *error) {
+  char *cursor = NULL;
+  int rc = pouch->storage.ops->maintenance->hint_next(
+      pouch->storage.context, kind, *saved_cursor, ns, &cursor, error);
+  if (rc == LC_OK && cursor) {
+    lc_free_with_allocator(&pouch->allocator, *saved_cursor);
+    *saved_cursor = cursor;
+  } else
+    lc_free_with_allocator(&pouch->allocator, cursor);
+  return rc;
+}
 static int lc_pouch_terminal_reclaim_marker_write(lc_pouch *pouch,
                                                   const char *ns,
                                                   lc_error *error) {
@@ -794,6 +811,9 @@ static int lc_pouch_terminal_reclaim_marker_write(lc_pouch *pouch,
   int fd;
   int rc;
 
+  if (pouch->storage.ops && pouch->storage.ops->maintenance)
+    return pouch->storage.ops->maintenance->hint_ensure(
+        pouch->storage.context, ns, LC_POUCH_STORAGE_WORK_TERMINAL, error);
   directory = NULL;
   path = NULL;
   rc = lc_pouch_terminal_reclaim_marker_path(pouch, ns, 1, &directory, &path,
@@ -839,6 +859,10 @@ static int lc_pouch_terminal_reclaim_marker_take(lc_pouch *pouch, char **ns,
   int rc;
 
   *ns = NULL;
+  if (pouch->storage.ops && pouch->storage.ops->maintenance)
+    return lc_pouch_storage_work_take(pouch, LC_POUCH_STORAGE_WORK_TERMINAL,
+                                      &pouch->terminal_reclaim_marker_cursor,
+                                      ns, error);
   directory = NULL;
   first_leaf = NULL;
   first_namespace = NULL;
@@ -948,6 +972,9 @@ int lc_pouch_terminal_reclaim_marker_remove(lc_pouch *pouch, const char *ns,
   char *path;
   int rc;
 
+  if (pouch->storage.ops && pouch->storage.ops->maintenance)
+    return pouch->storage.ops->maintenance->hint_remove(
+        pouch->storage.context, ns, LC_POUCH_STORAGE_WORK_TERMINAL, error);
   directory = NULL;
   path = NULL;
   rc = lc_pouch_terminal_reclaim_marker_path(pouch, ns, 0, &directory, &path,
@@ -962,1445 +989,6 @@ int lc_pouch_terminal_reclaim_marker_remove(lc_pouch *pouch, const char *ns,
       rc = lc_pouch_path_fsync_directory(
           directory, "failed to sync pouch terminal reclaim directory", error);
     }
-  }
-  lc_free_with_allocator(&pouch->allocator, directory);
-  lc_free_with_allocator(&pouch->allocator, path);
-  return rc;
-}
-
-#define LC_POUCH_OUTBOX_STATE_RECLAIM_MAGIC "LOR1"
-#define LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES 12U
-#define LC_POUCH_OUTBOX_STATE_RECLAIM_MAX_BYTES 4096U
-
-static int lc_pouch_outbox_state_reclaim_marker_id_valid(const char *id) {
-  const unsigned char *cursor;
-
-  if (id == NULL || id[0] == '\0') {
-    return 0;
-  }
-  cursor = (const unsigned char *)id;
-  while (*cursor != '\0') {
-    if (!((*cursor >= (unsigned char)'A' && *cursor <= (unsigned char)'Z') ||
-          (*cursor >= (unsigned char)'a' && *cursor <= (unsigned char)'z') ||
-          (*cursor >= (unsigned char)'0' && *cursor <= (unsigned char)'9') ||
-          *cursor == (unsigned char)'_' || *cursor == (unsigned char)'-')) {
-      return 0;
-    }
-    ++cursor;
-  }
-  return 1;
-}
-
-static int lc_pouch_outbox_state_reclaim_directory(lc_pouch *pouch,
-                                                   const char *ns, int create,
-                                                   char **out,
-                                                   lc_error *error) {
-  char *control;
-  char *root;
-  char *leaf;
-  char *directory;
-  int rc;
-
-  if (pouch == NULL || ns == NULL || ns[0] == '\0' || out == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox state reclaim requires namespace and "
-                        "output",
-                        NULL, NULL, "pouch");
-  }
-  *out = NULL;
-  control = lc_pouch_path_join(&pouch->allocator, pouch->root_path, ".lockd");
-  root = control != NULL ? lc_pouch_path_join(&pouch->allocator, control,
-                                              "outbox-state-reclaim")
-                         : NULL;
-  leaf = lc_pouch_path_escape_name(&pouch->allocator, ns);
-  directory = root != NULL && leaf != NULL
-                  ? lc_pouch_path_join(&pouch->allocator, root, leaf)
-                  : NULL;
-  lc_free_with_allocator(&pouch->allocator, leaf);
-  if (control == NULL || root == NULL || directory == NULL) {
-    lc_free_with_allocator(&pouch->allocator, control);
-    lc_free_with_allocator(&pouch->allocator, root);
-    lc_free_with_allocator(&pouch->allocator, directory);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox state reclaim path",
-                        NULL, NULL, "pouch");
-  }
-  rc = LC_OK;
-  if (create) {
-    rc = lc_pouch_path_ensure_directory(
-        control, "failed to create pouch control directory", error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_ensure_directory(
-          root, "failed to create pouch outbox state reclaim directory", error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_ensure_directory(
-          directory, "failed to create pouch outbox state reclaim namespace",
-          error);
-    }
-  }
-  lc_free_with_allocator(&pouch->allocator, control);
-  lc_free_with_allocator(&pouch->allocator, root);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, directory);
-    return rc;
-  }
-  *out = directory;
-  return LC_OK;
-}
-
-static int lc_pouch_outbox_state_reclaim_marker_path(
-    lc_pouch *pouch, const char *ns, const char *marker_id, int create,
-    char **directory_out, char **path_out, lc_error *error) {
-  char *directory;
-  char *path;
-  int rc;
-
-  if (directory_out == NULL || path_out == NULL ||
-      !lc_pouch_outbox_state_reclaim_marker_id_valid(marker_id)) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "invalid pouch outbox state reclaim marker", NULL, NULL,
-                        "pouch");
-  }
-  *directory_out = NULL;
-  *path_out = NULL;
-  directory = NULL;
-  path = NULL;
-  rc = lc_pouch_outbox_state_reclaim_directory(pouch, ns, create, &directory,
-                                               error);
-  if (rc == LC_OK) {
-    path = lc_pouch_path_join(&pouch->allocator, directory, marker_id);
-    if (path == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox state reclaim marker",
-                        NULL, NULL, "pouch");
-    }
-  }
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, directory);
-    lc_free_with_allocator(&pouch->allocator, path);
-    return rc;
-  }
-  *directory_out = directory;
-  *path_out = path;
-  return LC_OK;
-}
-
-static int lc_pouch_outbox_state_reclaim_write_all(int fd,
-                                                   const unsigned char *bytes,
-                                                   size_t length,
-                                                   lc_error *error) {
-  size_t offset;
-
-  offset = 0U;
-  while (offset < length) {
-    ssize_t written = write(fd, bytes + offset, length - offset);
-
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to write pouch outbox state reclaim marker",
-                          strerror(errno), NULL, "pouch");
-    }
-    if (written == 0) {
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "pouch outbox state reclaim marker short write", NULL,
-                          NULL, "pouch");
-    }
-    offset += (size_t)written;
-  }
-  return LC_OK;
-}
-
-static unsigned long
-lc_pouch_outbox_state_reclaim_u32_read(const unsigned char *bytes) {
-  return ((unsigned long)bytes[0] << 24U) | ((unsigned long)bytes[1] << 16U) |
-         ((unsigned long)bytes[2] << 8U) | (unsigned long)bytes[3];
-}
-
-static void lc_pouch_outbox_state_reclaim_u32_write(unsigned char *bytes,
-                                                    unsigned long value) {
-  bytes[0] = (unsigned char)((value >> 24U) & 0xffUL);
-  bytes[1] = (unsigned char)((value >> 16U) & 0xffUL);
-  bytes[2] = (unsigned char)((value >> 8U) & 0xffUL);
-  bytes[3] = (unsigned char)(value & 0xffUL);
-}
-
-int lc_pouch_outbox_state_reclaim_marker_write(lc_pouch *pouch, const char *ns,
-                                               const char *marker_id,
-                                               const char *outbox_key,
-                                               const char *state_key,
-                                               lc_error *error) {
-  unsigned char *contents;
-  char *directory;
-  char *path;
-  char *temporary;
-  size_t outbox_length;
-  size_t state_length;
-  size_t contents_length;
-  size_t temporary_length;
-  unsigned long attempt;
-  int fd;
-  int rc;
-
-  if (outbox_key == NULL || outbox_key[0] == '\0' || state_key == NULL ||
-      state_key[0] == '\0') {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox state reclaim marker requires keys", NULL,
-                        NULL, "pouch");
-  }
-  outbox_length = strlen(outbox_key);
-  state_length = strlen(state_key);
-  if (outbox_length > 0xffffffffUL || state_length > 0xffffffffUL ||
-      outbox_length + state_length >
-          LC_POUCH_OUTBOX_STATE_RECLAIM_MAX_BYTES -
-              LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox state reclaim marker is too large", NULL,
-                        NULL, "pouch");
-  }
-  directory = NULL;
-  path = NULL;
-  temporary = NULL;
-  contents = NULL;
-  fd = -1;
-  rc = lc_pouch_outbox_state_reclaim_marker_path(pouch, ns, marker_id, 1,
-                                                 &directory, &path, error);
-  contents_length =
-      LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES + outbox_length + state_length;
-  if (rc == LC_OK) {
-    contents = (unsigned char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                        contents_length);
-    if (contents == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox state reclaim marker",
-                        NULL, NULL, "pouch");
-    }
-  }
-  if (rc == LC_OK) {
-    memcpy(contents, LC_POUCH_OUTBOX_STATE_RECLAIM_MAGIC, 4U);
-    lc_pouch_outbox_state_reclaim_u32_write(contents + 4U,
-                                            (unsigned long)outbox_length);
-    lc_pouch_outbox_state_reclaim_u32_write(contents + 8U,
-                                            (unsigned long)state_length);
-    memcpy(contents + LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES, outbox_key,
-           outbox_length);
-    memcpy(contents + LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES +
-               outbox_length,
-           state_key, state_length);
-    temporary_length = strlen(path) + 64U;
-    temporary =
-        (char *)lc_alloc_with_allocator(&pouch->allocator, temporary_length);
-    if (temporary == NULL) {
-      rc = lc_error_set(
-          error, LC_ERR_NOMEM, 0L,
-          "failed to allocate pouch outbox state reclaim temporary", NULL, NULL,
-          "pouch");
-    }
-  }
-  for (attempt = 0UL; rc == LC_OK && attempt < 32UL; ++attempt) {
-    snprintf(temporary, temporary_length, "%s.tmp.%ld.%lu", path,
-             (long)getpid(), attempt);
-    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0) {
-      break;
-    }
-    if (errno != EEXIST) {
-      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to create pouch outbox state reclaim marker",
-                        strerror(errno), temporary, "pouch");
-    }
-  }
-  if (rc == LC_OK && fd < 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to allocate pouch outbox state reclaim temporary",
-                      NULL, NULL, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_outbox_state_reclaim_write_all(fd, contents, contents_length,
-                                                 error);
-  }
-  if (rc == LC_OK && fsync(fd) != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to sync pouch outbox state reclaim marker",
-                      strerror(errno), temporary, "pouch");
-  }
-  if (fd >= 0 && close(fd) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch outbox state reclaim marker",
-                      strerror(errno), temporary, "pouch");
-  }
-  fd = -1;
-  if (rc == LC_OK && rename(temporary, path) != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to publish pouch outbox state reclaim marker",
-                      strerror(errno), path, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_path_fsync_directory(
-        directory, "failed to sync pouch outbox state reclaim directory",
-        error);
-  }
-  if (rc != LC_OK && temporary != NULL) {
-    (void)unlink(temporary);
-  }
-  lc_free_with_allocator(&pouch->allocator, contents);
-  lc_free_with_allocator(&pouch->allocator, directory);
-  lc_free_with_allocator(&pouch->allocator, path);
-  lc_free_with_allocator(&pouch->allocator, temporary);
-  return rc;
-}
-
-static int lc_pouch_outbox_state_reclaim_read_all(int fd, unsigned char *bytes,
-                                                  size_t length,
-                                                  lc_error *error) {
-  size_t offset;
-
-  offset = 0U;
-  while (offset < length) {
-    ssize_t got = read(fd, bytes + offset, length - offset);
-
-    if (got < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to read pouch outbox state reclaim marker",
-                          strerror(errno), NULL, "pouch");
-    }
-    if (got == 0) {
-      return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "truncated pouch outbox state reclaim marker", NULL,
-                          NULL, "pouch");
-    }
-    offset += (size_t)got;
-  }
-  return LC_OK;
-}
-
-int lc_pouch_outbox_state_reclaim_marker_take(lc_pouch *pouch, const char *ns,
-                                              const char *after_marker_id,
-                                              char **marker_id_out,
-                                              char **outbox_key_out,
-                                              char **state_key_out,
-                                              lc_error *error) {
-  char *directory;
-  char *first;
-  char *after;
-  char *selected;
-  char *path;
-  unsigned char *contents;
-  struct dirent *entry;
-  struct stat st;
-  DIR *dir;
-  size_t contents_length;
-  unsigned long outbox_length;
-  unsigned long state_length;
-  int fd;
-  int rc;
-
-  if (marker_id_out == NULL || outbox_key_out == NULL ||
-      state_key_out == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox state reclaim take requires outputs",
-                        NULL, NULL, "pouch");
-  }
-  *marker_id_out = NULL;
-  *outbox_key_out = NULL;
-  *state_key_out = NULL;
-  directory = NULL;
-  first = NULL;
-  after = NULL;
-  selected = NULL;
-  path = NULL;
-  contents = NULL;
-  dir = NULL;
-  fd = -1;
-  rc = lc_pouch_outbox_state_reclaim_directory(pouch, ns, 0, &directory, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  dir = opendir(directory);
-  if (dir == NULL) {
-    rc = errno == ENOENT
-             ? LC_OK
-             : lc_error_set(
-                   error, LC_ERR_TRANSPORT, 0L,
-                   "failed to open pouch outbox state reclaim directory",
-                   strerror(errno), directory, "pouch");
-    goto cleanup;
-  }
-  while ((entry = readdir(dir)) != NULL) {
-    if (!lc_pouch_outbox_state_reclaim_marker_id_valid(entry->d_name)) {
-      continue;
-    }
-    if (first == NULL || strcmp(entry->d_name, first) < 0) {
-      char *copy = lc_strdup_with_allocator(&pouch->allocator, entry->d_name);
-
-      if (copy == NULL) {
-        rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to retain pouch outbox state reclaim marker",
-                          NULL, NULL, "pouch");
-        goto cleanup;
-      }
-      lc_free_with_allocator(&pouch->allocator, first);
-      first = copy;
-    }
-    if (after_marker_id != NULL && after_marker_id[0] != '\0' &&
-        strcmp(entry->d_name, after_marker_id) > 0 &&
-        (after == NULL || strcmp(entry->d_name, after) < 0)) {
-      char *copy = lc_strdup_with_allocator(&pouch->allocator, entry->d_name);
-
-      if (copy == NULL) {
-        rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to retain pouch outbox state reclaim marker",
-                          NULL, NULL, "pouch");
-        goto cleanup;
-      }
-      lc_free_with_allocator(&pouch->allocator, after);
-      after = copy;
-    }
-  }
-  selected = after != NULL ? after : first;
-  if (selected != NULL) {
-    if (selected == after) {
-      after = NULL;
-    } else {
-      first = NULL;
-    }
-    path = lc_pouch_path_join(&pouch->allocator, directory, selected);
-    if (path == NULL || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < (off_t)LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES ||
-        st.st_size > (off_t)LC_POUCH_OUTBOX_STATE_RECLAIM_MAX_BYTES) {
-      rc = path == NULL
-               ? lc_error_set(error, LC_ERR_NOMEM, 0L,
-                              "failed to allocate pouch outbox state reclaim "
-                              "marker path",
-                              NULL, NULL, "pouch")
-               : lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                              "invalid pouch outbox state reclaim marker", NULL,
-                              NULL, "pouch");
-      goto cleanup;
-    }
-    contents_length = (size_t)st.st_size;
-    contents = (unsigned char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                        contents_length);
-    if (contents == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to read pouch outbox state reclaim marker",
-                        NULL, NULL, "pouch");
-      goto cleanup;
-    }
-    fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) {
-      rc =
-          errno == ENOENT
-              ? LC_OK
-              : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                             "failed to open pouch outbox state reclaim marker",
-                             strerror(errno), path, "pouch");
-      goto cleanup;
-    }
-    rc = lc_pouch_outbox_state_reclaim_read_all(fd, contents, contents_length,
-                                                error);
-    if (rc != LC_OK) {
-      goto cleanup;
-    }
-    if (memcmp(contents, LC_POUCH_OUTBOX_STATE_RECLAIM_MAGIC, 4U) != 0) {
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "invalid pouch outbox state reclaim marker", NULL, NULL,
-                        "pouch");
-      goto cleanup;
-    }
-    outbox_length = lc_pouch_outbox_state_reclaim_u32_read(contents + 4U);
-    state_length = lc_pouch_outbox_state_reclaim_u32_read(contents + 8U);
-    if (outbox_length == 0UL || state_length == 0UL ||
-        outbox_length >
-            contents_length - LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES ||
-        state_length != contents_length -
-                            LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES -
-                            outbox_length) {
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "invalid pouch outbox state reclaim marker lengths",
-                        NULL, NULL, "pouch");
-      goto cleanup;
-    }
-    *marker_id_out = selected;
-    selected = NULL;
-    *outbox_key_out = (char *)lc_alloc_with_allocator(
-        &pouch->allocator, (size_t)outbox_length + 1U);
-    *state_key_out = (char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                     (size_t)state_length + 1U);
-    if (*outbox_key_out == NULL || *state_key_out == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to copy pouch outbox state reclaim marker",
-                        NULL, NULL, "pouch");
-      goto cleanup;
-    }
-    memcpy(*outbox_key_out,
-           contents + LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES,
-           (size_t)outbox_length);
-    (*outbox_key_out)[outbox_length] = '\0';
-    memcpy(*state_key_out,
-           contents + LC_POUCH_OUTBOX_STATE_RECLAIM_HEADER_BYTES +
-               outbox_length,
-           (size_t)state_length);
-    (*state_key_out)[state_length] = '\0';
-  }
-
-cleanup:
-  if (fd >= 0) {
-    (void)close(fd);
-  }
-  if (dir != NULL) {
-    (void)closedir(dir);
-  }
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, *marker_id_out);
-    lc_free_with_allocator(&pouch->allocator, *outbox_key_out);
-    lc_free_with_allocator(&pouch->allocator, *state_key_out);
-    *marker_id_out = NULL;
-    *outbox_key_out = NULL;
-    *state_key_out = NULL;
-  }
-  lc_free_with_allocator(&pouch->allocator, directory);
-  lc_free_with_allocator(&pouch->allocator, first);
-  lc_free_with_allocator(&pouch->allocator, after);
-  lc_free_with_allocator(&pouch->allocator, selected);
-  lc_free_with_allocator(&pouch->allocator, path);
-  lc_free_with_allocator(&pouch->allocator, contents);
-  return rc;
-}
-
-int lc_pouch_outbox_state_reclaim_marker_remove(lc_pouch *pouch, const char *ns,
-                                                const char *marker_id,
-                                                lc_error *error) {
-  char *directory;
-  char *path;
-  int rc;
-
-  directory = NULL;
-  path = NULL;
-  rc = lc_pouch_outbox_state_reclaim_marker_path(pouch, ns, marker_id, 0,
-                                                 &directory, &path, error);
-  if (rc == LC_OK && unlink(path) != 0) {
-    if (errno == ENOENT) {
-      /* The marker directory is created only for stateful completion. A
-       * normal stateless dead-letter has nothing to retire, so there is no
-       * directory entry to persist. */
-      goto cleanup;
-    }
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to remove pouch outbox state reclaim marker",
-                      strerror(errno), path, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_path_fsync_directory(
-        directory, "failed to sync pouch outbox state reclaim directory",
-        error);
-  }
-cleanup:
-  lc_free_with_allocator(&pouch->allocator, directory);
-  lc_free_with_allocator(&pouch->allocator, path);
-  return rc;
-}
-
-/* Each outbox retention family has its own small control directory. It is
- * deliberately outside the namespace log so reclaim never needs the query
- * engine, a namespace visit, or a derived-index warmup. */
-#define LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAGIC "LDR1"
-#define LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES 24U
-#define LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAX_BYTES 8192U
-#define LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING (-1002)
-
-static void lc_pouch_outbox_dead_letter_reclaim_u64_write(unsigned char *bytes,
-                                                          uint64_t value) {
-  unsigned int index;
-
-  for (index = 0U; index < 8U; ++index) {
-    bytes[7U - index] = (unsigned char)(value & 0xffU);
-    value >>= 8U;
-  }
-}
-
-static uint64_t
-lc_pouch_outbox_dead_letter_reclaim_u64_read(const unsigned char *bytes) {
-  uint64_t value;
-  unsigned int index;
-
-  value = 0U;
-  for (index = 0U; index < 8U; ++index)
-    value = (value << 8U) | (uint64_t)bytes[index];
-  return value;
-}
-
-static int lc_pouch_outbox_retention_directory(lc_pouch *pouch, const char *ns,
-                                               int kind, int create, char **out,
-                                               lc_error *error) {
-  static const char *const names[] = {
-      "outbox-dead-letter-reclaim", "outbox-completed-reclaim",
-      "outbox-inbox-reclaim", "outbox-command-reclaim"};
-  char *control;
-  char *root;
-  char *leaf;
-  char *directory;
-  int rc;
-
-  if (kind < 0 || kind >= LC_POUCH_RETENTION_KIND_COUNT || pouch == NULL ||
-      ns == NULL || ns[0] == '\0' || out == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox retention requires namespace", NULL, NULL,
-                        "pouch");
-  }
-  *out = NULL;
-  control = lc_pouch_path_join(&pouch->allocator, pouch->root_path, ".lockd");
-  root = control != NULL
-             ? lc_pouch_path_join(&pouch->allocator, control, names[kind])
-             : NULL;
-  leaf = lc_pouch_path_escape_name(&pouch->allocator, ns);
-  directory = root != NULL && leaf != NULL
-                  ? lc_pouch_path_join(&pouch->allocator, root, leaf)
-                  : NULL;
-  if (control == NULL || root == NULL || leaf == NULL || directory == NULL) {
-    lc_free_with_allocator(&pouch->allocator, control);
-    lc_free_with_allocator(&pouch->allocator, root);
-    lc_free_with_allocator(&pouch->allocator, leaf);
-    lc_free_with_allocator(&pouch->allocator, directory);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox retention path", NULL,
-                        NULL, "pouch");
-  }
-  rc = LC_OK;
-  if (create) {
-    rc = lc_pouch_path_ensure_directory(
-        control, "failed to create pouch control directory", error);
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_fsync_directory(
-          pouch->root_path,
-          "failed to sync pouch root outbox retention directory", error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_ensure_directory(
-          root, "failed to create pouch outbox retention directory", error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_fsync_directory(
-          control,
-          "failed to sync pouch outbox retention control "
-          "directory",
-          error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_ensure_directory(
-          directory,
-          "failed to create pouch outbox retention namespace directory", error);
-    }
-    if (rc == LC_OK) {
-      rc = lc_pouch_path_fsync_directory(
-          root, "failed to sync pouch outbox retention namespace root", error);
-    }
-  }
-  lc_free_with_allocator(&pouch->allocator, control);
-  lc_free_with_allocator(&pouch->allocator, root);
-  lc_free_with_allocator(&pouch->allocator, leaf);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, directory);
-    return rc;
-  }
-  *out = directory;
-  return LC_OK;
-}
-
-static int lc_pouch_outbox_retention_marker_path(
-    lc_pouch *pouch, const char *ns, int kind, const char *marker_id,
-    lc_pouch_unix_seconds due, int create, char **directory_out,
-    char **path_out, lc_error *error) {
-  char filename[17U + LC_XID_STRING_SIZE];
-  unsigned int index;
-  uint64_t deadline;
-  char *directory;
-  char *path;
-  int rc;
-
-  if (marker_id == NULL || !lc_xid_is_valid(marker_id)) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "invalid pouch outbox retention marker", NULL, NULL,
-                        "pouch");
-  }
-  *directory_out = NULL;
-  *path_out = NULL;
-  directory = NULL;
-  path = NULL;
-  rc = lc_pouch_outbox_retention_directory(pouch, ns, kind, create, &directory,
-                                           error);
-  if (rc == LC_OK) {
-    if (kind != LC_POUCH_RETENTION_DEAD_LETTER) {
-      if (due <= 0) {
-        lc_free_with_allocator(&pouch->allocator, directory);
-        return lc_error_set(error, LC_ERR_INVALID, 0L,
-                            "terminal retention requires a positive deadline",
-                            NULL, NULL, "pouch");
-      }
-      deadline = (uint64_t)due;
-      for (index = 0U; index < 16U; ++index) {
-        filename[15U - index] = "0123456789abcdef"[deadline & 15U];
-        deadline >>= 4U;
-      }
-      filename[16] = '-';
-      strcpy(filename + 17U, marker_id);
-      marker_id = filename;
-    }
-    path = lc_pouch_path_join(&pouch->allocator, directory, marker_id);
-    if (path == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox retention marker",
-                        NULL, NULL, "pouch");
-    }
-  }
-  if (rc != LC_OK) {
-    lc_free_with_allocator(&pouch->allocator, directory);
-    lc_free_with_allocator(&pouch->allocator, path);
-    return rc;
-  }
-  *directory_out = directory;
-  *path_out = path;
-  return LC_OK;
-}
-
-void lc_pouch_outbox_retention_marker_cleanup(
-    lc_pouch *pouch, lc_pouch_outbox_retention_marker *marker) {
-  if (pouch == NULL || marker == NULL)
-    return;
-  lc_free_with_allocator(&pouch->allocator, marker->marker_id);
-  lc_free_with_allocator(&pouch->allocator, marker->outbox_key);
-  memset(marker, 0, sizeof(*marker));
-}
-
-static int lc_pouch_outbox_retention_marker_clone(
-    lc_pouch *pouch, const lc_pouch_outbox_retention_marker *source,
-    lc_pouch_outbox_retention_marker *out, lc_error *error) {
-  if (pouch == NULL || source == NULL || out == NULL ||
-      source->marker_id == NULL || source->outbox_key == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "invalid pouch outbox retention marker", NULL, NULL,
-                        "pouch");
-  }
-  memset(out, 0, sizeof(*out));
-  out->marker_id =
-      lc_strdup_with_allocator(&pouch->allocator, source->marker_id);
-  out->outbox_key =
-      lc_strdup_with_allocator(&pouch->allocator, source->outbox_key);
-  if (out->marker_id == NULL || out->outbox_key == NULL) {
-    lc_pouch_outbox_retention_marker_cleanup(pouch, out);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to copy pouch outbox retention marker", NULL,
-                        NULL, "pouch");
-  }
-  out->due_at_unix = source->due_at_unix;
-  out->retained_bytes = source->retained_bytes;
-  return LC_OK;
-}
-
-static int lc_pouch_outbox_retention_marker_keep_lexical_first(
-    lc_pouch *pouch, const lc_pouch_outbox_retention_marker *candidate,
-    lc_pouch_outbox_retention_marker *selected, lc_error *error) {
-  int rc;
-
-  if (selected->marker_id != NULL &&
-      strcmp(selected->marker_id, candidate->marker_id) <= 0) {
-    return LC_OK;
-  }
-  lc_pouch_outbox_retention_marker_cleanup(pouch, selected);
-  rc =
-      lc_pouch_outbox_retention_marker_clone(pouch, candidate, selected, error);
-  return rc;
-}
-
-static int lc_pouch_outbox_retention_marker_read(
-    lc_pouch *pouch, const char *directory, const char *filename,
-    lc_pouch_outbox_retention_marker *out, lc_error *error) {
-  const char *marker_id =
-      strlen(filename) == LC_XID_STRING_SIZE - 1U ? filename : filename + 17U;
-  unsigned char *contents;
-  char *path;
-  struct stat st;
-  uint64_t due_bits;
-  uint64_t retained_bytes;
-  unsigned long key_length;
-  int fd;
-  int rc;
-
-  if (pouch == NULL || directory == NULL || marker_id == NULL || out == NULL ||
-      !lc_xid_is_valid(marker_id)) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "invalid pouch outbox retention marker", NULL, NULL,
-                        "pouch");
-  }
-  memset(out, 0, sizeof(*out));
-  contents = NULL;
-  path = lc_pouch_path_join(&pouch->allocator, directory, filename);
-  fd = -1;
-  rc = path == NULL
-           ? lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch outbox retention path",
-                          NULL, NULL, "pouch")
-           : LC_OK;
-  if (rc == LC_OK && lstat(path, &st) != 0) {
-    rc = errno == ENOENT
-             ? LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING
-             : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                            "failed to inspect pouch outbox retention "
-                            "marker",
-                            strerror(errno), path, "pouch");
-  }
-  if (rc == LC_OK &&
-      (!S_ISREG(st.st_mode) ||
-       st.st_size < (off_t)LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES ||
-       st.st_size > (off_t)LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAX_BYTES)) {
-    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                      "invalid pouch outbox retention marker", NULL, NULL,
-                      "pouch");
-  }
-  if (rc == LC_OK) {
-    contents = (unsigned char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                        (size_t)st.st_size);
-    if (contents == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to read pouch outbox retention marker", NULL,
-                        NULL, "pouch");
-    }
-  }
-  if (rc == LC_OK) {
-    fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) {
-      rc = errno == ENOENT
-               ? LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING
-               : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                              "failed to open pouch outbox retention marker",
-                              strerror(errno), path, "pouch");
-    }
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_outbox_state_reclaim_read_all(fd, contents,
-                                                (size_t)st.st_size, error);
-  }
-  if (fd >= 0 && close(fd) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch outbox retention marker",
-                      strerror(errno), path, "pouch");
-  }
-  fd = -1;
-  if (rc == LC_OK &&
-      memcmp(contents, LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAGIC, 4U) != 0) {
-    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                      "invalid pouch outbox retention marker", NULL, NULL,
-                      "pouch");
-  }
-  due_bits = rc == LC_OK
-                 ? lc_pouch_outbox_dead_letter_reclaim_u64_read(contents + 4U)
-                 : 0U;
-  retained_bytes =
-      rc == LC_OK ? lc_pouch_outbox_dead_letter_reclaim_u64_read(contents + 12U)
-                  : 0U;
-  key_length = rc == LC_OK
-                   ? lc_pouch_outbox_state_reclaim_u32_read(contents + 20U)
-                   : 0UL;
-  if (rc == LC_OK &&
-      (key_length == 0UL ||
-       key_length !=
-           (unsigned long)((size_t)st.st_size -
-                           LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES))) {
-    rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                      "invalid pouch outbox retention marker", NULL, NULL,
-                      "pouch");
-  }
-  if (rc == LC_OK) {
-    out->marker_id = lc_strdup_with_allocator(&pouch->allocator, marker_id);
-    out->outbox_key = (char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                      (size_t)key_length + 1U);
-    if (out->marker_id == NULL || out->outbox_key == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to copy pouch outbox retention marker", NULL,
-                        NULL, "pouch");
-    }
-  }
-  if (rc == LC_OK) {
-    memcpy(out->outbox_key,
-           contents + LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES,
-           (size_t)key_length);
-    out->outbox_key[key_length] = '\0';
-    out->due_at_unix = (lc_pouch_unix_seconds)(int64_t)due_bits;
-    out->retained_bytes = retained_bytes;
-    if (out->due_at_unix <= 0 || out->outbox_key[0] == '\0') {
-      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                        "invalid pouch outbox retention marker", NULL, NULL,
-                        "pouch");
-    }
-  }
-  if (rc != LC_OK)
-    lc_pouch_outbox_retention_marker_cleanup(pouch, out);
-  lc_free_with_allocator(&pouch->allocator, contents);
-  lc_free_with_allocator(&pouch->allocator, path);
-  return rc;
-}
-
-int lc_pouch_outbox_retention_marker_write(lc_pouch *pouch, const char *ns,
-                                           int kind, const char *marker_id,
-                                           const char *outbox_key,
-                                           lc_pouch_unix_seconds due_at_unix,
-                                           uint64_t retained_bytes,
-                                           lc_error *error) {
-  unsigned char *contents;
-  char *directory;
-  char *path;
-  char *temporary;
-  size_t key_length;
-  size_t contents_length;
-  size_t temporary_length;
-  unsigned long attempt;
-  int fd;
-  int rc;
-
-  if (outbox_key == NULL || outbox_key[0] == '\0' || due_at_unix <= 0) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox retention marker requires key and "
-                        "deadline",
-                        NULL, NULL, "pouch");
-  }
-  key_length = strlen(outbox_key);
-  if (key_length > 0xffffffffUL ||
-      key_length > LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAX_BYTES -
-                       LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox retention marker is too large", NULL,
-                        NULL, "pouch");
-  }
-  directory = NULL;
-  path = NULL;
-  temporary = NULL;
-  contents = NULL;
-  fd = -1;
-  rc = lc_pouch_outbox_retention_marker_path(
-      pouch, ns, kind, marker_id, due_at_unix, 1, &directory, &path, error);
-  contents_length =
-      LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES + key_length;
-  if (rc == LC_OK) {
-    contents = (unsigned char *)lc_alloc_with_allocator(&pouch->allocator,
-                                                        contents_length);
-    if (contents == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox retention marker",
-                        NULL, NULL, "pouch");
-    }
-  }
-  if (rc == LC_OK) {
-    memcpy(contents, LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MAGIC, 4U);
-    lc_pouch_outbox_dead_letter_reclaim_u64_write(
-        contents + 4U, (uint64_t)(int64_t)due_at_unix);
-    lc_pouch_outbox_dead_letter_reclaim_u64_write(contents + 12U,
-                                                  retained_bytes);
-    lc_pouch_outbox_state_reclaim_u32_write(contents + 20U,
-                                            (unsigned long)key_length);
-    memcpy(contents + LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_HEADER_BYTES,
-           outbox_key, key_length);
-    temporary_length = strlen(path) + 64U;
-    temporary =
-        (char *)lc_alloc_with_allocator(&pouch->allocator, temporary_length);
-    if (temporary == NULL) {
-      rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch outbox retention temporary",
-                        NULL, NULL, "pouch");
-    }
-  }
-  for (attempt = 0UL; rc == LC_OK && attempt < 32UL; ++attempt) {
-    snprintf(temporary, temporary_length, "%s.tmp.%ld.%lu", path,
-             (long)getpid(), attempt);
-    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd >= 0)
-      break;
-    if (errno != EEXIST) {
-      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to create pouch outbox retention marker",
-                        strerror(errno), temporary, "pouch");
-    }
-  }
-  if (rc == LC_OK && fd < 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to allocate pouch outbox retention temporary",
-                      NULL, NULL, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_outbox_state_reclaim_write_all(fd, contents, contents_length,
-                                                 error);
-  }
-  if (rc == LC_OK && fsync(fd) != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to sync pouch outbox retention marker",
-                      strerror(errno), temporary, "pouch");
-  }
-  if (fd >= 0 && close(fd) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch outbox retention marker",
-                      strerror(errno), temporary, "pouch");
-  }
-  fd = -1;
-  if (rc == LC_OK && rename(temporary, path) != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to publish pouch outbox retention marker",
-                      strerror(errno), path, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_path_fsync_directory(
-        directory, "failed to sync pouch outbox retention directory", error);
-  }
-  if (rc != LC_OK && temporary != NULL)
-    (void)unlink(temporary);
-  lc_free_with_allocator(&pouch->allocator, contents);
-  lc_free_with_allocator(&pouch->allocator, directory);
-  lc_free_with_allocator(&pouch->allocator, path);
-  lc_free_with_allocator(&pouch->allocator, temporary);
-  return rc;
-}
-
-static int lc_pouch_terminal_retention_filename(const char *name,
-                                                lc_pouch_unix_seconds *due) {
-  static const char hex[] = "0123456789abcdef";
-  uint64_t value;
-  unsigned int index;
-  if (strlen(name) != 17U + LC_XID_STRING_SIZE - 1U || name[16] != '-' ||
-      !lc_xid_is_valid(name + 17U))
-    return 0;
-  value = 0U;
-  for (index = 0U; index < 16U; ++index) {
-    const char *digit = strchr(hex, name[index]);
-    if (digit == NULL)
-      return 0;
-    value = (value << 4U) | (uint64_t)(digit - hex);
-  }
-  if (value == 0U || value > (uint64_t)LC_I64_MAX)
-    return 0;
-  *due = (lc_pouch_unix_seconds)value;
-  return 1;
-}
-
-static void lc_pouch_terminal_retention_keep_name(char *selected,
-                                                  const char *candidate) {
-  if (selected[0] == '\0' || strcmp(candidate + 17U, selected + 17U) < 0)
-    strcpy(selected, candidate);
-}
-
-/* Directory names provide deadlines and counts without parsing retained
- * envelopes or warming any index. Keep a constant number of candidate names,
- * and read exactly one selected marker body. The turn cursor ensures that a
- * busy parent cannot indefinitely starve another writer's expired receipt. */
-static int lc_pouch_terminal_retention_take(
-    lc_pouch *pouch, const char *ns, int kind, const char *after,
-    lc_pouch_unix_seconds now, size_t max_count,
-    lc_pouch_outbox_retention_marker *out, lc_pouch_unix_seconds *next_due,
-    lc_error *error) {
-  char first[17U + LC_XID_STRING_SIZE];
-  char later[17U + LC_XID_STRING_SIZE];
-  char other[17U + LC_XID_STRING_SIZE];
-  char due_first[17U + LC_XID_STRING_SIZE];
-  char due_later[17U + LC_XID_STRING_SIZE];
-  char *directory;
-  const char *selected;
-  DIR *dir;
-  struct dirent *entry;
-  size_t count;
-  int rc;
-  first[0] = later[0] = other[0] = due_first[0] = due_later[0] = '\0';
-  count = 0U;
-  directory = NULL;
-  rc = lc_pouch_outbox_retention_directory(pouch, ns, kind, 0, &directory,
-                                           error);
-  if (rc != LC_OK)
-    return rc;
-  dir = opendir(directory);
-  if (dir == NULL) {
-    rc = errno == ENOENT
-             ? LC_OK
-             : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                            "failed to open terminal retention directory",
-                            strerror(errno), directory, "pouch");
-    goto cleanup;
-  }
-  errno = 0;
-  while ((entry = readdir(dir)) != NULL) {
-    lc_pouch_unix_seconds due;
-    const char *id;
-    if (!lc_pouch_terminal_retention_filename(entry->d_name, &due))
-      continue;
-    id = entry->d_name + 17U;
-    if (count != SIZE_MAX)
-      ++count;
-    if (*next_due == 0 || due < *next_due)
-      *next_due = due;
-    lc_pouch_terminal_retention_keep_name(first, entry->d_name);
-    if (after != NULL && strcmp(id, after) > 0)
-      lc_pouch_terminal_retention_keep_name(later, entry->d_name);
-    if (after == NULL || strcmp(id, after) != 0)
-      lc_pouch_terminal_retention_keep_name(other, entry->d_name);
-    if (due <= now) {
-      lc_pouch_terminal_retention_keep_name(due_first, entry->d_name);
-      if (after != NULL && strcmp(id, after) > 0)
-        lc_pouch_terminal_retention_keep_name(due_later, entry->d_name);
-    }
-  }
-  if (errno != 0)
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to read terminal retention directory",
-                      strerror(errno), directory, "pouch");
-  if (closedir(dir) != 0 && rc == LC_OK)
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close terminal retention directory",
-                      strerror(errno), directory, "pouch");
-  if (rc != LC_OK)
-    goto cleanup;
-  selected = max_count != SIZE_MAX && count > max_count
-                 ? (later[0] != '\0'   ? later
-                    : other[0] != '\0' ? other
-                                       : first)
-                 : (due_later[0] != '\0' ? due_later : due_first);
-  if (selected[0] != '\0') {
-    lc_pouch_unix_seconds expected_due = 0;
-    lc_pouch_terminal_retention_filename(selected, &expected_due);
-    rc = lc_pouch_outbox_retention_marker_read(pouch, directory, selected, out,
-                                               error);
-    if (rc == LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING) {
-      lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-    } else if (rc == LC_OK && out->due_at_unix != expected_due) {
-      lc_pouch_outbox_retention_marker_cleanup(pouch, out);
-      rc =
-          lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                       "terminal retention filename and marker deadline differ",
-                       NULL, selected, "pouch");
-    }
-    /* A body failure retains durable work but must not pin the advisory turn
-     * forever. The validated filename supplies identity only, never a parent
-     * key or authority to delete a receipt. */
-    strcpy(out->selected_id, selected + 17U);
-    out->queued_count = count;
-  }
-cleanup:
-  lc_free_with_allocator(&pouch->allocator, directory);
-  return rc;
-}
-
-/* Order identities within one advisory turn, wrapping only after all lexical
- * successors. An unreadable body participates by filename without supplying
- * a parent key or deletion authority. */
-static int lc_pouch_retention_turn_precedes(const char *candidate,
-                                            const char *selected,
-                                            const char *after) {
-  if (selected == NULL || selected[0] == '\0')
-    return 1;
-  if (after != NULL) {
-    int candidate_after = strcmp(candidate, after) > 0;
-    int selected_after = strcmp(selected, after) > 0;
-    if (candidate_after != selected_after)
-      return candidate_after;
-  }
-  return strcmp(candidate, selected) < 0;
-}
-
-static int lc_pouch_retention_marker_failure_turn(
-    lc_pouch *pouch, lc_pouch_outbox_retention_marker *marker,
-    const char *filename, const char *after, char *failed_name, int rc,
-    lc_error *error) {
-  if (rc != LC_ERR_PROTOCOL && rc != LC_ERR_TRANSPORT)
-    return rc;
-  if (lc_pouch_retention_turn_precedes(filename, failed_name, after))
-    strcpy(failed_name, filename);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, marker);
-  lc_error_cleanup(error);
-  lc_error_init(error);
-  return LC_OK;
-}
-
-int lc_pouch_outbox_retention_marker_take(lc_pouch *pouch, const char *ns,
-                                          int kind, const char *after_marker_id,
-                                          lc_pouch_unix_seconds now_unix,
-                                          size_t max_count, uint64_t max_bytes,
-                                          lc_pouch_outbox_retention_marker *out,
-                                          lc_pouch_unix_seconds *next_due_unix,
-                                          lc_error *error) {
-  char *directory;
-  DIR *dir;
-  struct dirent *entry;
-  lc_pouch_outbox_retention_marker oldest;
-  lc_pouch_outbox_retention_marker oldest_after;
-  lc_pouch_outbox_retention_marker oldest_other;
-  lc_pouch_outbox_retention_marker earliest;
-  lc_pouch_outbox_retention_marker due_first;
-  lc_pouch_outbox_retention_marker due_after;
-  char later_name[LC_XID_STRING_SIZE];
-  char other_name[LC_XID_STRING_SIZE];
-  char failed_name[LC_XID_STRING_SIZE];
-  size_t count;
-  uint64_t bytes;
-  int capacity_exceeded;
-  int rc;
-
-  if (out == NULL || next_due_unix == NULL || now_unix <= 0 ||
-      (after_marker_id != NULL && !lc_xid_is_valid(after_marker_id))) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch outbox retention take requires outputs", NULL,
-                        NULL, "pouch");
-  }
-  memset(out, 0, sizeof(*out));
-  *next_due_unix = 0;
-  if (kind != LC_POUCH_RETENTION_DEAD_LETTER)
-    return lc_pouch_terminal_retention_take(pouch, ns, kind, after_marker_id,
-                                            now_unix, max_count, out,
-                                            next_due_unix, error);
-  memset(&oldest, 0, sizeof(oldest));
-  memset(&oldest_after, 0, sizeof(oldest_after));
-  memset(&oldest_other, 0, sizeof(oldest_other));
-  memset(&earliest, 0, sizeof(earliest));
-  memset(&due_first, 0, sizeof(due_first));
-  memset(&due_after, 0, sizeof(due_after));
-  later_name[0] = '\0';
-  other_name[0] = '\0';
-  failed_name[0] = '\0';
-  directory = NULL;
-  dir = NULL;
-  count = 0U;
-  bytes = 0U;
-  capacity_exceeded = 0;
-  rc = lc_pouch_outbox_retention_directory(pouch, ns, kind, 0, &directory,
-                                           error);
-  if (rc != LC_OK)
-    goto cleanup;
-  dir = opendir(directory);
-  if (dir == NULL) {
-    rc = errno == ENOENT
-             ? LC_OK
-             : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                            "failed to open pouch outbox retention directory",
-                            strerror(errno), directory, "pouch");
-    goto cleanup;
-  }
-  while (rc == LC_OK && (entry = readdir(dir)) != NULL) {
-    lc_pouch_outbox_retention_marker candidate;
-
-    if (!lc_xid_is_valid(entry->d_name))
-      continue;
-    /* The capacity decision needs only a bounded prefix of marker bodies.
-     * Finish the directory-name walk to find the true lexical successor;
-     * choosing the first successor in readdir order can cycle among blocked
-     * parents and starve a marker later in that order. */
-    if (capacity_exceeded && after_marker_id != NULL) {
-      if (strcmp(entry->d_name, after_marker_id) > 0 &&
-          (later_name[0] == '\0' || strcmp(entry->d_name, later_name) < 0))
-        strcpy(later_name, entry->d_name);
-      if (strcmp(entry->d_name, after_marker_id) != 0 &&
-          (other_name[0] == '\0' || strcmp(entry->d_name, other_name) < 0))
-        strcpy(other_name, entry->d_name);
-      continue;
-    }
-    memset(&candidate, 0, sizeof(candidate));
-    rc = lc_pouch_outbox_retention_marker_read(pouch, directory, entry->d_name,
-                                               &candidate, error);
-    if (rc == LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING) {
-      lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-      continue;
-    }
-    if (rc != LC_OK) {
-      rc = lc_pouch_retention_marker_failure_turn(
-          pouch, &candidate, entry->d_name, after_marker_id, failed_name, rc,
-          error);
-      lc_pouch_outbox_retention_marker_cleanup(pouch, &candidate);
-      if (rc != LC_OK)
-        break;
-      /* Damaged markers still consume count capacity. Their byte accounting
-       * and parent identity are untrusted until a later successful read. */
-      if (count != SIZE_MAX)
-        ++count;
-      continue;
-    }
-    if (count != SIZE_MAX)
-      ++count;
-    if (~(uint64_t)0U - bytes < candidate.retained_bytes)
-      bytes = ~(uint64_t)0U;
-    else
-      bytes += candidate.retained_bytes;
-    rc = lc_pouch_outbox_retention_marker_keep_lexical_first(pouch, &candidate,
-                                                             &oldest, error);
-    if (rc == LC_OK && after_marker_id != NULL &&
-        strcmp(candidate.marker_id, after_marker_id) > 0) {
-      rc = lc_pouch_outbox_retention_marker_keep_lexical_first(
-          pouch, &candidate, &oldest_after, error);
-    }
-    if (rc == LC_OK && after_marker_id != NULL &&
-        strcmp(candidate.marker_id, after_marker_id) != 0) {
-      rc = lc_pouch_outbox_retention_marker_keep_lexical_first(
-          pouch, &candidate, &oldest_other, error);
-    }
-    if (rc == LC_OK && (earliest.marker_id == NULL ||
-                        candidate.due_at_unix < earliest.due_at_unix)) {
-      lc_pouch_outbox_retention_marker_cleanup(pouch, &earliest);
-      rc = lc_pouch_outbox_retention_marker_clone(pouch, &candidate, &earliest,
-                                                  error);
-    }
-    if (rc == LC_OK && candidate.due_at_unix <= now_unix) {
-      rc = lc_pouch_outbox_retention_marker_keep_lexical_first(
-          pouch, &candidate, &due_first, error);
-      if (rc == LC_OK && after_marker_id != NULL &&
-          strcmp(candidate.marker_id, after_marker_id) > 0) {
-        rc = lc_pouch_outbox_retention_marker_keep_lexical_first(
-            pouch, &candidate, &due_after, error);
-      }
-    }
-    lc_pouch_outbox_retention_marker_cleanup(pouch, &candidate);
-    /* A capacity breach is a service-protection event, not an inventory
-     * report. Read no more marker bodies after this bounded prefix; when a
-     * cursor exists, finish only the directory-name walk to select its true
-     * lexical successor, then yield after one reclaim attempt. */
-    if (rc == LC_OK && ((max_count != SIZE_MAX && count > max_count) ||
-                        (max_bytes != ~(uint64_t)0U && bytes > max_bytes))) {
-      capacity_exceeded = 1;
-      /* A new turn without a cursor can yield immediately. With a cursor,
-       * inspect the remaining names without reading their marker bodies. */
-      if (after_marker_id == NULL) {
-        break;
-      }
-    }
-  }
-  if (dir != NULL && closedir(dir) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch outbox retention directory",
-                      strerror(errno), directory, "pouch");
-  }
-  dir = NULL;
-  if (rc != LC_OK)
-    goto cleanup;
-  if (later_name[0] != '\0' &&
-      (oldest_after.marker_id == NULL ||
-       strcmp(later_name, oldest_after.marker_id) < 0)) {
-    lc_pouch_outbox_retention_marker_cleanup(pouch, &oldest_after);
-    rc = lc_pouch_outbox_retention_marker_read(pouch, directory, later_name,
-                                               &oldest_after, error);
-    if (rc == LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING) {
-      lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-    }
-    rc = lc_pouch_retention_marker_failure_turn(pouch, &oldest_after,
-                                                later_name, after_marker_id,
-                                                failed_name, rc, error);
-  }
-  if (rc == LC_OK && other_name[0] != '\0' &&
-      (oldest_other.marker_id == NULL ||
-       strcmp(other_name, oldest_other.marker_id) < 0)) {
-    lc_pouch_outbox_retention_marker_cleanup(pouch, &oldest_other);
-    rc = lc_pouch_outbox_retention_marker_read(pouch, directory, other_name,
-                                               &oldest_other, error);
-    if (rc == LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING) {
-      lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-    }
-    rc = lc_pouch_retention_marker_failure_turn(pouch, &oldest_other,
-                                                other_name, after_marker_id,
-                                                failed_name, rc, error);
-  }
-  if (rc != LC_OK)
-    goto cleanup;
-  capacity_exceeded = capacity_exceeded ||
-                      (max_count != SIZE_MAX && count > max_count) ||
-                      (max_bytes != ~(uint64_t)0U && bytes > max_bytes);
-  if (earliest.marker_id != NULL)
-    *next_due_unix = earliest.due_at_unix;
-  if (capacity_exceeded &&
-      (oldest_after.marker_id != NULL || oldest_other.marker_id != NULL ||
-       oldest.marker_id != NULL)) {
-    if (oldest_after.marker_id != NULL) {
-      *out = oldest_after;
-      memset(&oldest_after, 0, sizeof(oldest_after));
-    } else if (oldest_other.marker_id != NULL) {
-      *out = oldest_other;
-      memset(&oldest_other, 0, sizeof(oldest_other));
-    } else {
-      *out = oldest;
-      memset(&oldest, 0, sizeof(oldest));
-    }
-  } else if (due_after.marker_id != NULL || due_first.marker_id != NULL) {
-    if (due_after.marker_id != NULL) {
-      *out = due_after;
-      memset(&due_after, 0, sizeof(due_after));
-    } else {
-      *out = due_first;
-      memset(&due_first, 0, sizeof(due_first));
-    }
-  }
-  if (failed_name[0] != '\0' &&
-      lc_pouch_retention_turn_precedes(failed_name, out->marker_id,
-                                       after_marker_id)) {
-    /* Re-read only the failed identity selected for this turn. Preserve its
-     * actual error for the caller; other damaged bodies cannot pin that turn.
-     * A concurrent repair must still satisfy expiry/capacity before deletion.
-     */
-    lc_pouch_outbox_retention_marker_cleanup(pouch, out);
-    rc = lc_pouch_outbox_retention_marker_read(pouch, directory, failed_name,
-                                               out, error);
-    if (rc == LC_POUCH_OUTBOX_DEAD_LETTER_RECLAIM_MISSING) {
-      lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-    }
-    if (rc == LC_OK && out->marker_id != NULL && !capacity_exceeded &&
-        out->due_at_unix > now_unix) {
-      if (*next_due_unix == 0 || out->due_at_unix < *next_due_unix)
-        *next_due_unix = out->due_at_unix;
-      lc_pouch_outbox_retention_marker_cleanup(pouch, out);
-    }
-    strcpy(out->selected_id, failed_name);
-  } else if (out->marker_id != NULL) {
-    strcpy(out->selected_id, out->marker_id);
-  }
-  out->queued_count = count;
-  out->queued_bytes = bytes;
-
-cleanup:
-  if (dir != NULL)
-    (void)closedir(dir);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &oldest);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &oldest_after);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &oldest_other);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &earliest);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &due_first);
-  lc_pouch_outbox_retention_marker_cleanup(pouch, &due_after);
-  lc_free_with_allocator(&pouch->allocator, directory);
-  return rc;
-}
-
-int lc_pouch_outbox_retention_marker_remove(lc_pouch *pouch, const char *ns,
-                                            int kind, const char *marker_id,
-                                            lc_pouch_unix_seconds due_at_unix,
-                                            lc_error *error) {
-  char *directory;
-  char *path;
-  int rc;
-
-  directory = NULL;
-  path = NULL;
-  rc = lc_pouch_outbox_retention_marker_path(
-      pouch, ns, kind, marker_id, due_at_unix, 0, &directory, &path, error);
-  if (rc == LC_OK && unlink(path) != 0 && errno != ENOENT) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to remove pouch outbox retention marker",
-                      strerror(errno), path, "pouch");
-  }
-  if (rc == LC_OK) {
-    rc = lc_pouch_path_fsync_directory(
-        directory, "failed to sync pouch outbox retention directory", error);
   }
   lc_free_with_allocator(&pouch->allocator, directory);
   lc_free_with_allocator(&pouch->allocator, path);
@@ -2441,16 +1029,22 @@ enum {
   LC_POUCH_COMPACTION_TERMINAL,
   LC_POUCH_COMPACTION_RETENTION,
   LC_POUCH_COMPACTION_COLLECTION,
+  LC_POUCH_COMPACTION_STORAGE_ORDINARY,
   LC_POUCH_COMPACTION_SOURCE_COUNT
 };
 
+static int lc_pouch_compaction_source_count(lc_pouch *pouch) {
+  return pouch->storage.ops && pouch->storage.ops->maintenance
+             ? LC_POUCH_COMPACTION_SOURCE_COUNT
+             : LC_POUCH_COMPACTION_SOURCE_COUNT - 1;
+}
 static int lc_pouch_compaction_take_source_turn(lc_pouch *pouch) {
   int source;
 
   pthread_mutex_lock(&pouch->compaction_mutex);
   source = pouch->compaction_source_turn;
   pouch->compaction_source_turn =
-      (source + 1) % LC_POUCH_COMPACTION_SOURCE_COUNT;
+      (source + 1) % lc_pouch_compaction_source_count(pouch);
   pthread_mutex_unlock(&pouch->compaction_mutex);
   return source;
 }
@@ -2485,6 +1079,11 @@ static int lc_pouch_compaction_take_collection_namespace(lc_pouch *pouch,
   return rc;
 }
 
+#ifdef LOCKDC_TEST_BUILD
+void (*lc_pouch_test_compaction_observe)(
+    const char *ns, const lc_pouch_maintenance_result *result, int rc);
+#endif
+
 static void lc_pouch_compaction_run_pass(lc_pouch *pouch) {
   char *ns;
   int terminal_reclaim;
@@ -2502,12 +1101,17 @@ static void lc_pouch_compaction_run_pass(lc_pouch *pouch) {
   rc = LC_OK;
   /* One fair, work-conserving rotation. Advance before discovery so a failed
    * source cannot keep the next pass; inspect each source at most once. */
-  for (attempt = 0;
-       attempt < LC_POUCH_COMPACTION_SOURCE_COUNT && rc == LC_OK && ns == NULL;
+  for (attempt = 0; attempt < lc_pouch_compaction_source_count(pouch) &&
+                    rc == LC_OK && ns == NULL;
        ++attempt) {
     switch (lc_pouch_compaction_take_source_turn(pouch)) {
     case LC_POUCH_COMPACTION_QUEUED:
       rc = lc_pouch_compaction_take_namespace(pouch, &ns, &terminal_reclaim);
+      break;
+    case LC_POUCH_COMPACTION_STORAGE_ORDINARY:
+      rc = lc_pouch_storage_work_take(pouch, LC_POUCH_STORAGE_WORK_ORDINARY,
+                                      &pouch->maintenance_namespace_cursor, &ns,
+                                      &error);
       break;
     case LC_POUCH_COMPACTION_TERMINAL:
       rc = lc_pouch_terminal_reclaim_marker_take(pouch, &ns, &error);
@@ -2561,8 +1165,13 @@ static void lc_pouch_compaction_run_pass(lc_pouch *pouch) {
     memset(&result, 0, sizeof(result));
     options.ns = ns;
     options.terminal_reclaim = terminal_reclaim;
+    options.background = 1;
     lc_error_init(&maintenance_error);
     rc = lc_pouch_maintenance_run(pouch, &options, &result, &maintenance_error);
+#ifdef LOCKDC_TEST_BUILD
+    if (lc_pouch_test_compaction_observe)
+      lc_pouch_test_compaction_observe(ns, &result, rc);
+#endif
     if (rc != LC_OK) {
       pslog_field fields[4];
 
@@ -2571,7 +1180,8 @@ static void lc_pouch_compaction_run_pass(lc_pouch *pouch) {
       fields[2] = lc_log_code_field(&maintenance_error);
       fields[3] = lc_log_str_field("detail", maintenance_error.detail);
       lc_log_warn(pouch->logger, "compaction.background.error", fields, 4U);
-    } else if (result.cleanup_pending_count != 0UL) {
+    } else if (result.cleanup_pending_count != 0UL &&
+               !lc_pouch_compaction_stopping(pouch)) {
       lc_error queue_error;
       int queued;
 
@@ -2613,46 +1223,141 @@ size_t lc_pouch_test_compaction_queue_count(lc_pouch *pouch) {
 }
 #endif
 
+static int compaction_due(const struct timespec *now,
+                          const struct timespec *deadline) {
+  return now->tv_sec > deadline->tv_sec ||
+         (now->tv_sec == deadline->tv_sec && now->tv_nsec >= deadline->tv_nsec);
+}
+static void compaction_pressure_deadline(struct timespec *deadline,
+                                         unsigned int delay_ms) {
+  (void)clock_gettime(CLOCK_REALTIME, deadline);
+  deadline->tv_nsec += delay_ms * 1000000L;
+  if (deadline->tv_nsec >= 1000000000L) {
+    ++deadline->tv_sec;
+    deadline->tv_nsec -= 1000000000L;
+  }
+}
+int lc_pouch_compaction_capacity_turn(lc_pouch *pouch,
+                                      lc_pouch_compaction_capacity *state,
+                                      unsigned int *delay) {
+  const lc_pouch_storage_maintenance_ops *ops = pouch->storage.ops->maintenance;
+  lc_pouch_storage_capacity sample = {0};
+  int rc, run, unchanged, mutated;
+
+  rc = ops->capacity_pressure(pouch->storage.context, state->draining, &sample,
+                              NULL);
+  if (rc != LC_OK && rc != LC_ERR_PENDING)
+    return 0;
+  mutated = sample.activity != state->activity;
+  if (sample.pressured ||
+      (state->draining &&
+       (mutated || (rc == LC_OK && sample.available > state->available)))) {
+    state->draining = 1;
+    state->quiet_turns = 2 * lc_pouch_compaction_source_count(pouch);
+  }
+  state->activity = sample.activity;
+  run = rc == LC_OK && (sample.pressured || state->quiet_turns);
+  if (rc == LC_ERR_PENDING) {
+    /* A contender still owns the allocator. Retry the probe without starting
+     * a pass that may park on that authority with a namespace held. */
+    if (state->busy < 32)
+      ++state->busy;
+    if (mutated)
+      state->stalled = 0;
+  } else {
+    int advisory = sample.pressured && !sample.urgent;
+    state->busy = 0;
+    /* New history can create reclaimable work while writers consume each
+     * gain in headroom before the next sample. Back off only on idle stalls. */
+    if (!sample.pressured || advisory != state->advisory || mutated ||
+        sample.available > state->available)
+      state->stalled = 0;
+    else if (state->stalled < 32)
+      ++state->stalled;
+    state->available = run ? sample.available : 0;
+    state->advisory = advisory;
+    if (!sample.pressured) {
+      /* One observation after the final turn confirms that it made no
+       * headroom gain and that a peer did not publish in the meantime. */
+      if (state->quiet_turns)
+        --state->quiet_turns;
+      else
+        state->draining = 0;
+    }
+  }
+  /* An early hint admits work at the normal probe cadence. Use the fast
+   * retry burst only near exhaustion, or while waiting for the first
+   * verified sample of a newly raised hint. */
+  if (sample.pressured) {
+    unchanged = state->stalled > state->busy ? state->stalled : state->busy;
+    if (state->advisory) {
+      if (unchanged >= lc_pouch_compaction_source_count(pouch))
+        *delay = 1000;
+    } else if (unchanged < 8)
+      *delay = 5;
+    else if (unchanged < 16)
+      *delay = 25;
+    else if (unchanged < 32)
+      *delay = 100;
+    else
+      *delay = 1000;
+  }
+  return run;
+}
 static void *lc_pouch_compaction_worker(void *arg) {
-  lc_pouch *pouch;
-  int armed;
-
-  pouch = (lc_pouch *)arg;
-  armed = 0;
+  lc_pouch *pouch = arg;
+  const lc_pouch_storage_maintenance_ops *ops =
+      pouch->storage.ops ? pouch->storage.ops->maintenance : NULL;
+  int probes_pressure = ops && ops->capacity_pressure;
+  struct timespec regular = {0}, probe = {0}, advisory = {0};
+  lc_pouch_compaction_capacity capacity = {0};
+  int armed = 0;
+  if (probes_pressure)
+    compaction_pressure_deadline(&probe, 250);
   pthread_mutex_lock(&pouch->compaction_mutex);
-  while (!pouch->compaction_stop) {
-    struct timespec deadline;
-    int wait_rc;
-
-    /* Ordinary opens stay idle; existing work or a failed hint discovery arms
-     * the same bounded cadence so transient I/O cannot lose durable work. */
-    if (!armed) {
-      while (!pouch->compaction_stop && !pouch->compaction_pending) {
-        (void)pthread_cond_wait(&pouch->compaction_cond,
-                                &pouch->compaction_mutex);
-      }
-      if (pouch->compaction_stop) {
-        break;
-      }
-      pouch->compaction_pending = 0;
+  while (!lc_pouch_compaction_stopping(pouch)) {
+    struct timespec now;
+    const struct timespec *wake;
+    int regular_due, probe_due, capacity_due = 0;
+    unsigned int pressure_delay = 250;
+    if (!armed && pouch->compaction_pending) {
       armed = 1;
+      lc_pouch_compaction_deadline(pouch, &regular);
     }
-    lc_pouch_compaction_deadline(pouch, &deadline);
-    wait_rc = 0;
-    while (!pouch->compaction_stop && wait_rc != ETIMEDOUT) {
-      wait_rc = pthread_cond_timedwait(&pouch->compaction_cond,
-                                       &pouch->compaction_mutex, &deadline);
-      if (pouch->compaction_pending) {
-        /* Work is coalesced, but later writes never postpone an already
-         * scheduled bounded maintenance turn. */
-        pouch->compaction_pending = 0;
-      }
+    pouch->compaction_pending = 0;
+    wake = armed ? &regular : NULL;
+    if (probes_pressure && (!wake || compaction_due(wake, &probe)))
+      wake = &probe;
+    if (!wake) {
+      (void)pthread_cond_wait(&pouch->compaction_cond,
+                              &pouch->compaction_mutex);
+      continue;
     }
-    if (pouch->compaction_stop) {
-      break;
+    (void)clock_gettime(CLOCK_REALTIME, &now);
+    if (!compaction_due(&now, wake)) {
+      (void)pthread_cond_timedwait(&pouch->compaction_cond,
+                                   &pouch->compaction_mutex, wake);
+      continue;
     }
+    regular_due = armed && compaction_due(&now, &regular);
+    probe_due = probes_pressure && compaction_due(&now, &probe);
     pthread_mutex_unlock(&pouch->compaction_mutex);
-    lc_pouch_compaction_run_pass(pouch);
+    if (probe_due)
+      capacity_due =
+          lc_pouch_compaction_capacity_turn(pouch, &capacity, &pressure_delay);
+    /* Keep sampling headroom during the advisory window so an urgent
+     * observation can bypass it. Every pass services the same work sources. */
+    if ((regular_due || (capacity_due && (!capacity.advisory ||
+                                          compaction_due(&now, &advisory)))) &&
+        !lc_pouch_compaction_stopping(pouch)) {
+      lc_pouch_compaction_run_pass(pouch);
+      if (armed)
+        lc_pouch_compaction_deadline(pouch, &regular);
+      if (probes_pressure)
+        compaction_pressure_deadline(&advisory, 1000);
+    }
+    if (probe_due)
+      compaction_pressure_deadline(&probe, pressure_delay);
     pthread_mutex_lock(&pouch->compaction_mutex);
   }
   pthread_mutex_unlock(&pouch->compaction_mutex);
@@ -2750,6 +1455,23 @@ static int lc_pouch_compaction_worker_init(lc_pouch *pouch, lc_error *error) {
   lc_error_cleanup(&marker_error);
   lc_free_with_allocator(&pouch->allocator, pending_namespace);
   lc_free_with_allocator(&pouch->allocator, retention_cursor);
+  if (pouch->storage.ops && pouch->storage.ops->maintenance) {
+    pending_namespace = retention_cursor = NULL;
+    lc_error_init(&marker_error);
+    rc = pouch->storage.ops->maintenance->hint_next(
+        pouch->storage.context, LC_POUCH_STORAGE_WORK_ORDINARY, NULL,
+        &pending_namespace, &retention_cursor, &marker_error);
+    if (rc != LC_OK || pending_namespace != NULL)
+      pouch->compaction_pending = 1;
+    if (rc != LC_OK) {
+      pslog_field field = lc_log_error_field("error", &marker_error);
+      lc_log_warn(pouch->logger, "compaction.ordinary.discovery.error", &field,
+                  1U);
+    }
+    lc_error_cleanup(&marker_error);
+    lc_free_with_allocator(&pouch->allocator, pending_namespace);
+    lc_free_with_allocator(&pouch->allocator, retention_cursor);
+  }
   pthread_rc = pthread_create(&pouch->compaction_thread, NULL,
                               lc_pouch_compaction_worker, pouch);
   if (pthread_rc != 0) {
@@ -2761,15 +1483,38 @@ static int lc_pouch_compaction_worker_init(lc_pouch *pouch, lc_error *error) {
   return LC_OK;
 }
 
-static void lc_pouch_compaction_worker_close(lc_pouch *pouch) {
-  if (pouch == NULL) {
-    return;
-  }
+int lc_pouch_runtime_start_maintenance(lc_pouch *pouch, lc_error *error) {
+  const lc_pouch_storage_maintenance_ops *ops;
+  if (!pouch || pouch->compaction_mutex_initialized)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "maintenance worker requires an initialized runtime "
+                        "without an existing worker",
+                        NULL, NULL, "pouch");
+  ops = pouch->storage.ops ? pouch->storage.ops->maintenance : NULL;
+  if (pouch->storage.ops && pouch->background_compaction_enabled &&
+      (!ops || !ops->hint_ensure || !ops->hint_remove || !ops->hint_next ||
+       !ops->state_run || !ops->collections_run))
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                        "storage owner has no complete maintenance capability",
+                        NULL, NULL, "pouch");
+  return lc_pouch_compaction_worker_init(pouch, error);
+}
+
+int lc_pouch_compaction_stopping(const lc_pouch *pouch) {
+  return __atomic_load_n(&pouch->compaction_stop, __ATOMIC_ACQUIRE);
+}
+
+static void lc_pouch_compaction_request_stop(lc_pouch *pouch) {
   if (pouch->compaction_thread_started) {
     pthread_mutex_lock(&pouch->compaction_mutex);
-    pouch->compaction_stop = 1;
+    __atomic_store_n(&pouch->compaction_stop, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&pouch->compaction_cond);
     pthread_mutex_unlock(&pouch->compaction_mutex);
+  }
+}
+
+static void lc_pouch_compaction_worker_close(lc_pouch *pouch) {
+  if (pouch->compaction_thread_started) {
     pthread_join(pouch->compaction_thread, NULL);
     pouch->compaction_thread_started = 0;
   }
@@ -2799,18 +1544,25 @@ static void lc_pouch_compaction_worker_close(lc_pouch *pouch) {
   pouch->state_retention_marker_cursor = NULL;
   lc_free_with_allocator(&pouch->allocator, pouch->collection_namespace_cursor);
   pouch->collection_namespace_cursor = NULL;
+  lc_free_with_allocator(&pouch->allocator,
+                         pouch->maintenance_namespace_cursor);
+  pouch->maintenance_namespace_cursor = NULL;
   pouch->compaction_namespace_count = 0U;
   pouch->compaction_namespace_capacity = 0U;
 }
 
 void lc_pouch_compaction_note_mutation(lc_pouch *pouch, const char *ns,
                                        int terminal) {
+  const lc_pouch_storage_maintenance_ops *ops;
   lc_error error;
   int queued;
 
   if (pouch == NULL || ns == NULL || ns[0] == '\0') {
     return;
   }
+  ops = pouch->storage.ops ? pouch->storage.ops->maintenance : NULL;
+  if (ops && ops->note_mutation)
+    ops->note_mutation(pouch->storage.context);
   lc_error_init(&error);
   queued = 0;
   if (!pouch->background_compaction_enabled ||
@@ -2858,6 +1610,23 @@ int lc_pouch_compaction_note_history_advanced(lc_pouch *pouch, const char *ns,
   if (rc == LC_OK) {
     lc_pouch_compaction_note_mutation(pouch, ns, 1);
   }
+  return rc;
+}
+
+int lc_pouch_import_terminal_reclaim(lc_pouch *source, lc_pouch *target,
+                                     const char *ns, lc_error *error) {
+  char *directory = NULL, *path = NULL;
+  struct stat info;
+  int rc = lc_pouch_terminal_reclaim_marker_path(source, ns, 0, &directory,
+                                                 &path, error);
+  if (rc == LC_OK && lstat(path, &info) == 0)
+    rc = lc_pouch_terminal_reclaim_marker_write(target, ns, error);
+  else if (rc == LC_OK && errno != ENOENT)
+    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                      "failed to inspect legacy terminal reclaim marker",
+                      strerror(errno), path, "pouch");
+  lc_free_with_allocator(&source->allocator, path);
+  lc_free_with_allocator(&source->allocator, directory);
   return rc;
 }
 
@@ -3181,6 +1950,32 @@ static int lc_pouch_indexer_worker_init(lc_pouch *pouch, lc_error *error) {
   return LC_OK;
 }
 
+int lc_pouch_runtime_start_indexing(lc_pouch *pouch, lc_error *error) {
+  if (!pouch || pouch->indexer_mutex_initialized)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "index worker requires an initialized runtime without "
+                        "an existing worker",
+                        NULL, NULL, "pouch");
+  if (!pouch->query_indexing_enabled)
+    return LC_OK;
+  if (pouch->storage.ops) {
+    const lc_pouch_index_store_ops *ops;
+    void *context = NULL;
+    ops = pouch->storage.ops->query_indexes
+              ? pouch->storage.ops->query_indexes(pouch->storage.context,
+                                                  &context)
+              : NULL;
+    if (!ops || !context || !ops->open || !ops->close || !ops->replace ||
+        !ops->remove || !ops->signature || !ops->prune || !ops->prepare ||
+        !ops->publish || !ops->dispose || !ops->acquire || !ops->release)
+      return lc_error_set(
+          error, LC_ERR_UNSUPPORTED, 0L,
+          "storage owner has no complete query-index capability", NULL, NULL,
+          "pouch");
+  }
+  return lc_pouch_indexer_worker_init(pouch, error);
+}
+
 static void lc_pouch_indexer_worker_close(lc_pouch *pouch) {
   if (pouch == NULL) {
     return;
@@ -3378,150 +2173,27 @@ int lc_pouch_fsync_commit(lc_pouch *pouch, int fd, lc_error *error) {
   return LC_OK;
 }
 
+uint32_t lc_pouch_queue_watch_observe(lc_pouch *pouch) {
+  if (pouch && pouch->queue_watch_enabled && pouch->storage.ops &&
+      pouch->storage.ops->queue_observe)
+    return pouch->storage.ops->queue_observe(pouch->storage.context);
+  return 0;
+}
 int lc_pouch_queue_watch_wait(lc_pouch *pouch, const char *ns,
-                              const char *queue, uint64_t timeout_ms) {
-#if defined(__linux__)
-  char *namespace_path;
-  char *notify_dir;
-  char *escaped_queue;
-  char *notify_leaf;
-  struct pollfd pollfd;
-  union {
-    unsigned char bytes[4096];
-    struct inotify_event alignment;
-  } events;
-  size_t leaf_len;
-  size_t offset;
-  ssize_t bytes_read;
-  int fd;
-  int watch;
-  int timeout;
-  int ready;
-  int result;
-  uint64_t timeout_ns;
-  uint64_t elapsed_ns;
-  uint64_t remaining_ns;
-  struct timespec started;
-  struct timespec now;
-  int clock_started;
-
-  if (pouch == NULL || !pouch->queue_watch_enabled || pouch->aborted ||
-      ns == NULL || ns[0] == '\0' || queue == NULL || queue[0] == '\0') {
-    return -1;
+                              const char *queue, uint32_t observed,
+                              uint64_t timeout_ms) {
+  if (pouch && pouch->storage.ops) {
+    if (!pouch->queue_watch_enabled || !pouch->storage.ops->queue_wait)
+      return -1;
+    return pouch->storage.ops->queue_wait(pouch->storage.context, ns, queue,
+                                          observed, timeout_ms);
   }
-  namespace_path =
-      lc_pouch_namespace_path(&pouch->allocator, pouch->root_path, ns);
-  notify_dir = namespace_path != NULL
-                   ? lc_pouch_path_join(&pouch->allocator, namespace_path,
-                                        "queue-notify")
-                   : NULL;
-  escaped_queue = lc_pouch_path_escape_name(&pouch->allocator, queue);
-  notify_leaf = NULL;
-  result = -1;
-  if (notify_dir == NULL || escaped_queue == NULL ||
-      strlen(escaped_queue) > SIZE_MAX - strlen(".notify") - 1U) {
-    goto cleanup;
-  }
-  leaf_len = strlen(escaped_queue) + strlen(".notify") + 1U;
-  notify_leaf = (char *)lc_alloc_with_allocator(&pouch->allocator, leaf_len);
-  if (notify_leaf == NULL) {
-    goto cleanup;
-  }
-  snprintf(notify_leaf, leaf_len, "%s.notify", escaped_queue);
-  fd = inotify_init();
-  if (fd < 0) {
-    goto cleanup;
-  }
-  watch = inotify_add_watch(fd, notify_dir,
-                            IN_MOVED_TO | IN_CREATE | IN_CLOSE_WRITE |
-                                IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
-  if (watch < 0) {
-    (void)close(fd);
-    goto cleanup;
-  }
-  result = 0;
-  timeout_ns = timeout_ms > LC_U64_MAX / (uint64_t)1000000UL
-                   ? LC_U64_MAX
-                   : timeout_ms * (uint64_t)1000000UL;
-  clock_started = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
-  memset(&pollfd, 0, sizeof(pollfd));
-  pollfd.fd = fd;
-  pollfd.events = POLLIN;
-  for (;;) {
-    if (clock_started && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
-      elapsed_ns = lc_pouch_elapsed_ns(&started, &now);
-      if (elapsed_ns >= timeout_ns) {
-        break;
-      }
-      remaining_ns = timeout_ns - elapsed_ns;
-      timeout = remaining_ns / (uint64_t)1000000UL >= (uint64_t)INT_MAX
-                    ? INT_MAX
-                    : (int)((remaining_ns + (uint64_t)999999UL) /
-                            (uint64_t)1000000UL);
-    } else {
-      timeout = timeout_ms > (uint64_t)INT_MAX ? INT_MAX : (int)timeout_ms;
-    }
-    pollfd.revents = 0;
-    ready = poll(&pollfd, 1U, timeout);
-    if (ready == 0) {
-      break;
-    }
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
-    }
-    if ((pollfd.revents & POLLIN) == 0) {
-      break;
-    }
-    bytes_read = read(fd, events.bytes, sizeof(events.bytes));
-    if (bytes_read < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      break;
-    }
-    offset = 0U;
-    while (offset + sizeof(struct inotify_event) <= (size_t)bytes_read) {
-      const struct inotify_event *event;
-      size_t event_size;
-
-      event = (const struct inotify_event *)(events.bytes + offset);
-      event_size = sizeof(*event) + event->len;
-      if (event_size > (size_t)bytes_read - offset) {
-        break;
-      }
-      if ((event->mask & (IN_Q_OVERFLOW | IN_DELETE_SELF | IN_MOVE_SELF)) !=
-              0U ||
-          (event->len > 0U && strcmp(event->name, notify_leaf) == 0)) {
-        result = 1;
-        break;
-      }
-      offset += event_size;
-    }
-    if (result != 0) {
-      break;
-    }
-  }
-  (void)inotify_rm_watch(fd, watch);
-  (void)close(fd);
-
-cleanup:
-  lc_free_with_allocator(&pouch->allocator, notify_leaf);
-  lc_free_with_allocator(&pouch->allocator, escaped_queue);
-  lc_free_with_allocator(&pouch->allocator, notify_dir);
-  lc_free_with_allocator(&pouch->allocator, namespace_path);
-  return result;
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+  return lc_pouch_multifile_queue_watch_wait(pouch, ns, queue, timeout_ms);
 #else
-  (void)pouch;
-  (void)ns;
-  (void)queue;
-  (void)timeout_ms;
   return -1;
 #endif
 }
-
 static const char *lc_pouch_option_string(const char *value,
                                           const char *fallback) {
   if (value != NULL && value[0] != '\0') {
@@ -3614,7 +2286,7 @@ static void lc_pouch_init_options(lc_pouch *pouch,
       options && options->compression && *options->compression;
 }
 
-static void lc_pouch_detect_filesystem_capabilities(lc_pouch *pouch) {
+void lc_pouch_detect_filesystem_capabilities(lc_pouch *pouch) {
 #if defined(__linux__)
   struct statfs st;
 
@@ -3639,7 +2311,7 @@ static void lc_pouch_detect_filesystem_capabilities(lc_pouch *pouch) {
 }
 
 static int lc_pouch_queue_watch_supported(const lc_pouch *pouch) {
-#if defined(__linux__)
+#if defined(__linux__) && defined(LC_POUCH_MULTIFILE_RUNTIME)
   return pouch != NULL && pouch->filesystem_capabilities_known &&
          !pouch->filesystem_is_nfs;
 #else
@@ -3697,7 +2369,10 @@ static int lc_pouch_write_root_manifest(lc_pouch *pouch, lc_error *error) {
   snprintf(manifest, sizeof(manifest),
            "layout=%s\nversion=%lu\ncompression=%s\ncrypto=%s\n"
            "crypto_key_id=%s\ncollection_head_bytes=%u\n",
-           LC_POUCH_LAYOUT_NAME, LC_POUCH_LAYOUT_VERSION, pouch->compression,
+           LC_POUCH_LAYOUT_NAME,
+           pouch->legacy_state_format ? LC_POUCH_LEGACY_LAYOUT_VERSION
+                                      : LC_POUCH_LAYOUT_VERSION,
+           pouch->compression,
            lc_pouch_crypto_enabled(pouch->crypto) ? "encrypted" : "plaintext",
            crypto_key_id != NULL ? crypto_key_id : "",
            LC_COLLECTION_HEAD_BYTES);
@@ -3995,135 +2670,7 @@ static int lc_pouch_root_has_namespace_entries(lc_pouch *pouch, int *out,
   return LC_OK;
 }
 
-/*
- * Exclusive Pouch pays this bounded, read-only cache construction at open so
- * its first query does not decode immutable segment readers. Plain shared
- * roots remain lazy to keep their optional multi-writer resident footprint
- * bounded. Transformed roots retain their existing eager warming in either
- * writer mode.
- */
-static int lc_pouch_warm_open_namespaces(lc_pouch *pouch, lc_error *error) {
-  char *namespaces_path;
-  DIR *dir;
-  struct dirent *entry;
-  unsigned long namespace_count;
-  int saved_errno;
-  int rc;
-
-  if (pouch == NULL || (!lc_pouch_single_writer_enabled(pouch) &&
-                        !lc_pouch_crypto_enabled(pouch->crypto) &&
-                        !lc_pouch_crypto_compression_enabled(pouch->crypto))) {
-    return LC_OK;
-  }
-  namespaces_path =
-      lc_pouch_path_join(&pouch->allocator, pouch->root_path, "namespaces");
-  if (namespaces_path == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch namespaces path", NULL, NULL,
-                        NULL);
-  }
-  dir = opendir(namespaces_path);
-  if (dir == NULL) {
-    saved_errno = errno;
-    lc_free_with_allocator(&pouch->allocator, namespaces_path);
-    if (saved_errno == ENOENT) {
-      pslog_field fields[1];
-
-      fields[0] = lc_log_str_field("reason", "namespaces-missing");
-      lc_log_debug(pouch->logger, "cache.load.skip", fields, 1U);
-      return LC_OK;
-    }
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to scan pouch namespaces",
-                        strerror(saved_errno), NULL, "pouch");
-  }
-  rc = LC_OK;
-  saved_errno = 0;
-  namespace_count = 0UL;
-  {
-    pslog_field fields[2];
-
-    fields[0] =
-        lc_log_bool_field("crypto", lc_pouch_crypto_enabled(pouch->crypto));
-    fields[1] = lc_log_bool_field(
-        "compression", lc_pouch_crypto_compression_enabled(pouch->crypto));
-    lc_log_debug(pouch->logger, "cache.load.start", fields, 2U);
-  }
-  while (rc == LC_OK) {
-    char *ns;
-    lc_error warm_error;
-    int index_rc;
-    int state_rc;
-
-    errno = 0;
-    entry = readdir(dir);
-    if (entry == NULL) {
-      saved_errno = errno;
-      break;
-    }
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-      continue;
-    }
-    ns = lc_pouch_path_unescape_name(&pouch->allocator, entry->d_name);
-    if (ns == NULL) {
-      continue;
-    }
-    lc_error_init(&warm_error);
-    state_rc = lc_pouch_state_warm_namespace(pouch, ns, &warm_error);
-    if (state_rc != LC_OK) {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_error_field("error", &warm_error);
-      fields[2] = lc_log_code_field(&warm_error);
-      lc_log_warn(pouch->logger, "cache.load.state.error", fields, 3U);
-    }
-    lc_error_cleanup(&warm_error);
-    lc_error_init(&warm_error);
-    index_rc = LC_OK;
-    if (pouch->query_indexing_enabled) {
-      index_rc = lc_pouch_query_index_warm_namespace(pouch, ns, &warm_error);
-    }
-    if (index_rc != LC_OK) {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_error_field("error", &warm_error);
-      fields[2] = lc_log_code_field(&warm_error);
-      lc_log_warn(pouch->logger, "cache.load.index.error", fields, 3U);
-    }
-    lc_error_cleanup(&warm_error);
-    {
-      pslog_field fields[3];
-
-      fields[0] = lc_log_str_field("ns", ns);
-      fields[1] = lc_log_bool_field("state_ok", state_rc == LC_OK);
-      fields[2] = lc_log_bool_field("index_ok", index_rc == LC_OK);
-      lc_log_debug(pouch->logger, "cache.load.namespace", fields, 3U);
-    }
-    namespace_count++;
-    lc_free_with_allocator(&pouch->allocator, ns);
-  }
-  if (closedir(dir) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to scan pouch namespaces",
-                      strerror(errno != 0 ? errno : EIO), NULL, "pouch");
-  } else if (rc == LC_OK && saved_errno != 0) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to scan pouch namespaces", strerror(saved_errno),
-                      NULL, "pouch");
-  }
-  lc_free_with_allocator(&pouch->allocator, namespaces_path);
-  if (rc == LC_OK) {
-    pslog_field fields[1];
-
-    fields[0] = lc_log_u64_field("count", namespace_count);
-    lc_log_debug(pouch->logger, "cache.load.complete", fields, 1U);
-  }
-  return rc;
-}
-
-static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
+static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch, int allow_legacy,
                                               int *write_manifest,
                                               lc_error *error) {
   char stored_key_id[128];
@@ -4175,11 +2722,15 @@ static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
                         "pouch root manifest layout is unsupported", NULL, NULL,
                         "pouch");
   }
-  if (stored_version != LC_POUCH_LAYOUT_VERSION) {
+  if (stored_version != LC_POUCH_LAYOUT_VERSION &&
+      !(allow_legacy && stored_version == LC_POUCH_LEGACY_LAYOUT_VERSION)) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch root manifest version is unsupported", NULL,
                         NULL, "pouch");
   }
+  pouch->legacy_state_format = stored_version == LC_POUCH_LEGACY_LAYOUT_VERSION;
+  if (pouch->legacy_state_format)
+    *write_manifest = 0;
   if (!found_crypto_mode) {
     has_namespace_entries = 0;
     rc = lc_pouch_root_has_namespace_entries(pouch, &has_namespace_entries,
@@ -4228,34 +2779,31 @@ static int lc_pouch_validate_root_crypto_mode(lc_pouch *pouch,
         "pouch plaintext root manifest cannot contain crypto key id", NULL,
         NULL, "pouch");
   }
-  if (strcmp(stored_mode, "encrypted") != 0) {
+  if (strcmp(stored_mode, "encrypted") == 0) {
+    if (stored_key_id[0] == '\0') {
+      return lc_error_set(
+          error, LC_ERR_INVALID, 0L,
+          "pouch encrypted root manifest requires crypto key id", NULL, NULL,
+          "pouch");
+    }
+    rc = lc_pouch_crypto_key_id(pouch->crypto, &requested_key_id, error);
+    if (rc != LC_OK)
+      return rc;
+    rc = strcmp(stored_key_id, requested_key_id);
+    lc_free_with_allocator(NULL, requested_key_id);
+    if (rc != 0) {
+      return lc_error_set(
+          error, LC_ERR_INVALID, 0L,
+          "pouch root crypto key does not match initialized encrypted root",
+          NULL, NULL, "pouch");
+    }
+  }
+  if (!pouch->legacy_state_format) {
     rc = lc_pouch_prepare_collection_heads(pouch, collection_head_bytes, error);
     if (rc != LC_OK)
       return rc;
     *write_manifest = collection_head_bytes != LC_COLLECTION_HEAD_BYTES;
-    return lc_pouch_resolve_compression(pouch, stored_compression, error);
   }
-  if (stored_key_id[0] == '\0') {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch encrypted root manifest requires crypto key id",
-                        NULL, NULL, "pouch");
-  }
-  rc = lc_pouch_crypto_key_id(pouch->crypto, &requested_key_id, error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  if (strcmp(stored_key_id, requested_key_id) != 0) {
-    lc_free_with_allocator(NULL, requested_key_id);
-    return lc_error_set(
-        error, LC_ERR_INVALID, 0L,
-        "pouch root crypto key does not match initialized encrypted root", NULL,
-        NULL, "pouch");
-  }
-  lc_free_with_allocator(NULL, requested_key_id);
-  rc = lc_pouch_prepare_collection_heads(pouch, collection_head_bytes, error);
-  if (rc != LC_OK)
-    return rc;
-  *write_manifest = collection_head_bytes != LC_COLLECTION_HEAD_BYTES;
   return lc_pouch_resolve_compression(pouch, stored_compression, error);
 }
 
@@ -4314,7 +2862,8 @@ static void lc_pouch_root_manifest_unlock(int fd) {
   close(fd);
 }
 
-static int lc_pouch_ensure_root(lc_pouch *pouch, lc_error *error) {
+static int lc_pouch_ensure_root(lc_pouch *pouch, int allow_legacy,
+                                lc_error *error) {
   char *namespaces_path;
   int manifest_mutex_locked;
   int write_manifest;
@@ -4348,7 +2897,8 @@ static int lc_pouch_ensure_root(lc_pouch *pouch, lc_error *error) {
   shared = pouch->writer_root_lock_mode == LC_POUCH_WRITER_ROOT_LOCK_SHARED;
   rc = lc_pouch_root_manifest_lock(pouch, &lock_fd, error);
   if (rc == LC_OK) {
-    rc = lc_pouch_validate_root_crypto_mode(pouch, &write_manifest, error);
+    rc = lc_pouch_validate_root_crypto_mode(pouch, allow_legacy,
+                                            &write_manifest, error);
   }
   if (rc == LC_OK)
     rc = lc_pouch_path_ensure_directory(
@@ -4935,16 +3485,12 @@ static void lc_pouch_writer_presence_stop_abrupt(lc_pouch *pouch) {
   lc_pouch_writer_presence_stop_internal(pouch, 0);
 }
 
-int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
-                  const lc_pouch_open_options *options, lc_pouch **out,
-                  lc_error *error) {
+int lc_pouch_runtime_open(const char *root_path, const lc_allocator *allocator,
+                          const lc_pouch_open_options *options, lc_pouch **out,
+                          lc_error *error) {
   lc_pouch *pouch;
-  lc_pouch_crypto_open_options crypto_options;
-  int requested_single_writer;
   int pthread_rc;
-  int rc;
   size_t key_mutex_index;
-  struct stat root_stat;
 
   if (root_path == NULL || root_path[0] == '\0' || out == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -4952,6 +3498,12 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
                         NULL);
   }
   *out = NULL;
+  /* Plaintext roots also hash payloads. Finish library initialization before
+   * independent writers can race libcrypto's first allocation. */
+  if (OPENSSL_init_crypto(OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL) != 1)
+    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to initialize pouch crypto library", NULL, NULL,
+                        "pouch");
   pouch = (lc_pouch *)lc_calloc_with_allocator(allocator, 1U, sizeof(*pouch));
   if (pouch == NULL) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
@@ -5018,6 +3570,14 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
                         strerror(pthread_rc), NULL, "pouch");
   }
   pouch->query_doc_table_cache_mutex_initialized = 1;
+  pthread_rc = pthread_mutex_init(&pouch->query_artifact_cache_mutex, NULL);
+  if (pthread_rc != 0) {
+    lc_pouch_close(pouch);
+    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to initialize pouch artifact cache mutex",
+                        strerror(pthread_rc), NULL, "pouch");
+  }
+  pouch->query_artifact_cache_mutex_initialized = 1;
   pthread_rc = pthread_mutex_init(&pouch->source_cache_mutex, NULL);
   if (pthread_rc != 0) {
     lc_pouch_close(pouch);
@@ -5054,8 +3614,6 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
                         "failed to copy pouch root path", NULL, NULL, NULL);
   }
   lc_pouch_init_options(pouch, options);
-  requested_single_writer = pouch->single_writer;
-  pouch->single_writer = 0;
   pouch->single_writer_epoch = 1U;
   pouch->base_logger = options != NULL && options->logger != NULL
                            ? options->logger
@@ -5097,6 +3655,29 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
                         "pouch compression must be none or zlib", NULL, NULL,
                         "pouch");
   }
+  *out = pouch;
+  return LC_OK;
+}
+
+int lc_pouch_prepare_multifile(const char *root_path,
+                               const lc_allocator *allocator,
+                               const lc_pouch_open_options *options, int create,
+                               lc_pouch **out, lc_error *error) {
+  lc_pouch *pouch = NULL;
+  lc_pouch_crypto_open_options crypto_options;
+  struct stat root_stat;
+  int requested_single_writer, rc;
+  if (out)
+    *out = NULL;
+  if (!out)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "lc_pouch_open requires output", NULL, NULL, NULL);
+  rc = lc_pouch_runtime_open(root_path, allocator, options, &pouch, error);
+  if (rc != LC_OK)
+    return rc;
+  *out = NULL;
+  requested_single_writer = pouch->single_writer;
+  pouch->single_writer = 0;
   memset(&crypto_options, 0, sizeof(crypto_options));
   if (options != NULL) {
     crypto_options.key_string = options->crypto_key;
@@ -5116,8 +3697,14 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
     lc_pouch_close(pouch);
     return rc;
   }
-  rc = lc_pouch_path_ensure_directory(
-      pouch->root_path, "failed to create pouch root directory", error);
+  if (create)
+    rc = lc_pouch_path_ensure_directory(
+        pouch->root_path, "failed to create pouch root directory", error);
+  else if (stat(pouch->root_path, &root_stat) != 0 ||
+           !S_ISDIR(root_stat.st_mode))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "migration requires a legacy pouch directory", NULL, NULL,
+                      "pouch");
   if (rc != LC_OK) {
     lc_pouch_close(pouch);
     return rc;
@@ -5127,7 +3714,7 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
     lc_pouch_close(pouch);
     return rc;
   }
-  rc = lc_pouch_ensure_root(pouch, error);
+  rc = lc_pouch_ensure_root(pouch, !create, error);
   if (rc != LC_OK) {
     lc_pouch_close(pouch);
     return rc;
@@ -5154,55 +3741,100 @@ int lc_pouch_open(const char *root_path, const lc_allocator *allocator,
     lc_pouch_close(pouch);
     return rc;
   }
-  rc = lc_pouch_control_migration_run(pouch, error);
+  if (!pouch->legacy_state_format)
+    rc = lc_pouch_control_migration_run(pouch, error);
   if (rc != LC_OK) {
     lc_pouch_close(pouch);
     return rc;
-  }
-  rc = lc_pouch_warm_open_namespaces(pouch, error);
-  if (rc != LC_OK) {
-    lc_pouch_close(pouch);
-    return rc;
-  }
-  rc = lc_pouch_compaction_worker_init(pouch, error);
-  if (rc != LC_OK) {
-    lc_pouch_close(pouch);
-    return rc;
-  }
-  if (pouch->query_indexing_enabled) {
-    rc = lc_pouch_indexer_worker_init(pouch, error);
-    if (rc != LC_OK) {
-      lc_pouch_close(pouch);
-      return rc;
-    }
   }
   *out = pouch;
-  {
-    pslog_field fields[12];
-
-    fields[0] = lc_log_str_field("path", pouch->root_path);
-    fields[1] = lc_log_str_field("query_engine", pouch->query_engine);
-    fields[2] =
-        lc_log_str_field("query_fallback_engine", pouch->query_fallback_engine);
-    fields[3] = lc_log_str_field("compression", pouch->compression);
-    fields[4] =
-        lc_log_bool_field("crypto", lc_pouch_crypto_enabled(pouch->crypto));
-    fields[5] =
-        lc_log_u64_field("segment_target_bytes", pouch->segment_target_bytes);
-    fields[6] = lc_log_bool_field("single_writer",
-                                  lc_pouch_single_writer_enabled(pouch));
-    fields[7] = lc_log_bool_field("background_compaction",
-                                  pouch->background_compaction_enabled);
-    fields[8] = lc_log_bool_field("durable_sync", pouch->durable_sync);
-    fields[9] =
-        lc_log_u64_field("indexer_flush_docs", pouch->indexer_flush_docs);
-    fields[10] = lc_log_u64_field("indexer_flush_interval_seconds",
-                                  pouch->indexer_flush_interval_seconds);
-    fields[11] =
-        lc_log_bool_field("query_indexing", pouch->query_indexing_enabled);
-    lc_log_info(pouch->logger, "open", fields, 12U);
-  }
   return LC_OK;
+}
+
+int lc_pouch_open_managed(const char *path, const lc_allocator *allocator,
+                          const lc_pouch_open_options *options, lc_pouch **out,
+                          lc_error *error) {
+#ifdef LOCKDC_POUCH_CONTAINER
+  return ps_pouch_open_managed(path, allocator, options,
+                               options && options->disable_migration, out,
+                               error);
+#else
+  (void)allocator;
+  (void)options;
+  if (out)
+    *out = NULL;
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                      "single-file Pouch is unavailable on this platform", path,
+                      "pouch_container_unavailable", "pouch");
+#endif
+}
+
+static int lc_pouch_archive_client(lc_client *client, lc_pouch **out,
+                                   lc_error *error) {
+  lc_client_handle *handle = (lc_client_handle *)client;
+  *out = NULL;
+  if (!handle)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "Pouch archive operation requires a client", NULL, NULL,
+                        "pouch");
+  if (!handle->is_pouch || !handle->pouch)
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                        "Pouch archive operation requires a local client", NULL,
+                        NULL, "pouch");
+  *out = handle->pouch;
+  return LC_OK;
+}
+
+int lc_client_pouch_backup(lc_client *client, const char *path,
+                           const lc_pouch_backup_options *options,
+                           lc_error *error) {
+  lc_pouch *pouch;
+  int rc;
+  if (client && ((lc_client_handle *)client)->pouch_follow)
+    return client->pouch_backup(client, path, options, error);
+  rc = lc_pouch_archive_client(client, &pouch, error);
+  if (rc != LC_OK)
+    return rc;
+#ifdef LOCKDC_POUCH_CONTAINER
+  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
+  if (rc == LC_OK) {
+    rc = ps_pouch_backup(pouch, path, options, error);
+    lc_pouch_writer_mode_operation_end(pouch);
+  }
+  return rc;
+#else
+  (void)options;
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                      "single-file Pouch backup is unavailable", path, NULL,
+                      "pouch");
+#endif
+}
+
+int lc_client_pouch_restore(lc_client *client, const char *path,
+                            const lc_pouch_restore_options *options,
+                            lc_string_list *affected_xa, lc_error *error) {
+  lc_pouch *pouch;
+  int rc;
+  if (affected_xa)
+    memset(affected_xa, 0, sizeof(*affected_xa));
+  if (client && ((lc_client_handle *)client)->pouch_follow)
+    return client->pouch_restore(client, path, options, affected_xa, error);
+  rc = lc_pouch_archive_client(client, &pouch, error);
+  if (rc != LC_OK)
+    return rc;
+#ifdef LOCKDC_POUCH_CONTAINER
+  rc = lc_pouch_writer_mode_operation_begin(pouch, error);
+  if (rc == LC_OK) {
+    rc = ps_pouch_restore(pouch, path, options, affected_xa, error);
+    lc_pouch_writer_mode_operation_end(pouch);
+  }
+  return rc;
+#else
+  (void)options;
+  return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                      "single-file Pouch restore is unavailable", path, NULL,
+                      "pouch");
+#endif
 }
 
 void lc_pouch_close(lc_pouch *pouch) {
@@ -5218,6 +3850,7 @@ void lc_pouch_close(lc_pouch *pouch) {
     fields[0] = lc_log_str_field("path", pouch->root_path);
     lc_log_debug(pouch->logger, "close", fields, 1U);
   }
+  lc_pouch_compaction_request_stop(pouch);
   if (pouch->aborted) {
     lc_pouch_writer_presence_stop_abrupt(pouch);
   } else {
@@ -5227,14 +3860,17 @@ void lc_pouch_close(lc_pouch *pouch) {
   lc_pouch_compaction_worker_close(pouch);
   lc_pouch_state_metadata_append_worker_close(pouch);
   lc_pouch_fsync_batcher_close(pouch);
-  if (!pouch->aborted) {
+  if (!pouch->aborted && !pouch->storage.ops) {
     lc_pouch_state_checkpoint_clean_close(pouch);
   }
   lc_pouch_state_cache_cleanup(pouch);
   lc_pouch_state_source_cache_cleanup(pouch);
   lc_pouch_query_index_cache_cleanup(pouch);
   lc_pouch_writer_root_lock_release(pouch);
-  lc_pouch_crypto_close(pouch->crypto);
+  if (pouch->storage.ops)
+    pouch->storage.ops->close(pouch->storage.context);
+  else
+    lc_pouch_crypto_close(pouch->crypto);
   lc_free_with_allocator(&allocator, pouch->crypto_key_file);
   lc_free_with_allocator(&allocator, pouch->writer_presence_path);
   lc_free_with_allocator(&allocator, pouch->writer_presence_leaf);
@@ -5264,6 +3900,9 @@ void lc_pouch_close(lc_pouch *pouch) {
   }
   if (pouch->query_doc_table_cache_mutex_initialized) {
     pthread_mutex_destroy(&pouch->query_doc_table_cache_mutex);
+  }
+  if (pouch->query_artifact_cache_mutex_initialized) {
+    pthread_mutex_destroy(&pouch->query_artifact_cache_mutex);
   }
   if (pouch->source_cache_mutex_initialized) {
     pthread_mutex_destroy(&pouch->source_cache_mutex);
@@ -5295,6 +3934,7 @@ int lc_pouch_abort(lc_pouch *pouch, lc_error *error) {
   }
   pouch->aborted = 1;
   pthread_mutex_unlock(&pouch->single_writer_mutex);
+  lc_pouch_compaction_request_stop(pouch);
   lc_pouch_writer_presence_stop_abrupt(pouch);
   lc_pouch_indexer_worker_close(pouch);
   lc_pouch_compaction_worker_close(pouch);
@@ -5591,6 +4231,16 @@ int lc_pouch_set_single_writer(lc_pouch *pouch, int enabled, lc_error *error) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch single-writer control is closed after abort",
                         NULL, NULL, "pouch");
+  }
+  if (pouch->storage.ops != NULL) {
+    mode_changed = pouch->single_writer != normalized;
+    pthread_mutex_unlock(&pouch->single_writer_mutex);
+    (void)pthread_rwlock_unlock(&pouch->writer_mode_guard);
+    return mode_changed
+               ? lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                              "container writer mode requires a reopen", NULL,
+                              NULL, "pouch")
+               : LC_OK;
   }
   had_root_lock = pouch->writer_root_lock != NULL;
   if (pouch->single_writer == normalized && had_root_lock) {
@@ -5892,8 +4542,9 @@ int lc_pouch_status_read(lc_pouch *pouch, lc_pouch_status *out,
   memset(out, 0, sizeof(*out));
   out->root_path =
       lc_strdup_with_allocator(&pouch->allocator, pouch->root_path);
-  out->layout_name =
-      lc_strdup_with_allocator(&pouch->allocator, LC_POUCH_LAYOUT_NAME);
+  out->layout_name = lc_strdup_with_allocator(
+      &pouch->allocator,
+      pouch->storage.ops ? "pouch-container" : LC_POUCH_LAYOUT_NAME);
   if (out->root_path == NULL || out->layout_name == NULL) {
     lc_pouch_status_cleanup(&pouch->allocator, out);
     return lc_error_set(error, LC_ERR_NOMEM, 0L, "failed to copy pouch status",
@@ -5988,6 +4639,8 @@ int lc_pouch_ensure_namespace(lc_pouch *pouch, const char *ns,
                         "lc_pouch_ensure_namespace requires pouch", NULL, NULL,
                         NULL);
   }
+  if (pouch->storage.ops != NULL)
+    return lc_pouch_state_recover_staged_decisions(pouch, ns, error);
   rc =
       lc_pouch_namespace_ensure(&pouch->allocator, pouch->root_path, ns, error);
   if (rc != LC_OK) {

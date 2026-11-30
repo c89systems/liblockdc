@@ -22,6 +22,20 @@ Normal host and release Make targets provision the required dependency trees
 automatically. The low-level `scripts/build.sh` helper assumes that the matching
 dependency root already exists.
 
+The normal SDK builds the single-file `pouch://` receiver and the importer
+for eligible legacy directories. To build the writable multifile receiver as
+well, configure a separate build after preparing the native dependencies.
+
+```sh
+cmake --preset debug -B build/pouch-multifile \
+  -DLOCKDC_ENABLE_POUCH_MULTIFILE=ON \
+  -DLOCKDC_DIST_DIR="$PWD/build/pouch-multifile/dist"
+cmake --build build/pouch-multifile
+```
+
+Use `pouch+multifile://` to open that receiver explicitly. See
+[Pouch settings and migration](pouch-open-settings-api.md).
+
 PostgreSQL's client/facade SDK is optional. Core builds default to
 `-DLOCKDC_BUILD_POSTGRES=OFF` and require no cpktdb installation. To prepare the
 optional provider SDK, native participant and its validation targets, use
@@ -51,10 +65,10 @@ Normal development expects:
 - rootless Podman and Python 3.9 or newer for the local Podman Kube development
   environment
 
-Every Linux build uses its matching pinned Bootlin GCC collection, including the
-compiler, linker, binutils, sysroot, headers, and runtime. The Make and CMake
-configurations provision those collections automatically; do not substitute host
-or distro cross compilers. Toolchains are shared under
+The local Linux lifecycle uses its matching pinned Bootlin GCC collection,
+including the compiler, linker, binutils, sysroot, headers, and runtime. The
+Make and CMake configurations provision those collections automatically.
+Toolchains are shared under
 `${CPKT_TOOLCHAIN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpkt/toolchains}` and
 verified dependency archives under
 `${CPKT_DEPENDENCY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpkt/deps}`.
@@ -127,7 +141,8 @@ exact core/provider commands when opening public headers directly. Run
 `make build` after `make clean` to restore the dependency headers, generated
 headers, and compilation database. For the optional PostgreSQL header, prepare
 its SDK and enable `LOCKDC_BUILD_POSTGRES=ON` as described above; keep that
-selection when running `make build`. No separate editor SDK is required.
+selection when running `make build`. The configuration parses ordinary
+`/* ... */` comments for Markdown hover and completion descriptions.
 
 Run the host release suites for the shipped x86_64 GNU and musl builds:
 
@@ -136,6 +151,17 @@ make test-host
 ```
 
 `make test` is the short alias for the sanitizer-instrumented debug suite.
+
+To run just the Pouch backup and restore regressions after `make build`:
+
+```sh
+ctest --preset debug -R '^pouch_space_backup_' --no-tests=error
+```
+
+The suite checks invalid archives, interrupted staging, concurrent writes,
+prepared XA, and client recovery. The restore fault cases inject disk
+exhaustion and sync failures before and after publication, check staging
+cleanup, and retry a blocked reopen through the same client.
 
 Run the non-host cross release suites:
 
@@ -211,6 +237,33 @@ All significant Make targets print total elapsed time on completion.
 `make format` runs `clang-format` over the C source/header tree and is also part
 of the clean-slate release pipeline.
 
+### Hosted native tests
+
+Use GitHub Actions' **Run workflow** to select an existing published ref for
+**Native correctness** or **Pouch Space macOS diagnostics**. Manual dispatch
+becomes available once the workflow reaches the default branch.
+
+| Runner | Architecture | Test filesystem |
+| --- | --- | --- |
+| Ubuntu 24.04 | x86-64 | XFS |
+| Ubuntu 26.04 ARM | AArch64 | ext4 and XFS in separate jobs |
+| macOS 15 | Apple Silicon | APFS |
+
+Each job builds the unit, integration, and E2E executables for its own CPU and
+runs them directly. The build uses `RelWithDebInfo` to exercise the full native
+unit case tables. Linux jobs verify the filesystem of the mounted checkout.
+The macOS job verifies APFS with the Pouch platform probe and uses LLVM object
+tools to retain fault injection in unit tests that use GNU linker wrapping.
+The E2E jobs run lockd and MinIO as loopback services using the fixture versions
+declared for local development. Every job runs the Lua scenarios using build-tree modules.
+The x86-64 job also runs the Linux lifecycle tests. The AArch64 jobs select
+native GCC 15 and Ubuntu's glibc 2.43 for the current GNU dependency bundle.
+Release archives and Lua rocks are built and tested through the local lifecycle.
+
+The macOS diagnostics also exchange Pouch files between Linux and macOS.
+Live NFSv4 staging checks use two independent clients mounting the same test
+export. See [NFSv4 coordination](pouch-storage.md#nfsv4-coordination).
+
 ### Worker stack budget
 
 Design library code for musl's nominal 128 KiB default worker stack. Keep
@@ -263,14 +316,18 @@ documents images, ports, endpoint exports, overrides and cleanup behavior.
 | --- | --- |
 | `include/lc/` | Public C API and version headers |
 | `src/` | Library implementation and native Lua binding |
+| `src/pouch_space/` | Single-file Pouch storage engine |
+| `tests/pouch_space/` | Storage-engine tests and APFS smoke bundle |
+| `bench/pouch_space/` | Storage-engine benchmarks |
 | `lua/` | Public Lua facade |
 | `examples/` | Runnable C and Lua examples |
 | `tests/unit/` | Unit and transport checks |
-| `tests/e2e/` | Service-backed integration tests |
+| `tests/e2e/` | End-to-end tests, including Pouch coordination on a configured NFSv4 mount |
 | `tests/fuzz/` | AFL++ and isolated-process Pouch mutation harnesses |
 | `scripts/` | Build, test, package and environment commands |
 | `devenv/` | Podman Kube service configuration and guidance |
 | `docs/` | API, storage and lifecycle guides |
+| `docs/archive/` | Multifile format and historical design references |
 
 ## Direct CMake use
 

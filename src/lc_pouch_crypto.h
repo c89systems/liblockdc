@@ -29,6 +29,11 @@ int lc_pouch_crypto_open(const lc_allocator *allocator,
                          const lc_pouch_crypto_open_options *options,
                          lc_pouch_crypto **out, char **key_file_out,
                          lc_error *error);
+/* Own an independent copy of the resolved key with a selected codec policy.
+ * A NULL source selects plaintext. Key bytes stay in private crypto state. */
+int lc_pouch_crypto_clone(const lc_allocator *, const lc_pouch_crypto *,
+                          int compression_enabled, lc_pouch_crypto **,
+                          lc_error *);
 void lc_pouch_crypto_close(lc_pouch_crypto *crypto);
 int lc_pouch_crypto_enabled(const lc_pouch_crypto *crypto);
 int lc_pouch_crypto_compression_enabled(const lc_pouch_crypto *crypto);
@@ -46,6 +51,13 @@ int lc_pouch_crypto_stream_to_fd_crc_with_compression(
     lc_pouch_crypto *crypto, const char *context, int fd, lc_source *body,
     uint64_t *plain_bytes, uint64_t *cipher_bytes, unsigned long *stored_crc,
     char **descriptor_out, int allow_compression, lc_error *error);
+/* Same bounded pull encoder, with borrowed encoded-byte destination. */
+int lc_pouch_crypto_stream_to_sink(lc_pouch_crypto *, const char *context,
+                                   lc_sink *, lc_source *,
+                                   uint64_t *plain_bytes,
+                                   uint64_t *stored_bytes,
+                                   unsigned long *stored_crc, char **descriptor,
+                                   int allow_compression, lc_error *);
 /* A synchronous producer writes bounded chunks into the borrowed sink. The
  * same codec serves pull sources and validated JSON push writers; no bridge
  * thread, spool, or whole-value buffer is needed. Failure leaves an unpublished
@@ -90,6 +102,10 @@ int lc_pouch_crypto_writer_restart(lc_pouch_crypto_writer *writer,
 /* Conservative total encoded size for a fresh unit with this writer's codec
  * settings. The bound does not allocate or inspect/retain input bytes. */
 uint64_t lc_pouch_crypto_writer_bound(lc_pouch_crypto_writer *, uint64_t);
+/* Same conservative bound before opening a producer. Descriptor ceiling is
+ * separate from encoded bytes; callers add their own framing/footer. */
+uint64_t lc_pouch_crypto_stream_bound(lc_pouch_crypto *, uint64_t,
+                                      int allow_compression, size_t *);
 void lc_pouch_crypto_writer_close(lc_pouch_crypto_writer *writer);
 int lc_pouch_crypto_produce_to_fd(lc_pouch_crypto *crypto, const char *context,
                                   int fd, lc_pouch_crypto_producer_fn producer,
@@ -116,6 +132,10 @@ int lc_pouch_crypto_rebind_descriptor(lc_pouch_crypto *crypto,
  * must be followed by verifying its binding against the expected context. */
 int lc_pouch_crypto_descriptor_same_payload(const char *, const char *,
                                             lc_error *);
+/* Compare representation flags with the requested write policy. This parses
+ * metadata only; the caller separately verifies encrypted binding identity. */
+int lc_pouch_crypto_descriptor_matches(lc_pouch_crypto *, const char *, int *,
+                                       lc_error *);
 int lc_pouch_crypto_descriptor_proof(const char *, unsigned char[32], int *,
                                      lc_error *);
 int lc_pouch_crypto_descriptor_restore(const char *, const unsigned char[32],
@@ -136,6 +156,11 @@ int lc_pouch_crypto_source_from_fd_span(lc_pouch_crypto *crypto,
                                         uint64_t offset, uint64_t length,
                                         const char *descriptor, lc_source **out,
                                         lc_error *error);
+/* Consumes a resettable bounded encoded source on success or failure. The
+ * input may retain the crypto owner until this decoded source is closed. */
+int lc_pouch_crypto_source_from_source(lc_pouch_crypto *, const char *,
+                                       const char *, lc_source *, uint64_t,
+                                       const char *, lc_source **, lc_error *);
 
 /* Operation-owned decoding scratch, reused across independent payload spans.
  * Crypto and fd are borrowed; neither is closed by clear/bind/close. Each bind

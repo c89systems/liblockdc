@@ -3,9 +3,17 @@
 
 #include "lc_pouch.h"
 #include "lc_pouch_crypto.h"
+#include "lc_pouch_storage.h"
 
 #include <pthread.h>
 #include <time.h>
+
+struct lc_client_handle;
+uint64_t lc_pouch_elapsed_ns(const struct timespec *, const struct timespec *);
+int lc_pouch_multifile_queue_watch_wait(lc_pouch *, const char *, const char *,
+                                        uint64_t);
+void lc_pouch_multifile_queue_notify(struct lc_client_handle *, const char *,
+                                     const char *);
 
 typedef struct lc_pouch_namespace_logstore lc_pouch_namespace_logstore;
 typedef struct lc_pouch_source_cache_entry lc_pouch_source_cache_entry;
@@ -27,6 +35,10 @@ typedef struct lc_pouch_state_commit_group lc_pouch_state_commit_group;
 typedef struct lc_pouch_state_metadata_append_batcher
     lc_pouch_state_metadata_append_batcher;
 typedef struct lc_pouch_writer_root_lock_entry lc_pouch_writer_root_lock_entry;
+typedef struct lc_pouch_compaction_capacity {
+  uint64_t available, activity;
+  int draining, quiet_turns, stalled, busy, advisory;
+} lc_pouch_compaction_capacity;
 typedef struct lc_pouch_indexer_pending_namespace
     lc_pouch_indexer_pending_namespace;
 
@@ -49,12 +61,18 @@ int lc_pouch_state_durable_scope_begin(lc_pouch *pouch,
 int lc_pouch_state_durable_scope_barrier(lc_pouch_state_commit_group *scope,
                                          lc_error *error);
 /* Recovery includes containers written before this thread/process's group.
- * Requires namespace mutation authority; never reads application bodies. */
+ * Requires namespace mutation authority; never reads application bodies. A
+ * typed single-file owner covers every completed publication through its root
+ * barrier, without opening namespace paths or waiting for private producers. */
 int lc_pouch_state_durable_scope_include_namespace_locked(lc_pouch *pouch,
                                                           const char *ns,
                                                           lc_error *error);
 int lc_pouch_state_durable_scope_end(lc_pouch_state_commit_group *scope,
                                      int operation_rc, lc_error *error);
+/* Force one completed namespace prefix before a control handoff. May borrow
+ * an active mutation group; its prior durability policy is restored afterward.
+ * Caller retains higher-level decision/key authority across the handoff. */
+int lc_pouch_state_sync_namespace(lc_pouch *, const char *, lc_error *);
 
 /* Exclusive roots have one in-process writer. These bounded stripes retain
  * conflicting-key serialization through durable completion without shared
@@ -155,12 +173,21 @@ typedef int (*lc_pouch_state_stage_body_prepare_fn)(
     const lc_pouch_state_read_result *staged, void *context, lc_source **body,
     lc_error *error);
 
+/* Populated by stage preparation for a typed same-key lease write. The
+ * namespace authority pins the lease identity until publication. */
+typedef struct lc_pouch_state_stage_lease {
+  const unsigned char *metadata;
+  size_t metadata_length;
+  lc_pouch_unix_seconds expires_at;
+} lc_pouch_state_stage_lease;
+
 typedef int (*lc_pouch_state_scan_summary_visit_fn)(
     const lc_pouch_state_scan_summary_entry *entry, void *context,
     lc_error *error);
 
 struct lc_pouch {
   lc_allocator allocator;
+  lc_pouch_storage storage;
   char *root_path;
   uint64_t segment_target_bytes;
   uint64_t indexer_flush_docs;
@@ -177,6 +204,7 @@ struct lc_pouch {
   int background_compaction_enabled;
   int compaction_throttling_disabled;
   int single_writer;
+  int legacy_state_format;
   int aborted;
   int queue_watch_enabled;
   int filesystem_capabilities_known;
@@ -227,6 +255,9 @@ struct lc_pouch {
   /* Owns doc-table cache lookup, publication, eviction, and query borrows. */
   pthread_mutex_t query_doc_table_cache_mutex;
   int query_doc_table_cache_mutex_initialized;
+  /* Owns packed-cache access and immutable generation-cache borrows. */
+  pthread_mutex_t query_artifact_cache_mutex;
+  int query_artifact_cache_mutex_initialized;
   pthread_mutex_t exclusive_key_mutexes[LC_POUCH_EXCLUSIVE_KEY_STRIPE_COUNT];
   size_t exclusive_key_mutex_count;
   lc_pouch_fsync_batcher *fsync_batcher;
@@ -236,13 +267,14 @@ struct lc_pouch {
   int compaction_mutex_initialized;
   int compaction_cond_initialized;
   int compaction_thread_started;
-  int compaction_stop;
+  int compaction_stop; /* Atomic cooperative stop request. */
   int compaction_pending;
   /* Next background work source, protected by compaction_mutex. Discovery
    * cursors below retain the single maintenance worker's per-source progress.
    */
   int compaction_source_turn;
   char *collection_namespace_cursor;
+  char *maintenance_namespace_cursor;
   char *state_retention_marker_cursor;
   /* Last terminal-reclaim marker selected by the background worker. The
    * durable marker remains until maintenance completes; this cursor prevents
@@ -310,6 +342,9 @@ extern void *lc_pouch_test_after_doc_table_cache_rows_attached_context;
 /* A nonzero test override shortens the resident doc-table cache for eviction
  * interleavings. Production always uses its fixed cache capacity. */
 extern size_t lc_pouch_test_doc_table_cache_capacity;
+extern lc_pouch_test_hook lc_pouch_test_after_generation_cache_borrow_hook;
+extern void *lc_pouch_test_after_generation_cache_borrow_context;
+extern size_t lc_pouch_test_generation_cache_capacity;
 /* Invoked while holding the doc-table cache mutex immediately before a
  * borrowed entry lazily initializes one decoded key. */
 extern lc_pouch_test_hook
@@ -398,6 +433,9 @@ size_t lc_pouch_test_resident_descriptor_count(lc_pouch *pouch);
 void lc_pouch_test_indexer_deadline(lc_pouch *pouch, struct timespec *deadline);
 void lc_pouch_test_compaction_run_pass(lc_pouch *pouch);
 size_t lc_pouch_test_compaction_queue_count(lc_pouch *pouch);
+/* Borrows a completed background attempt before the result is released. */
+extern void (*lc_pouch_test_compaction_observe)(
+    const char *ns, const lc_pouch_maintenance_result *result, int rc);
 char *lc_pouch_state_test_crypto_context(const lc_allocator *allocator,
                                          const char *ns, const char *key,
                                          lc_pouch_generation version,
@@ -421,6 +459,9 @@ void lc_pouch_state_shared_mutation_leave(
  * Pouch handle is exposed. Runtime control decoders intentionally remain
  * current-layout-only. */
 int lc_pouch_control_migration_run(lc_pouch *pouch, lc_error *error);
+void lc_pouch_detect_filesystem_capabilities(lc_pouch *pouch);
+int lc_pouch_control_migration_import(lc_pouch *source, lc_pouch *target,
+                                      lc_error *error);
 /** Writes best-effort exclusive-root clean checkpoints after all append fsyncs.
  * Missing or invalid checkpoints only require a cold replay; they never alter
  * durable record ordering. */
@@ -438,12 +479,18 @@ void lc_pouch_writer_mode_operation_end(lc_pouch *pouch);
  * restart; neither path scans the root at open. */
 void lc_pouch_compaction_note_mutation(lc_pouch *pouch, const char *ns,
                                        int terminal);
+int lc_pouch_compaction_stopping(const lc_pouch *);
+int lc_pouch_compaction_capacity_turn(lc_pouch *,
+                                      lc_pouch_compaction_capacity *,
+                                      unsigned int *delay_ms);
 /**
  * Persists terminal-reclaim work after a durable history cursor advances so a
  * restart can reclaim newly unpinned history without an open-time sweep.
  */
 int lc_pouch_compaction_note_history_advanced(lc_pouch *pouch, const char *ns,
                                               lc_error *error);
+int lc_pouch_import_terminal_reclaim(lc_pouch *source, lc_pouch *target,
+                                     const char *ns, lc_error *error);
 /* Consumes completed terminal-reclaim work while the caller holds the same
  * namespace mutation authority used to make the reclamation decision. */
 int lc_pouch_terminal_reclaim_marker_remove(lc_pouch *pouch, const char *ns,
@@ -531,6 +578,14 @@ int lc_pouch_history_oldest_acknowledged(lc_pouch *pouch, const char *ns,
                                          int *has_consumers,
                                          lc_pouch_generation *out,
                                          lc_error *error);
+int lc_pouch_history_import(lc_pouch *source, lc_pouch *target, const char *ns,
+                            lc_error *);
+int lc_pouch_history_mark_restored(lc_pouch *, const char *ns, lc_error *);
+/* Discard implicit credentials while retaining the durable fencing counter.
+ * Explicit participants keep their coordinator recovery evidence. */
+int lc_pouch_restore_lease_metadata(const char *ns, const char *key,
+                                    const unsigned char *, size_t,
+                                    unsigned char **, size_t *, lc_error *);
 /** Schedules derived index publication after a mutation. The queue and bounded
  * normalized projection never retain a document body, and a failed derived
  * publication cannot revoke an already durable mutation. */
@@ -555,6 +610,24 @@ void lc_pouch_query_index_cache_cleanup(lc_pouch *pouch);
 int lc_pouch_state_with_namespace_lock(lc_pouch *pouch, const char *ns,
                                        lc_pouch_state_precondition_fn callback,
                                        void *context, lc_error *error);
+/* Finish a durable typed namespace callback's completed metadata revisions
+ * before releasing its authority. The callback performs only internal work. */
+int lc_pouch_state_with_namespace_durable_batch(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error);
+/* Cover a phase of independent typed metadata changes with one root sync.
+ * The caller holds namespace authority and has committed any dependencies. */
+int lc_pouch_state_finish_locked_durable_batch(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error);
+int lc_pouch_state_with_background_namespace_lock(
+    lc_pouch *pouch, const char *ns, lc_pouch_state_precondition_fn callback,
+    void *context, lc_error *error);
+/* Typed physical maintenance can serialize a marker selection with logical
+ * writers using the authority alone. The callback verifies its own inputs. */
+int lc_pouch_state_with_namespace_authority(
+    lc_pouch *pouch, const char *ns, enum lc_pouch_namespace_lock_policy,
+    lc_pouch_state_precondition_fn callback, void *context, lc_error *error);
 /** Non-zero when this thread currently holds a namespace lock for `pouch`. */
 int lc_pouch_state_namespace_lock_held_by_current_thread(lc_pouch *pouch);
 int lc_pouch_state_with_key_lock(lc_pouch *pouch, const char *ns,
@@ -565,6 +638,16 @@ int lc_pouch_state_read_metadata_locked(lc_pouch *pouch, const char *ns,
                                         const char *key,
                                         lc_pouch_state_read_result *out,
                                         lc_error *error);
+typedef struct lc_pouch_state_object_ref {
+  const char *key;
+  lc_pouch_generation version;
+  lc_pouch_generation index_seq;
+} lc_pouch_state_object_ref;
+/* Retire the selected versions of internal objects. Missing or replaced
+ * versions are left alone. The caller retains authority over each object. */
+int lc_pouch_state_retire_objects(lc_pouch *pouch, const char *ns,
+                                  const lc_pouch_state_object_ref *objects,
+                                  size_t count, lc_error *error);
 /**
  * Reads a full state record while the caller holds namespace mutation
  * authority. This avoids attempting to recursively acquire the namespace
@@ -572,6 +655,10 @@ int lc_pouch_state_read_metadata_locked(lc_pouch *pouch, const char *ns,
  * queue records.
  */
 int lc_pouch_state_read_locked(lc_pouch *pouch, const char *ns, const char *key,
+                               lc_pouch_state_read_result *out,
+                               lc_error *error);
+/* Capture a staged body or its metadata-only delete marker in one lookup. */
+int lc_pouch_state_read_staged(lc_pouch *pouch, const char *ns, const char *key,
                                lc_pouch_state_read_result *out,
                                lc_error *error);
 /** Writes a full state record while the caller holds the key mutation lock. */
@@ -636,6 +723,7 @@ int lc_pouch_state_stage_write_prepared(
     lc_pouch_state_write_options *options,
     lc_pouch_state_stage_prepare_fn prepare, void *prepare_context,
     lc_pouch_state_stage_body_prepare_fn body_prepare,
+    const lc_pouch_state_stage_lease *lease_update,
     lc_pouch_state_write_result *out, lc_error *error);
 /**
  * Stages metadata-only state while preserving the selected transaction-local
@@ -661,6 +749,13 @@ int lc_pouch_state_scan_summaries(lc_pouch *pouch, const char *ns,
                                   void *context,
                                   lc_pouch_state_scan_summaries_result *out,
                                   lc_error *error);
+/* A keys-only scan captures key names and query visibility without body
+ * readers. Its visitor runs after releasing the same projection guard. */
+int lc_pouch_state_scan_summaries_prefix(
+    lc_pouch *pouch, const char *ns, const char *prefix,
+    const char *start_after, size_t limit, int keys_only,
+    lc_pouch_state_scan_summary_visit_fn visitor, void *context,
+    lc_pouch_state_scan_summaries_result *out, lc_error *error);
 int lc_pouch_state_scan_summary_read_body(
     lc_pouch *pouch, const char *ns,
     const lc_pouch_state_scan_summary_entry *entry, int cache_completed_body,
@@ -671,8 +766,10 @@ void lc_pouch_state_scan_summaries_result_cleanup(
 int lc_pouch_fsync_commit(lc_pouch *pouch, int fd, lc_error *error);
 int lc_pouch_fsync_batcher_init(lc_pouch *pouch, lc_error *error);
 void lc_pouch_fsync_batcher_close(lc_pouch *pouch);
+uint32_t lc_pouch_queue_watch_observe(lc_pouch *pouch);
 int lc_pouch_queue_watch_wait(lc_pouch *pouch, const char *ns,
-                              const char *queue, uint64_t timeout_ms);
+                              const char *queue, uint32_t observed,
+                              uint64_t timeout_ms);
 /** Converts a durable Pouch byte count for generic C API response fields. */
 int lc_pouch_size_to_public_long(uint64_t size, long *out, lc_error *error);
 

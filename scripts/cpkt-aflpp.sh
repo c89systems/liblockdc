@@ -107,6 +107,8 @@ ensure_locked() {
   [[ -d "$src" ]] || die "unexpected archive layout: $archive_name"
   (
     cd "$src"; local helper="$r/lib/afl"
+    # AFL++ uses implicit object rules disabled by the parent Makefile.
+    unset MAKEFLAGS MFLAGS
     make -j1 NO_PYTHON=1 CC="$cc" CXX="$cxx" PREFIX="$tmp/root" HELPER_PATH="$helper" BIN_PATH="$tmp/root/bin" afl-fuzz afl-showmap afl-tmin afl-gotcpu afl-analyze afl-cmin
     "$cc" -O3 -funroll-loops -fPIC -Wall -g -Iinclude -Iinstrumentation "-DAFL_PATH=\"$helper\"" "-DBIN_PATH=\"$r/bin\"" '-DLLVM_BINDIR=""' "-DVERSION=\"++$version\"" '-DLLVM_LIBDIR=""' '-DLLVM_VERSION=""' '-DAFL_CLANG_FLTO=""' '-DAFL_REAL_LD=""' '-DAFL_CLANG_LDPATH=""' '-DAFL_CLANG_FUSELD=""' "-DCLANG_BIN=\"$cc\"" "-DCLANGPP_BIN=\"$cxx\"" -DUSE_BINDIR=1 -Wno-unused-function -Wno-deprecated -c src/afl-common.c -o instrumentation/afl-common.o
     "$cc" -O3 -funroll-loops -fPIC -Wall -g -Iinclude -Iinstrumentation "-DAFL_PATH=\"$helper\"" "-DBIN_PATH=\"$r/bin\"" '-DLLVM_BINDIR=""' "-DVERSION=\"++$version\"" '-DLLVM_LIBDIR=""' '-DLLVM_VERSION=""' '-DAFL_CLANG_FLTO=""' '-DAFL_REAL_LD=""' '-DAFL_CLANG_LDPATH=""' '-DAFL_CLANG_FUSELD=""' "-DCLANG_BIN=\"$cc\"" "-DCLANGPP_BIN=\"$cxx\"" -DUSE_BINDIR=1 -Wno-unused-function -Wno-deprecated "-DAFL_INCLUDE_PATH=\"$r/include/afl\"" src/afl-cc.c instrumentation/afl-common.o -o afl-cc -DLLVM_MINOR=0 -DLLVM_MAJOR=0 -DCFLAGS_OPT="" -lm

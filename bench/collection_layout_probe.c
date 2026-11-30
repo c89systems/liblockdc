@@ -701,7 +701,7 @@ int main(int argc, char **argv) {
   if (run.latencies == NULL)
     rc = LC_ERR_NOMEM;
   (void)snprintf(raw, sizeof(raw), "%s/raw.jsonl", run.root);
-  (void)snprintf(endpoint, sizeof(endpoint), "pouch://%s", run.root);
+  (void)snprintf(endpoint, sizeof(endpoint), "pouch://%s/store", run.root);
   endpoints[0] = endpoint;
   lc_client_config_init(&config);
   lc_pouch_settings_init(&settings);
@@ -825,10 +825,14 @@ int main(int argc, char **argv) {
   if (rc == LC_OK)
     rc = layout_read_all(&run, collection, raw, 1, "verify", &error);
   if (rc == LC_OK && collection != NULL && run.compact) {
-    ((lc_client_handle *)client)->pouch->compaction_delete_grace_seconds = 0;
+    lc_client_handle *generation = NULL;
+    rc = lc_client_pin_current((lc_client_handle *)client, &generation, &error);
     maintenance.ns = "layout";
-    rc = lc_pouch_maintenance_run(((lc_client_handle *)client)->pouch,
-                                  &maintenance, &maintained, &error);
+    if (rc == LC_OK) {
+      generation->pouch->compaction_delete_grace_seconds = 0;
+      rc = lc_pouch_maintenance_run(generation->pouch, &maintenance,
+                                    &maintained, &error);
+    }
     printf("phase=automatic_compaction compacted=%lu\n",
            (unsigned long)maintained.compacted_collection_count);
     lc_pouch_maintenance_result_cleanup(NULL, &maintained);
@@ -837,8 +841,8 @@ int main(int argc, char **argv) {
     cpu = layout_time(CLOCK_PROCESS_CPUTIME_ID);
     start = layout_time(CLOCK_MONOTONIC);
     if (rc == LC_OK)
-      rc = lc_pouch_maintenance_run(((lc_client_handle *)client)->pouch,
-                                    &maintenance, &maintained, &error);
+      rc = lc_pouch_maintenance_run(generation->pouch, &maintenance,
+                                    &maintained, &error);
     printf(
         "phase=forced_compaction seconds=%.6f cpu_seconds=%.6f compacted=%lu\n",
         layout_time(CLOCK_MONOTONIC) - start,
@@ -846,6 +850,7 @@ int main(int argc, char **argv) {
         (unsigned long)maintained.compacted_collection_count);
     layout_io_report("compaction_io", &io);
     lc_pouch_maintenance_result_cleanup(NULL, &maintained);
+    lc_client_handle_release(generation);
     lc_collection_close(collection);
     collection = NULL;
     lc_client_close(client);

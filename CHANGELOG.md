@@ -1,6 +1,51 @@
 # Release notes
 
-## Unreleased
+## 0.32.0
+
+- Make single-file Pouch the default local receiver. An eligible multifile
+  directory migrates at the configured path, with retained history and pending
+  work carried forward. Set `disable_migration=true` to refuse conversion at
+  open. See [upgrade and recovery](docs/pouch-storage.md#upgrade-a-multifile-root).
+- Use Pouch layout version **2** for new stores. Migration reads previously
+  released multifile layout **1** and reconstructs key lifetimes during replay.
+- Keep writable multifile Pouch as an opt-in build
+  (`LOCKDC_ENABLE_POUCH_MULTIFILE=ON`) and endpoint (`pouch+multifile://`).
+  Single-file Pouch requires `fsync_batch_max_ops=0`.
+- Add client methods for opening the Pouch XA store and coordinator, a lease
+  method for cloning the local handle, and sink methods for inspecting discard
+  and memory sinks. XA and PostgreSQL handles expose their operations as
+  receiver methods. Existing standalone entry points remain available.
+- Provide standalone read, reset, and write operations for the source and
+  sink receiver handles.
+- Add compact online backup and atomic merge or replacement restore for
+  single-file Pouch. Archives inherit the source key by default and can use
+  a separate key. See [backup and restore](docs/pouch-backup.md).
+- Follow restored roots through existing clients, queue watches, managed
+  consumers, and outbox dispatchers. Existing leases and delivery claims
+  stay fenced. History consumers can rebuild from a pinned snapshot after
+  a merge or resume from a saved acknowledgement after replacement.
+- Add shared and exclusive application guards for writer ownership, session
+  use and metadata coordination. Process exit releases the guards. Restore
+  reports active guards at cutover and can proceed with an explicit force.
+- Use a dedicated lifetime lock byte on NFS. Publish new roots and backups
+  through a hard link when no-replace rename is unavailable. Check the
+  managed pathname so existing clients can follow a restored NFS root.
+- Serialize creation, migration, backup output, and restore with one empty
+  lockfile per destination. Other NFSv4 clients wait while a candidate is live
+  and can reclaim abandoned staging files after the holder exits. See
+  [NFSv4 coordination](docs/pouch-storage.md#nfsv4-coordination).
+
+### Upgrading a multifile Pouch root
+
+- Back up multifile roots before opening them with this release. A successful
+  automatic migration replaces the root directory with a single-file store
+  at the same path and removes the legacy files. Set `disable_migration=true`
+  to defer the conversion until you are ready.
+- Advance core ABI **9** to **10** for the appended
+  `lc_pouch_settings.disable_migration` field and the expanded client, lease,
+  and sink receivers. Rebuild C consumers, Lua native bindings and the optional
+  PostgreSQL provider against the same core SDK. The provider's own ABI remains
+  **0**.
 
 ## 0.31.1
 

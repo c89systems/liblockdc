@@ -19,7 +19,6 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#define LC_CC_HEAD_MAGIC 0x4c434348UL
 #define LC_CC_CLEAN_MAGIC 0x4c43434cUL
 
 static pthread_mutex_t lc_collection_lifecycle_mutex =
@@ -67,15 +66,6 @@ static void lc_cc_put(unsigned char *bytes, lc_u64 value) {
   }
 }
 
-static lc_u64 lc_cc_get(const unsigned char *bytes) {
-  lc_u64 value;
-  unsigned int i;
-  value = 0U;
-  for (i = 8U; i > 0U; --i)
-    value = (value << 8U) | bytes[i - 1U];
-  return value;
-}
-
 static void lc_cc_seal(unsigned char *bytes, size_t length) {
   unsigned long crc;
   crc = (unsigned long)crc32(0L, bytes, (uInt)(length - 4U));
@@ -83,15 +73,6 @@ static void lc_cc_seal(unsigned char *bytes, size_t length) {
   bytes[length - 3U] = (unsigned char)(crc >> 8U);
   bytes[length - 2U] = (unsigned char)(crc >> 16U);
   bytes[length - 1U] = (unsigned char)(crc >> 24U);
-}
-
-static int lc_cc_valid(const unsigned char *bytes, size_t length) {
-  unsigned long stored;
-  stored = (unsigned long)bytes[length - 4U] |
-           ((unsigned long)bytes[length - 3U] << 8U) |
-           ((unsigned long)bytes[length - 2U] << 16U) |
-           ((unsigned long)bytes[length - 1U] << 24U);
-  return stored == (unsigned long)crc32(0L, bytes, (uInt)(length - 4U));
 }
 
 static int lc_cc_read_file(const char *path, unsigned char *bytes,
@@ -145,16 +126,6 @@ static int lc_cc_read_file(const char *path, unsigned char *bytes,
   return rc;
 }
 
-static int lc_cc_lock(int fd, int operation, lc_error *error) {
-  while (flock(fd, operation) != 0) {
-    if (errno == EINTR)
-      continue;
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to lock collection authority");
-  }
-  return LC_OK;
-}
-
 static char *lc_cc_path(lc_collection_handle *collection, const char *leaf) {
   return lc_pouch_path_join(&collection->allocator, collection->directory,
                             leaf);
@@ -163,39 +134,21 @@ static char *lc_cc_path(lc_collection_handle *collection, const char *leaf) {
 /* Distinct open descriptions are required: flock on a receiver-owned fd would
  * let concurrent calls on that receiver upgrade each other's shared pins. */
 static int lc_cc_commit_enter(lc_collection_handle *collection, int exclusive,
-                              int *pin, lc_error *error) {
-  char *path;
-  int rc;
-  *pin = -1;
-  path = lc_cc_path(collection, ".commit.lock");
-  if (path == NULL)
-    return lc_collection_failure(error, LC_ERR_NOMEM, NULL,
-                                 "failed to allocate collection commit pin");
-  *pin = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-  lc_free_with_allocator(&collection->allocator, path);
-  if (*pin < 0)
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to open collection commit pin");
-  rc = lc_cc_lock(*pin, exclusive ? LOCK_EX : LOCK_SH, error);
-  if (rc != LC_OK) {
-    (void)close(*pin);
-    *pin = -1;
-  }
-  return rc;
+                              lc_collection_lock *pin, lc_error *error) {
+  return lc_collection_lock_enter(collection->authority,
+                                  LC_COLLECTION_AUTH_COMMIT, 0U, exclusive, 1,
+                                  pin, error);
 }
-
-static void lc_cc_commit_leave(int *pin) {
-  if (*pin >= 0)
-    (void)close(*pin);
-  *pin = -1;
+static void lc_cc_commit_leave(lc_collection_lock *pin) {
+  lc_collection_lock_leave(pin);
 }
 
 static int lc_cc_order_refresh(lc_collection_handle *, lc_error *);
 
-int lc_collection_capture_enter(lc_collection_handle *collection, int *pin,
-                                lc_error *error) {
+int lc_collection_capture_enter(lc_collection_handle *collection,
+                                lc_collection_lock *pin, lc_error *error) {
   int rc;
-  *pin = -1;
+  memset(pin, 0, sizeof(*pin));
   /* Prepare can need append authority. Never acquire it behind the exclusive
    * commit pin: an appender may already own it and be waiting for a shared pin.
    */
@@ -209,7 +162,13 @@ int lc_collection_capture_enter(lc_collection_handle *collection, int *pin,
       lc_cc_commit_leave(pin);
       break;
     }
-    rc = lc_cc_order_refresh(collection, error);
+    /* A container receiver may have skipped repair because another receiver
+     * owns APPEND. Select the current topology under metadata authority before
+     * resolving bindings, including on roots with exclusive file ownership. */
+    if (collection->pouch->storage.ops)
+      rc = lc_collection_head_read(collection, error);
+    if (rc == LC_OK)
+      rc = lc_cc_order_refresh(collection, error);
     if (rc != LC_OK || !collection->order.edit_in_progress) {
       if (rc != LC_OK) {
         lc_collection_metadata_leave(collection);
@@ -226,7 +185,8 @@ int lc_collection_capture_enter(lc_collection_handle *collection, int *pin,
   return rc;
 }
 
-void lc_collection_capture_leave(lc_collection_handle *collection, int *pin) {
+void lc_collection_capture_leave(lc_collection_handle *collection,
+                                 lc_collection_lock *pin) {
   lc_collection_metadata_leave(collection);
   lc_cc_commit_leave(pin);
 }
@@ -253,19 +213,10 @@ static int lc_cc_same_collection(lc_collection_handle *a,
 }
 
 int lc_collection_read_pin(lc_collection_handle *collection, lc_u64 snapshot,
-                           int *fd, lc_error *error) {
-  char number[32];
-  char leaf[64];
-  int rc;
-  if (lc_u64_format_base10_padded(snapshot, 20U, number, sizeof(number)) < 0)
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, NULL,
-                                 "failed to format collection read generation");
-  snprintf(leaf, sizeof(leaf), ".readers-%s.lock", number);
-  rc = lc_cc_open_file(collection, leaf, O_RDWR | O_CREAT | O_CLOEXEC, fd,
-                       error);
-  if (rc == LC_OK)
-    rc = lc_cc_lock(*fd, LOCK_SH, error);
-  return rc;
+                           lc_collection_lock *pin, lc_error *error) {
+  return lc_collection_lock_enter(collection->authority,
+                                  LC_COLLECTION_AUTH_READERS, snapshot, 0, 1,
+                                  pin, error);
 }
 
 static int lc_cc_call_begin(lc_collection *self, int mutating, int held,
@@ -344,6 +295,20 @@ void lc_collection_call_callback(lc_collection_call *call, int enabled,
   call->source_callback = enabled && source;
 }
 
+int lc_collection_source_callback_active(void) {
+  lc_collection_call *call;
+  pthread_t thread = pthread_self();
+  int active = 0;
+  pthread_mutex_lock(&lc_collection_lifecycle_mutex);
+  for (call = lc_collection_calls; call; call = call->next)
+    if (pthread_equal(call->thread, thread) && call->source_callback) {
+      active = 1;
+      break;
+    }
+  pthread_mutex_unlock(&lc_collection_lifecycle_mutex);
+  return active;
+}
+
 void lc_collection_call_end(lc_collection_call *call) {
   lc_collection_call **link;
   lc_collection_handle *collection;
@@ -368,7 +333,6 @@ static int lc_cc_root_enter(lc_pouch *pouch, lc_collection_call *call,
   int borrowed;
   int rc;
   memset(guard, 0, sizeof(*guard));
-  guard->commit_fd = -1;
   guard->pouch = pouch;
   guard->call = call;
   borrowed = 0;
@@ -397,7 +361,7 @@ static int lc_cc_root_enter(lc_pouch *pouch, lc_collection_call *call,
 }
 
 static void lc_cc_root_leave(lc_collection_guard *guard) {
-  lc_cc_commit_leave(&guard->commit_fd);
+  lc_cc_commit_leave(&guard->commit_pin);
   if (guard->mode) {
     if (guard->call != NULL) {
       pthread_mutex_lock(&lc_collection_lifecycle_mutex);
@@ -443,64 +407,29 @@ int lc_collection_metadata_enter(lc_collection_handle *collection,
   if (rc != 0)
     return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
                                  "failed to lock collection metadata mutex");
-  rc =
-      lc_cc_lock(collection->metadata_fd, exclusive ? LOCK_EX : LOCK_SH, error);
+  rc = lc_collection_lock_enter(collection->authority,
+                                LC_COLLECTION_AUTH_METADATA, 0U, exclusive, 1,
+                                &collection->metadata_pin, error);
   if (rc != LC_OK)
     pthread_mutex_unlock(&collection->metadata_mutex);
   return rc;
 }
 
 void lc_collection_metadata_leave(lc_collection_handle *collection) {
-  (void)flock(collection->metadata_fd, LOCK_UN);
+  lc_collection_lock_leave(&collection->metadata_pin);
   pthread_mutex_unlock(&collection->metadata_mutex);
 }
 
-static int lc_cc_head_prefix_valid(const unsigned char *bytes, size_t length,
-                                   lc_error *error) {
-  if (!lc_cc_valid(bytes, length) || lc_cc_get(bytes) != LC_CC_HEAD_MAGIC)
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection head checksum is invalid");
-  if (lc_cc_get(bytes + 72U) > (lc_u64)LC_I64_MAX)
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection retention deadline is invalid");
-  if (lc_cc_get(bytes + 8U) == 0U ||
-      lc_cc_get(bytes + 8U) >= LC_COLLECTION_SNAPSHOT_BIT ||
-      lc_cc_get(bytes + 16U) >= LC_COLLECTION_SNAPSHOT_BIT ||
-      lc_cc_get(bytes + 32U) == 0U ||
-      lc_cc_get(bytes + 32U) > lc_cc_get(bytes + 8U) ||
-      lc_cc_get(bytes + 16U) > lc_cc_get(bytes + 48U))
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection head bounds are invalid");
-  return LC_OK;
-}
-
-int lc_collection_head_write(lc_collection_handle *collection,
-                             lc_error *error) {
+static int lc_collection_file_head_write(lc_collection_handle *collection,
+                                         lc_error *error) {
   unsigned char bytes[LC_COLLECTION_HEAD_BYTES];
   struct stat prior;
   size_t done;
   ssize_t written;
   int directory, fd, rc, mode = -1;
-  memset(bytes, 0, sizeof(bytes));
-  lc_cc_put(bytes, LC_CC_HEAD_MAGIC);
-  lc_cc_put(bytes + 8U, collection->head.active);
-  lc_cc_put(bytes + 16U, collection->head.snapshot);
-  lc_cc_put(bytes + 24U, collection->head.snapshot_generation);
-  lc_cc_put(bytes + 32U, collection->head.tail_segment);
-  lc_cc_put(bytes + 40U, collection->head.tail_offset);
-  lc_cc_put(bytes + 48U, collection->head.next_snapshot);
-  lc_cc_put(bytes + 56U, collection->head.dropped ? 1U : 0U);
-  lc_cc_put(bytes + 64U, collection->head.published_at);
-  lc_cc_put(bytes + 72U, (lc_u64)collection->head.retention);
-  lc_cc_put(bytes + 80U, collection->head.max_entries);
-  lc_cc_put(bytes + 88U, collection->head.retention_generation);
-  lc_cc_put(bytes + 96U, collection->head.lease.fencing_token);
-  lc_cc_put(bytes + 104U, (lc_u64)collection->head.lease.expires_at_unix);
-  lc_cc_put(bytes + 112U, collection->head.lease.private_read ? 1U : 0U);
-  memcpy(bytes + 120U, collection->head.lease.lease_id, LC_XID_STRING_SIZE);
-  memcpy(bytes + 144U, collection->head.lease.owner, 129U);
-  lc_cc_put(bytes + 280U, collection->head.snapshot_extra_parts);
-  lc_cc_seal(bytes, sizeof(bytes));
+  rc = lc_collection_head_encode(&collection->head, bytes, error);
+  if (rc != LC_OK)
+    return rc;
   /* Metadata authority serializes this bounded atomic replacement. A fixed
    * private temporary leaf can be reclaimed after a crash without allocating
    * paths at every segment boundary. Published head is never overwritten. */
@@ -558,10 +487,30 @@ int lc_collection_head_write(lc_collection_handle *collection,
   return rc;
 }
 
-int lc_collection_head_read(lc_collection_handle *collection, lc_error *error) {
+static int
+lc_collection_read_legacy_head(const char *path,
+                               unsigned char bytes[LC_COLLECTION_HEAD_BYTES],
+                               lc_error *error) {
+  size_t i;
+  int rc = lc_cc_read_file(path, bytes, 128U, 0, NULL, NULL, error);
+  if (rc == LC_OK)
+    rc = lc_collection_head_prefix_valid(bytes, 128U, error);
+  for (i = 96U; rc == LC_OK && i < 124U; ++i) {
+    if (bytes[i] != 0U)
+      rc = lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
+                                 "collection upgrade head has unknown fields");
+  }
+  if (rc == LC_OK) {
+    memset(bytes + 96U, 0, LC_COLLECTION_HEAD_BYTES - 96U);
+    lc_cc_seal(bytes, LC_COLLECTION_HEAD_BYTES);
+  }
+  return rc;
+}
+
+static int lc_collection_file_head_read(lc_collection_handle *collection,
+                                        lc_error *error) {
   unsigned char bytes[LC_COLLECTION_HEAD_BYTES];
   struct stat identity;
-  size_t i;
   int rc;
   if (stat(collection->head_path, &identity) != 0)
     return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
@@ -569,69 +518,60 @@ int lc_collection_head_read(lc_collection_handle *collection, lc_error *error) {
   if (collection->head_loaded &&
       collection->head_device == (uint64_t)identity.st_dev &&
       collection->head_inode == (uint64_t)identity.st_ino) {
-    return collection->head.dropped
-               ? lc_collection_failure(error, LC_ERR_INVALID,
-                                       "collection_stale",
-                                       "collection has been dropped")
-               : LC_OK;
+    return LC_OK;
   }
   collection->head_loaded = 0;
   rc = lc_cc_read_file(collection->head_path, bytes, sizeof(bytes), 0, NULL,
                        &collection->head_fd, error);
   if (rc != LC_OK)
     return rc;
-  rc = lc_cc_head_prefix_valid(bytes, sizeof(bytes), error);
+  rc = lc_collection_head_decode(bytes, &collection->head, error);
   if (rc != LC_OK)
     return rc;
-  for (i = 273U; i < sizeof(bytes) - 4U; ++i)
-    if ((i < 280U || i >= 288U) && bytes[i] != 0U)
-      return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                   "collection head has unknown fields");
-  collection->head.active = lc_cc_get(bytes + 8U);
-  collection->head.snapshot = lc_cc_get(bytes + 16U);
-  collection->head.snapshot_generation = lc_cc_get(bytes + 24U);
-  collection->head.tail_segment = lc_cc_get(bytes + 32U);
-  collection->head.tail_offset = lc_cc_get(bytes + 40U);
-  collection->head.next_snapshot = lc_cc_get(bytes + 48U);
-  collection->head.snapshot_extra_parts = lc_cc_get(bytes + 280U);
-  if (collection->head.next_snapshot >= LC_COLLECTION_SNAPSHOT_BIT ||
-      (!collection->head.snapshot && collection->head.snapshot_extra_parts) ||
-      collection->head.snapshot_extra_parts >
-          collection->head.next_snapshot - collection->head.snapshot)
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection snapshot group is invalid");
-  collection->head.dropped = lc_cc_get(bytes + 56U) != 0U;
-  collection->head.published_at = lc_cc_get(bytes + 64U);
-  collection->head.retention = (lc_pouch_unix_seconds)lc_cc_get(bytes + 72U);
-  collection->head.max_entries = lc_cc_get(bytes + 80U);
-  collection->head.retention_generation = lc_cc_get(bytes + 88U);
-  if (lc_cc_get(bytes + 104U) > (lc_u64)LC_I64_MAX ||
-      lc_cc_get(bytes + 112U) > 1U ||
-      memchr(bytes + 120U, 0, LC_XID_STRING_SIZE) == NULL ||
-      memchr(bytes + 144U, 0, 129U) == NULL)
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection ownership metadata is invalid");
-  collection->head.lease.fencing_token = lc_cc_get(bytes + 96U);
-  collection->head.lease.expires_at_unix =
-      (lc_pouch_unix_seconds)lc_cc_get(bytes + 104U);
-  collection->head.lease.private_read = (int)lc_cc_get(bytes + 112U);
-  memcpy(collection->head.lease.lease_id, bytes + 120U, LC_XID_STRING_SIZE);
-  memcpy(collection->head.lease.owner, bytes + 144U, 129U);
-  if ((collection->head.lease.expires_at_unix == 0) !=
-          (collection->head.lease.lease_id[0] == '\0') ||
-      (collection->head.lease.lease_id[0] != '\0' &&
-       (!lc_xid_is_valid(collection->head.lease.lease_id) ||
-        collection->head.lease.fencing_token == 0U ||
-        collection->head.lease.owner[0] == '\0')))
-    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                 "collection ownership binding is invalid");
   collection->head_device = (uint64_t)identity.st_dev;
   collection->head_inode = (uint64_t)identity.st_ino;
   collection->head_loaded = 1;
-  if (collection->head.dropped)
+  return LC_OK;
+}
+
+static int file_control_load(void *context, lc_collection_disk_head *head,
+                             lc_error *error) {
+  lc_collection_handle *collection = context;
+  int rc = lc_collection_file_head_read(collection, error);
+  if (rc == LC_OK)
+    *head = collection->head;
+  return rc;
+}
+static int file_control_store(void *context,
+                              const lc_collection_disk_head *head,
+                              lc_error *error) {
+  lc_collection_handle *collection = context;
+  collection->head = *head;
+  return lc_collection_file_head_write(collection, error);
+}
+lc_collection_control
+lc_collection_file_control(lc_collection_handle *collection) {
+  lc_collection_control control;
+  control.load = file_control_load;
+  control.store = file_control_store;
+  control.context = collection;
+  return control;
+}
+
+int lc_collection_head_read(lc_collection_handle *collection, lc_error *error) {
+  int rc = collection->control.load(collection->control.context,
+                                    &collection->head, error);
+  if (rc == LC_OK && collection->head.dropped)
     return lc_collection_failure(error, LC_ERR_INVALID, "collection_stale",
                                  "collection has been dropped");
-  return LC_OK;
+  return rc;
+}
+int lc_collection_head_write(lc_collection_handle *collection,
+                             lc_error *error) {
+  int rc = collection->control.store(collection->control.context,
+                                     &collection->head, error);
+  collection->head_loaded = 0;
+  return rc;
 }
 
 int lc_collection_migrate_head(lc_pouch *pouch, const char *directory,
@@ -640,7 +580,6 @@ int lc_collection_migrate_head(lc_pouch *pouch, const char *directory,
   lc_collection_disk_head head;
   struct stat st;
   char *path;
-  size_t i;
   int rc;
   path = lc_pouch_path_join(&pouch->allocator, directory, "head");
   if (path == NULL)
@@ -657,23 +596,10 @@ int lc_collection_migrate_head(lc_pouch *pouch, const char *directory,
   else if (st.st_size == LC_COLLECTION_HEAD_BYTES)
     rc = lc_collection_recode_head(pouch, directory, &head, error);
   else {
-    memset(bytes, 0, sizeof(bytes));
-    rc = lc_cc_read_file(path, bytes, 128U, 0, NULL, NULL, error);
+    rc = lc_collection_read_legacy_head(path, bytes, error);
     if (rc == LC_OK)
-      rc = lc_cc_head_prefix_valid(bytes, 128U, error);
-    for (i = 96U; rc == LC_OK && i < 124U; ++i)
-      if (bytes[i] != 0U)
-        rc =
-            lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
-                                  "collection upgrade head has unknown fields");
-    if (rc == LC_OK) {
-      /* The released head's complete semantic prefix is unchanged. Its CRC
-       * and reserved bytes become zeroed ownership metadata, never a body. */
-      memset(bytes + 96U, 0, sizeof(bytes) - 96U);
-      lc_cc_seal(bytes, sizeof(bytes));
       rc = lc_pouch_path_write_bytes_file_mode(path, bytes, sizeof(bytes),
                                                (unsigned int)st.st_mode, error);
-    }
   }
   lc_free_with_allocator(&pouch->allocator, path);
   return rc;
@@ -697,6 +623,28 @@ int lc_collection_record_leaf(lc_u64 segment, char leaf[64], lc_error *error) {
                                      "collection segment leaf is invalid");
 }
 
+int lc_collection_record_segment(const char *leaf, lc_u64 *out, lc_error *e) {
+  lc_u64 id;
+  size_t prefix;
+  char canonical[64];
+  if (!leaf || !out)
+    return lc_collection_failure(e, LC_ERR_INVALID, NULL,
+                                 "collection leaf requires output");
+  prefix = !strncmp(leaf, "snapshot-", 9U) ? 9U : 4U;
+  if (strlen(leaf) != prefix + 24U ||
+      (prefix == 4U && strncmp(leaf, "seg-", 4U)) ||
+      !lc_parse_u64_base10_range_checked(leaf + prefix, 20U, &id) || !id ||
+      id >= LC_COLLECTION_SNAPSHOT_BIT)
+    return lc_collection_failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                                 "collection leaf is invalid");
+  id |= prefix == 9U ? LC_COLLECTION_SNAPSHOT_BIT : 0U;
+  if (lc_collection_record_leaf(id, canonical, e) != LC_OK ||
+      strcmp(canonical, leaf))
+    return lc_collection_failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                                 "collection leaf is not canonical");
+  *out = id;
+  return LC_OK;
+}
 int lc_collection_record_path(lc_collection_handle *collection, lc_u64 segment,
                               char **out, char leaf[64], lc_error *error) {
   int rc;
@@ -711,95 +659,66 @@ int lc_collection_record_path(lc_collection_handle *collection, lc_u64 segment,
                             "failed to allocate collection segment path");
 }
 
-int lc_collection_record_file(lc_collection_handle *collection, lc_u64 segment,
-                              int *fd, lc_u64 *fd_segment, lc_u64 *fd_end,
-                              lc_error *error) {
-  char leaf[64];
-  char *path;
-  struct stat st;
-  int rc;
-  path = NULL;
-  rc = lc_collection_record_leaf(segment, leaf, error);
-  if (rc != LC_OK)
-    return rc;
-  if (*fd < 0 || *fd_segment != segment) {
-    path = lc_cc_path(collection, leaf);
-    if (path == NULL)
-      return lc_collection_failure(
-          error, LC_ERR_NOMEM, NULL,
-          "failed to allocate referenced collection segment path");
-    if (*fd >= 0)
-      (void)close(*fd);
-    *fd = open(path, O_RDONLY | O_CLOEXEC);
-    *fd_segment = segment;
-    if (*fd < 0 || fstat(*fd, &st) != 0 || st.st_size < 0) {
-      lc_free_with_allocator(&collection->allocator, path);
-      return lc_collection_failure(
-          error, LC_ERR_TRANSPORT, NULL,
-          "failed to inspect referenced collection segment");
-    }
-    *fd_end = (lc_u64)st.st_size;
-  }
-  lc_free_with_allocator(&collection->allocator, path);
-  return LC_OK;
+int lc_collection_record_input(lc_collection_handle *collection, lc_u64 segment,
+                               lc_collection_input *input, lc_error *error) {
+  return lc_collection_input_open(collection->reads, segment, input, error);
 }
 
 int lc_collection_record_ref_prefix(lc_collection_handle *collection,
-                                    lc_u64 segment, lc_u64 offset, int *fd,
-                                    lc_u64 *fd_segment, lc_u64 *fd_end,
+                                    lc_u64 segment, lc_u64 offset,
+                                    lc_collection_input *input,
                                     lc_pouch_collection_record *out,
                                     void *prefix, size_t capacity, size_t *size,
                                     lc_error *error) {
   char leaf[64];
-  struct stat st;
-  int rc = lc_collection_record_file(collection, segment, fd, fd_segment,
-                                     fd_end, error);
+  lc_u64 previous;
+  int rc = lc_collection_record_input(collection, segment, input, error);
   if (rc == LC_OK)
     rc = lc_collection_record_leaf(segment, leaf, error);
   if (rc != LC_OK)
     return rc;
-  rc = lc_pouch_collection_record_read_prefix(*fd, offset, *fd_end, leaf, out,
-                                              prefix, capacity, size, error);
-  /* A metadata projection may advance after the view was captured. Its
-   * backward link is safe, but the shared append file may have grown since
-   * this reader's previous stat. Never treat that stale bound as corruption. */
-  if (rc == LC_ERR_PROTOCOL && fstat(*fd, &st) == 0 && st.st_size >= 0 &&
-      (lc_u64)st.st_size > *fd_end) {
-    *fd_end = (lc_u64)st.st_size;
-    lc_error_cleanup(error);
-    lc_error_init(error);
-    rc = lc_pouch_collection_record_read_prefix(*fd, offset, *fd_end, leaf, out,
-                                                prefix, capacity, size, error);
+  rc = lc_pouch_collection_record_read_prefix(
+      input->io, offset, input->end, leaf, out, prefix, capacity, size, error);
+  /* A later projection can refer beyond this operation's previous capture.
+   * Refresh this input's bound before classifying that reference as corrupt. */
+  if (rc == LC_ERR_PROTOCOL) {
+    previous = input->end;
+    if (lc_collection_input_refresh(input, error) != LC_OK)
+      return error ? error->code : LC_ERR_TRANSPORT;
+    if (input->end > previous) {
+      lc_error_cleanup(error);
+      lc_error_init(error);
+      rc = lc_pouch_collection_record_read_prefix(input->io, offset, input->end,
+                                                  leaf, out, prefix, capacity,
+                                                  size, error);
+    }
   }
   return rc;
 }
 
 int lc_collection_record_ref(lc_collection_handle *collection, lc_u64 segment,
-                             lc_u64 offset, int *fd, lc_u64 *fd_segment,
-                             lc_u64 *fd_end, lc_pouch_collection_record *out,
-                             lc_error *error) {
-  return lc_collection_record_ref_prefix(collection, segment, offset, fd,
-                                         fd_segment, fd_end, out, NULL, 0, NULL,
-                                         error);
+                             lc_u64 offset, lc_collection_input *input,
+                             lc_pouch_collection_record *out, lc_error *error) {
+  return lc_collection_record_ref_prefix(collection, segment, offset, input,
+                                         out, NULL, 0, NULL, error);
 }
 
 int lc_collection_record_at(lc_collection_handle *collection, lc_u64 generation,
-                            int *fd, lc_u64 *fd_segment, lc_u64 *fd_end,
+                            lc_collection_input *input,
                             lc_pouch_collection_record *record,
                             lc_error *error) {
   lc_pouch_collection_record newer;
   int rc;
   while (record->generation > generation) {
     if (!record->metadata_only || record->previous_segment == 0U ||
-        (record->previous_segment == *fd_segment &&
+        (record->previous_segment == input->segment &&
          record->previous_offset >= record->record_offset))
       return lc_collection_failure(
           error, LC_ERR_PROTOCOL, "collection_corrupt",
           "collection metadata history does not precede its captured view");
     newer = *record;
     rc = lc_collection_record_ref(collection, newer.previous_segment,
-                                  newer.previous_offset, fd, fd_segment, fd_end,
-                                  record, error);
+                                  newer.previous_offset, input, record, error);
     if (rc != LC_OK)
       return rc;
     if (record->deleted || record->generation >= newer.generation ||
@@ -816,9 +735,8 @@ int lc_collection_record_at(lc_collection_handle *collection, lc_u64 generation,
 }
 
 int lc_collection_record_body(lc_collection_handle *collection,
-                              const lc_pouch_collection_record *record, int *fd,
-                              lc_u64 *fd_segment, lc_u64 *fd_end,
-                              lc_error *error) {
+                              const lc_pouch_collection_record *record,
+                              lc_collection_input *input, lc_error *error) {
   lc_pouch_collection_record body;
   lc_u64 segment;
   size_t prefix;
@@ -835,9 +753,8 @@ int lc_collection_record_body(lc_collection_handle *collection,
                                  "collection payload container is invalid");
   if (snapshot)
     segment |= LC_COLLECTION_SNAPSHOT_BIT;
-  rc = lc_collection_record_ref(collection, segment,
-                                record->payload_record_offset, fd, fd_segment,
-                                fd_end, &body, error);
+  rc = lc_collection_record_ref(
+      collection, segment, record->payload_record_offset, input, &body, error);
   if (rc == LC_OK &&
       (body.deleted || body.metadata_only ||
        body.position != record->position ||
@@ -860,9 +777,11 @@ int lc_collection_record_body(lc_collection_handle *collection,
   return rc;
 }
 
-static int lc_cc_active(lc_collection_handle *collection, lc_error *error) {
+static int lc_cc_file_active(lc_collection_handle *collection,
+                             lc_error *error) {
   char leaf[64];
   int rc, fd = -1;
+  lc_collection_segment fresh;
   if (collection->active_fd >= 0 &&
       collection->active_fd_segment == collection->head.active)
     return LC_OK;
@@ -871,31 +790,27 @@ static int lc_cc_active(lc_collection_handle *collection, lc_error *error) {
     rc = lc_cc_open_file(collection, leaf, O_RDWR, &fd, error);
   if (rc != LC_OK)
     return rc;
-  if (collection->active_fd >= 0)
+  rc = lc_collection_segment_adopt_file(fd, &fresh, error);
+  if (rc != LC_OK)
+    return rc;
+  if (collection->active.ops)
+    lc_collection_segment_close(&collection->active);
+  else if (collection->active_fd >= 0)
     (void)close(collection->active_fd);
+  collection->active = fresh;
   collection->active_fd = fd;
   collection->active_fd_segment = collection->head.active;
   return LC_OK;
 }
 
+static int lc_cc_active(lc_collection_handle *collection, lc_error *error) {
+  return collection->layout.active(collection->layout.context, error);
+}
+
 static int lc_cc_order_refresh(lc_collection_handle *collection,
                                lc_error *error) {
-  struct stat named;
-  struct stat opened;
-  if (collection->order.fd < 0)
-    return lc_collection_order_open(collection->order_path, 0,
-                                    &collection->order, error);
-  if (stat(collection->order_path, &named) != 0 ||
-      fstat(collection->order.fd, &opened) != 0)
-    return lc_collection_failure(
-        error, LC_ERR_TRANSPORT, NULL,
-        "failed to inspect collection ordered projection");
-  if (named.st_dev != opened.st_dev || named.st_ino != opened.st_ino) {
-    lc_collection_order_close(&collection->order);
-    return lc_collection_order_open(collection->order_path, 0,
-                                    &collection->order, error);
-  }
-  return lc_collection_order_refresh(&collection->order, error);
+  return collection->projections.order_refresh(collection->projections.context,
+                                               &collection->order, 0, error);
 }
 
 int lc_collection_project_record(lc_collection_order *order,
@@ -946,10 +861,12 @@ int lc_collection_project_record(lc_collection_order *order,
     if (record->deleted && !snapshot)
       return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
                                    "collection delete has no committed append");
-    rc = snapshot ? lc_collection_order_append_recovered(
-                        order, &row, segment, record->next_offset, error)
-                  : lc_collection_order_append(order, &row, segment,
-                                               record->next_offset, error);
+    rc = snapshot
+             ? lc_collection_order_append_recovered(order, &row, record->etag,
+                                                    segment,
+                                                    record->next_offset, error)
+             : lc_collection_order_append(order, &row, record->etag, segment,
+                                          record->next_offset, error);
   } else if (current.published_at != row.published_at ||
              current.bytes != row.bytes) {
     return lc_collection_failure(
@@ -994,6 +911,48 @@ int lc_collection_refresh_view(lc_collection_handle *collection,
 
 static int lc_cc_rebuild(lc_collection_handle *, int, lc_error *);
 
+typedef struct lc_collection_replay_reader {
+  lc_pouch_record_io input;
+  lc_u64 offset, end;
+  size_t used;
+  unsigned char bytes[4096];
+} lc_collection_replay_reader;
+
+static int lc_collection_replay_read(void *context, uint64_t offset,
+                                     const struct iovec *parts, int count,
+                                     lc_error *error) {
+  lc_collection_replay_reader *reader = context;
+  uint64_t end = offset;
+  size_t start;
+  int i, rc;
+  for (i = 0; i < count; ++i)
+    end += parts[i].iov_len;
+  if (end > reader->end)
+    return lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
+                                 "collection replay exceeds captured tail");
+  if (end - offset > sizeof(reader->bytes))
+    return lc_pouch_record_io_read(reader->input, offset, parts, count, error);
+  if (offset < reader->offset || end > reader->offset + reader->used) {
+    struct iovec part;
+    uint64_t remaining = reader->end - offset;
+    part.iov_base = reader->bytes;
+    part.iov_len = remaining < sizeof(reader->bytes) ? (size_t)remaining
+                                                     : sizeof(reader->bytes);
+    rc = lc_pouch_record_io_read(reader->input, offset, &part, 1, error);
+    if (rc != LC_OK)
+      return rc;
+    reader->offset = offset;
+    reader->used = part.iov_len;
+  }
+  start = (size_t)(offset - reader->offset);
+  for (i = 0; i < count; ++i) {
+    if (parts[i].iov_len)
+      memcpy(parts[i].iov_base, reader->bytes + start, parts[i].iov_len);
+    start += parts[i].iov_len;
+  }
+  return LC_OK;
+}
+
 int lc_collection_replay_into(lc_collection_handle *collection,
                               lc_collection_order *order,
                               lc_collection_ids *ids, lc_u64 segment,
@@ -1002,45 +961,51 @@ int lc_collection_replay_into(lc_collection_handle *collection,
   lc_pouch_collection_record record;
   lc_pouch_collection_record prior;
   char leaf[64];
-  char *path;
-  struct stat st;
   lc_u64 limit;
   lc_u64 accounted_segment = order->replay_segment;
   lc_u64 accounted_offset = order->replay_offset;
-  int fd;
+  lc_collection_segment input;
+  lc_collection_replay_reader reader;
+  lc_pouch_record_io replay_io;
   int rc;
   int changed;
+  int captured = collection->segments.replay &&
+                 (!repair || segment != collection->head.active);
   /* A caught-up projection needs no path allocation, open or replay. The
    * append lock and pinned active inode make this EOF observation
    * authoritative. */
-  if (!snapshot && segment == collection->head.active &&
-      collection->active_fd_segment == segment && collection->active_fd >= 0 &&
+  if (!captured && !snapshot && segment == collection->head.active &&
+      collection->active_fd_segment == segment && collection->active.ops &&
       order->replay_segment == segment && order->replay_offset == offset &&
       ids->replay_segment == segment && ids->replay_offset == offset) {
-    if (fstat(collection->active_fd, &st) != 0 || st.st_size < 0)
-      return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                   "failed to inspect canonical stream tail");
-    if ((lc_u64)st.st_size == offset)
+    rc = lc_pouch_record_io_tail(collection->active.io, &limit, error);
+    if (rc != LC_OK)
+      return rc;
+    if (limit == offset)
       return LC_OK;
   }
-  rc = lc_collection_record_path(collection, segment, &path, leaf, error);
-  if (rc != LC_OK)
+  rc = lc_collection_record_leaf(segment, leaf, error);
+  memset(&input, 0, sizeof(input));
+  if (rc == LC_OK && captured)
+    rc = collection->segments.replay(collection->segments.context, segment,
+                                     &input, error);
+  else if (rc == LC_OK && collection->layout.release_active &&
+           collection->active.ops && collection->active_fd_segment == segment)
+    rc = lc_collection_segment_clone(&collection->active, &input, error);
+  else if (rc == LC_OK)
+    rc = collection->segments.open(collection->segments.context, segment, 0,
+                                   &input, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_io_tail(input.io, &limit, error);
+  if (rc != LC_OK) {
+    lc_collection_segment_close(&input);
     return rc;
-  fd = open(path, O_RDWR);
-  lc_free_with_allocator(&collection->allocator, path);
-  if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0) {
-    if (fd >= 0)
-      (void)close(fd);
-    return lc_collection_failure(
-        error, LC_ERR_TRANSPORT, NULL,
-        "failed to open collection canonical replay segment");
   }
-  limit = (lc_u64)st.st_size;
   changed = offset != limit || order->replay_segment != segment ||
             order->replay_offset != limit || ids->replay_segment != segment ||
             ids->replay_offset != limit;
   if (offset > limit) {
-    (void)close(fd);
+    lc_collection_segment_close(&input);
     if (repair && !snapshot && segment == collection->head.active &&
         order == &collection->order && ids == &collection->ids)
       return lc_cc_rebuild(collection, 1, error);
@@ -1048,23 +1013,31 @@ int lc_collection_replay_into(lc_collection_handle *collection,
         error, LC_ERR_PROTOCOL, "collection_corrupt",
         "collection canonical tail is shorter than its projection");
   }
+  replay_io = input.io;
+  if (collection->segments.active_replay_read_ahead && !snapshot &&
+      segment == collection->head.active) {
+    static const lc_pouch_record_io_ops ops = {lc_collection_replay_read, NULL,
+                                               NULL, NULL, NULL};
+    reader.input = input.io;
+    reader.end = limit;
+    reader.offset = reader.used = 0;
+    replay_io.ops = &ops;
+    replay_io.context = &reader;
+  }
   memset(&prior, 0, sizeof(prior));
   while (offset < limit) {
     /* Torn pending headers have no published outcome. Complete malformed
      * headers and truncated published bodies remain explicit corruption. */
     rc = limit - offset < LC_POUCH_RECORD_HEADER_BYTES
              ? LC_ERR_PENDING
-             : lc_pouch_collection_record_read(fd, offset, limit, leaf, &record,
-                                               error);
+             : lc_pouch_collection_record_read(replay_io, offset, limit, leaf,
+                                               &record, error);
     if (rc == LC_ERR_PENDING && !snapshot &&
         segment == collection->head.active) {
       lc_error_cleanup(error);
       lc_error_init(error);
-      if (repair && ftruncate(fd, (off_t)offset) != 0)
-        rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                   "failed to repair collection pending tail");
-      else
-        rc = LC_OK;
+      rc = repair ? lc_collection_segment_truncate(&input, offset, error)
+                  : LC_OK;
       limit = offset;
       break;
     }
@@ -1090,8 +1063,9 @@ int lc_collection_replay_into(lc_collection_handle *collection,
     }
     if (record.kind == LC_POUCH_COLLECTION_EDIT) {
       if (snapshot || record.generation > cutoff)
-        rc = lc_collection_edit_project(collection, order, ids, fd, &record,
-                                        &prior, segment, snapshot, error);
+        rc = lc_collection_edit_project(collection, order, ids, input.io,
+                                        &record, &prior, segment, snapshot,
+                                        error);
     } else if (record.kind != LC_POUCH_COLLECTION_CHUNK &&
                record.kind != LC_POUCH_COLLECTION_NODE &&
                record.kind != LC_POUCH_COLLECTION_REGION &&
@@ -1111,15 +1085,14 @@ int lc_collection_replay_into(lc_collection_handle *collection,
      * edit record. A crash can leave exactly this append-authority-owned tail.
      * Never discard a malformed record or a body followed by a committed edit.
      */
-    if (repair && ftruncate(fd, (off_t)prior.record_offset) != 0)
-      rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to reclaim unpublished edit tail");
-    else {
+    if (repair)
+      rc = lc_collection_segment_truncate(&input, prior.record_offset, error);
+    if (rc == LC_OK) {
       limit = prior.record_offset;
       changed = 1;
     }
   }
-  (void)close(fd);
+  lc_collection_segment_close(&input);
   if (rc == LC_OK && !snapshot && changed) {
     rc = lc_collection_order_checkpoint(order, segment, limit, error);
     if (rc == LC_OK)
@@ -1130,70 +1103,35 @@ int lc_collection_replay_into(lc_collection_handle *collection,
   return rc;
 }
 
-static int lc_cc_rebuild(lc_collection_handle *collection, int verify_previous,
-                         lc_error *error) {
-  lc_collection_order previous_order;
-  lc_collection_ids previous_ids;
-  char id[LC_XID_STRING_SIZE];
-  char *order_temp;
-  char *ids_temp;
-  size_t size;
-  lc_u64 segment;
-  struct stat st;
-  int rc;
-  int order_created;
-  int ids_created;
-  int published = 0, restored = 0;
+static int lc_cc_rebuild_mode(lc_collection_handle *collection,
+                              int verify_previous, int read_only,
+                              lc_error *error) {
+  lc_collection_projection_build build;
+  lc_u64 segment, tail;
   int previous_trusted = collection->trusted;
-  rc = lc_xid_new(id, error);
-  if (rc != LC_OK)
-    return rc;
-  size = strlen(collection->directory) + sizeof(id) + 32U;
-  order_temp = (char *)lc_alloc_with_allocator(&collection->allocator, size);
-  ids_temp = (char *)lc_alloc_with_allocator(&collection->allocator, size);
-  if (order_temp == NULL || ids_temp == NULL) {
-    lc_free_with_allocator(&collection->allocator, order_temp);
-    lc_free_with_allocator(&collection->allocator, ids_temp);
-    return lc_collection_failure(
-        error, LC_ERR_NOMEM, NULL,
-        "failed to allocate collection recovery paths");
-  }
-  snprintf(order_temp, size, "%s/order.rebuild-%s", collection->directory, id);
-  snprintf(ids_temp, size, "%s/ids.rebuild-%s", collection->directory, id);
-  previous_order = collection->order;
-  previous_ids = collection->ids;
-  memset(&collection->order, 0, sizeof(collection->order));
-  collection->order.fd = -1;
-  memset(&collection->ids, 0, sizeof(collection->ids));
-  collection->ids.fd = -1;
-  order_created = 0;
-  ids_created = 0;
-  rc = lc_collection_order_open(order_temp, 1, &collection->order, error);
-  order_created = rc == LC_OK;
-  if (rc == LC_OK) {
-    rc = lc_collection_ids_open(ids_temp, 1, &collection->allocator,
-                                &collection->ids, error);
-    ids_created = rc == LC_OK;
-  }
-  collection->order.snapshot = collection->ids.snapshot =
-      collection->head.snapshot;
+  int rc;
+  memset(&build, 0, sizeof(build));
+  build.order.fd = build.ids.fd = -1;
+  rc = collection->projections.begin(collection->projections.context, &build,
+                                     error);
+  build.order.snapshot = build.ids.snapshot = collection->head.snapshot;
   for (segment = collection->head.snapshot;
        rc == LC_OK && segment != 0U &&
        segment <=
            collection->head.snapshot + collection->head.snapshot_extra_parts;
        ++segment)
-    rc = lc_collection_replay_into(
-        collection, &collection->order, &collection->ids,
-        segment | LC_COLLECTION_SNAPSHOT_BIT, 0U, 1,
-        collection->head.snapshot_generation, 0, error);
+    rc = lc_collection_replay_into(collection, &build.order, &build.ids,
+                                   segment | LC_COLLECTION_SNAPSHOT_BIT, 0U, 1,
+                                   collection->head.snapshot_generation, 0,
+                                   error);
   if (rc == LC_OK)
-    rc = lc_collection_order_checkpoint(&collection->order,
+    rc = lc_collection_order_checkpoint(&build.order,
                                         collection->head.tail_segment,
                                         collection->head.tail_offset, error);
   for (segment = collection->head.tail_segment;
        rc == LC_OK && segment <= collection->head.active; ++segment)
     rc = lc_collection_replay_into(
-        collection, &collection->order, &collection->ids, segment,
+        collection, &build.order, &build.ids, segment,
         segment == collection->head.tail_segment ? collection->head.tail_offset
                                                  : 0U,
         0, collection->head.snapshot_generation, 0, error);
@@ -1201,110 +1139,63 @@ static int lc_cc_rebuild(lc_collection_handle *collection, int verify_previous,
    * must not conceal loss of a published record. Check the reconstructed
    * logical history before truncating a tail or replacing either projection. */
   if (rc == LC_OK && verify_previous &&
-      (collection->order.count != previous_order.count ||
-       collection->order.live_count != previous_order.live_count ||
-       collection->order.generation != previous_order.generation ||
-       collection->order.upper_position != previous_order.upper_position ||
-       collection->order.edit_count != previous_order.edit_count ||
-       collection->order.collection_retention_generation !=
-           previous_order.collection_retention_generation ||
-       collection->order.collection_retention !=
-           previous_order.collection_retention ||
-       collection->ids.count != lc_collection_binding_count(&previous_order)))
+      (build.order.count != collection->order.count ||
+       build.order.live_count != collection->order.live_count ||
+       build.order.generation != collection->order.generation ||
+       build.order.upper_position != collection->order.upper_position ||
+       build.order.edit_count != collection->order.edit_count ||
+       build.order.collection_retention_generation !=
+           collection->order.collection_retention_generation ||
+       build.order.collection_retention !=
+           collection->order.collection_retention ||
+       build.ids.count != lc_collection_binding_count(&collection->order)))
     rc = lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
                                "collection canonical history is incomplete");
-  if (rc == LC_OK)
+  if (rc == LC_OK && !read_only)
     rc = lc_cc_active(collection, error);
-  if (rc == LC_OK && (fstat(collection->active_fd, &st) != 0 || st.st_size < 0))
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to inspect collection recovery tail");
-  if (rc == LC_OK &&
-      (collection->order.replay_segment != collection->head.active ||
-       collection->order.replay_offset > (lc_u64)st.st_size))
+  if (rc == LC_OK && !read_only)
+    rc = lc_pouch_record_io_tail(collection->active.io, &tail, error);
+  if (rc == LC_OK && !read_only &&
+      (build.order.replay_segment != collection->head.active ||
+       build.order.replay_offset > tail))
     rc = lc_collection_failure(error, LC_ERR_PROTOCOL, "collection_corrupt",
                                "collection recovery tail is inconsistent");
-  if (rc == LC_OK && collection->order.replay_offset < (lc_u64)st.st_size &&
-      ftruncate(collection->active_fd,
-                (off_t)collection->order.replay_offset) != 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to repair collection recovery tail");
-  if (rc == LC_OK &&
-      (fsync(collection->order.fd) != 0 || fsync(collection->ids.fd) != 0))
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to sync rebuilt collection projections");
-  if (rc == LC_OK && rename(order_temp, collection->order_path) != 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to publish rebuilt collection order");
-  else if (rc == LC_OK) {
-    order_created = 0;
-    published = 1;
-  }
-  if (rc == LC_OK && rename(ids_temp, collection->ids_path) != 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to publish rebuilt append identities");
-  else if (rc == LC_OK)
-    ids_created = 0;
-  lc_collection_order_close(&collection->order);
-  lc_collection_ids_close(&collection->ids);
-  if (rc != LC_OK && verify_previous && !published) {
-    /* Keep a failed history check authoritative on the next call too. */
-    collection->order = previous_order;
-    collection->ids = previous_ids;
-    restored = 1;
-  } else {
-    lc_collection_order_close(&previous_order);
-    lc_collection_ids_close(&previous_ids);
-  }
+  if (rc == LC_OK && !read_only && build.order.replay_offset < tail)
+    rc = lc_collection_segment_truncate(&collection->active,
+                                        build.order.replay_offset, error);
   if (rc == LC_OK)
-    rc = lc_pouch_path_fsync_directory(
-        collection->directory, "failed to sync collection recovery publication",
-        error);
-  if (rc == LC_OK)
-    rc = lc_collection_order_open(collection->order_path, 0, &collection->order,
-                                  error);
-  if (rc == LC_OK)
-    rc = lc_collection_ids_open(collection->ids_path, 0, &collection->allocator,
-                                &collection->ids, error);
-  if (order_created)
-    (void)unlink(order_temp);
-  if (ids_created)
-    (void)unlink(ids_temp);
-  lc_free_with_allocator(&collection->allocator, order_temp);
-  lc_free_with_allocator(&collection->allocator, ids_temp);
-  collection->trusted = restored ? previous_trusted : rc == LC_OK;
+    rc = collection->projections.publish(collection->projections.context,
+                                         &build, error);
+  if (rc == LC_OK) {
+    lc_collection_order_close(&collection->order);
+    lc_collection_ids_close(&collection->ids);
+    collection->order = build.order;
+    collection->ids = build.ids;
+    memset(&build.order, 0, sizeof(build.order));
+    memset(&build.ids, 0, sizeof(build.ids));
+    build.order.fd = build.ids.fd = -1;
+    collection->trusted = 1;
+  } else
+    collection->trusted =
+        verify_previous && !build.published ? previous_trusted : 0;
+  collection->projections.cleanup(collection->projections.context, &build);
   return rc;
 }
 
-static int lc_collection_reconcile(lc_collection_handle *collection,
-                                   lc_error *error) {
+static int lc_cc_rebuild(lc_collection_handle *collection, int verify_previous,
+                         lc_error *error) {
+  return lc_cc_rebuild_mode(collection, verify_previous, 0, error);
+}
+int lc_collection_projection_capture(lc_collection_handle *collection,
+                                     lc_error *error) {
+  return lc_cc_rebuild_mode(collection, 0, 1, error);
+}
+
+static int lc_cc_replay_tail(lc_collection_handle *collection, int repair,
+                             lc_error *error) {
   lc_u64 segment;
   lc_u64 offset;
-  int rc;
-  rc = lc_collection_head_read(collection, error);
-  if (rc == LC_OK)
-    rc = lc_cc_active(collection, error);
-  if (rc != LC_OK)
-    return rc;
-  rc = lc_cc_order_refresh(collection, error);
-  if (rc == LC_OK) {
-    if (collection->ids.fd < 0)
-      rc = lc_collection_ids_open(collection->ids_path, 0,
-                                  &collection->allocator, &collection->ids,
-                                  error);
-    else
-      rc = lc_collection_ids_refresh(&collection->ids, error);
-  }
-  if (rc != LC_OK || !collection->trusted ||
-      collection->order.edit_in_progress ||
-      collection->order.snapshot != collection->head.snapshot ||
-      collection->ids.snapshot != collection->head.snapshot) {
-    if (rc != LC_OK && rc != LC_ERR_PROTOCOL &&
-        !(rc == LC_ERR_TRANSPORT && errno == ENOENT))
-      return rc;
-    lc_error_cleanup(error);
-    lc_error_init(error);
-    return lc_cc_rebuild(collection, 0, error);
-  }
+  int rc = LC_OK;
   /* A raw-only checkpoint changes no identity. Matching logical watermarks
    * prove that advancing this derived cursor cannot skip a missing binding. */
   if (collection->ids.count ==
@@ -1333,47 +1224,96 @@ static int lc_collection_reconcile(lc_collection_handle *collection,
   for (; rc == LC_OK && segment <= collection->head.active; ++segment) {
     rc = lc_collection_replay_into(
         collection, &collection->order, &collection->ids, segment, offset, 0,
-        collection->head.snapshot_generation, 1, error);
+        collection->head.snapshot_generation, repair, error);
     offset = 0U;
   }
   return rc;
 }
 
+int lc_collection_projection_catchup(lc_collection_handle *collection,
+                                     lc_error *error) {
+  if (!collection->trusted || collection->order.edit_in_progress ||
+      collection->order.snapshot != collection->head.snapshot ||
+      collection->ids.snapshot != collection->head.snapshot)
+    return lc_collection_projection_capture(collection, error);
+  {
+    int rc = lc_cc_replay_tail(collection, 0, error);
+    if (rc != LC_OK)
+      collection->trusted = 0;
+    return rc;
+  }
+}
+
+static int lc_collection_reconcile(lc_collection_handle *collection,
+                                   lc_error *error) {
+  int rc = lc_collection_head_read(collection, error);
+  if (rc == LC_OK)
+    rc = lc_cc_active(collection, error);
+  if (rc != LC_OK)
+    return rc;
+  rc = collection->projections.order_refresh(collection->projections.context,
+                                             &collection->order, 1, error);
+  if (rc == LC_OK)
+    rc = collection->projections.ids_refresh(collection->projections.context,
+                                             &collection->ids, error);
+  if (rc != LC_OK || !collection->trusted ||
+      collection->order.edit_in_progress ||
+      collection->order.snapshot != collection->head.snapshot ||
+      collection->ids.snapshot != collection->head.snapshot) {
+    if (rc != LC_OK && rc != LC_ERR_PROTOCOL &&
+        !(rc == LC_ERR_TRANSPORT && errno == ENOENT))
+      return rc;
+    lc_error_cleanup(error);
+    lc_error_init(error);
+    return lc_cc_rebuild(collection, 0, error);
+  }
+  return lc_cc_replay_tail(collection, 1, error);
+}
+
+static void lc_cc_append_release(lc_collection_handle *collection,
+                                 lc_collection_lock *pin) {
+  if (pin->authority.ops && collection->layout.release_active)
+    collection->layout.release_active(collection->layout.context);
+  lc_collection_lock_leave(pin);
+}
+
 int lc_collection_prepare(lc_collection_handle *collection, lc_error *error) {
   lc_collection_guard guard;
-  int lock_errno;
-  int rc;
-  /* Never wait on a source callback's own append. The metadata lock below
-   * still excludes an in-progress projection publication. */
-  rc = pthread_mutex_trylock(&collection->append_mutex);
+  lc_collection_lock probe;
+  int rc = pthread_mutex_trylock(&collection->append_mutex);
+  /* A callback may read its previous view without waiting on its own upload. */
   if (rc == EBUSY)
     return LC_OK;
   if (rc != 0)
     return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
                                  "failed to probe collection append mutex");
-  rc = flock(collection->append_fd, LOCK_EX | LOCK_NB);
-  lock_errno = errno;
-  if (rc == 0)
-    (void)flock(collection->append_fd, LOCK_UN);
+  rc =
+      lc_collection_lock_enter(collection->authority, LC_COLLECTION_AUTH_APPEND,
+                               0U, 1, 0, &probe, error);
+  if (rc == LC_OK)
+    lc_collection_lock_leave(&probe);
   pthread_mutex_unlock(&collection->append_mutex);
-  errno = lock_errno;
-  if (rc != 0 && (lock_errno == EWOULDBLOCK || lock_errno == EAGAIN))
+  if (rc == LC_ERR_PENDING) {
+    lc_error_cleanup(error);
+    lc_error_init(error);
     return LC_OK;
-  if (rc != 0)
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to probe collection appender");
+  }
+  if (rc != LC_OK)
+    return rc;
   rc = lc_cc_root_enter(collection->pouch, NULL, &guard, error);
   if (rc != LC_OK)
     return rc;
   pthread_mutex_lock(&collection->append_mutex);
-  rc = lc_cc_lock(collection->append_fd, LOCK_EX, error);
+  rc =
+      lc_collection_lock_enter(collection->authority, LC_COLLECTION_AUTH_APPEND,
+                               0U, 1, 1, &guard.append_pin, error);
   if (rc == LC_OK) {
     rc = lc_collection_metadata_enter(collection, 1, error);
     if (rc == LC_OK) {
       rc = lc_collection_reconcile(collection, error);
       lc_collection_metadata_leave(collection);
     }
-    (void)flock(collection->append_fd, LOCK_UN);
+    lc_cc_append_release(collection, &guard.append_pin);
   }
   pthread_mutex_unlock(&collection->append_mutex);
   lc_cc_root_leave(&guard);
@@ -1444,35 +1384,12 @@ static int lc_cc_checkpoint(lc_collection_handle *collection, int write_marker,
   return rc;
 }
 
-static int lc_cc_invalidate_clean(lc_collection_handle *collection,
-                                  lc_error *error) {
-  char *path;
-  int removed;
-  path = lc_cc_path(collection, "clean");
-  if (path == NULL)
-    return lc_collection_failure(
-        error, LC_ERR_NOMEM, NULL,
-        "failed to allocate collection checkpoint path");
-  removed = unlink(path) == 0;
-  lc_free_with_allocator(&collection->allocator, path);
-  if (!removed && errno != ENOENT)
-    return lc_collection_failure(
-        error, LC_ERR_TRANSPORT, NULL,
-        "failed to invalidate collection clean checkpoint");
-  return removed
-             ? lc_pouch_path_fsync_directory(
-                   collection->directory,
-                   "failed to sync collection checkpoint invalidation", error)
-             : LC_OK;
-}
-
 static void lc_collection_destroy(lc_collection_handle *collection) {
   lc_client_handle *client;
   lc_allocator allocator;
   lc_collection_guard guard;
   lc_collection_call scope;
   lc_error error;
-  int valid;
   int rc;
   int entered;
   client = collection->client;
@@ -1480,26 +1397,8 @@ static void lc_collection_destroy(lc_collection_handle *collection) {
   lc_error_init(&error);
   rc = lc_collection_root_begin(collection->pouch, &scope, &guard, &error);
   entered = rc == LC_OK;
-  if (rc == LC_OK && collection->join_fd >= 0)
-    rc = lc_cc_lock(collection->join_fd, LOCK_EX, &error);
-  /* Upgrade is nonblocking: other live handles retain the shared session.
-   * Only the last handle can publish a clean-close proof. */
-  if (rc == LC_OK && collection->session_fd >= 0 && collection->trusted &&
-      flock(collection->session_fd, LOCK_EX | LOCK_NB) == 0) {
-    rc = lc_cc_lock(collection->append_fd, LOCK_EX, &error);
-    if (rc == LC_OK) {
-      rc = lc_collection_metadata_enter(collection, 1, &error);
-      if (rc == LC_OK) {
-        rc = lc_collection_reconcile(collection, &error);
-        if (rc == LC_OK)
-          rc = lc_cc_checkpoint(collection, 1, &valid, &error);
-        lc_collection_metadata_leave(collection);
-      }
-      (void)flock(collection->append_fd, LOCK_UN);
-    }
-  }
-  if (entered)
-    lc_collection_root_end(&scope, &guard);
+  if (rc == LC_OK)
+    rc = collection->owner.ops->finish(collection->owner.context, &error);
   if (rc != LC_OK) {
     pslog_field field;
     field = lc_log_error_field("error", &error);
@@ -1509,12 +1408,15 @@ static void lc_collection_destroy(lc_collection_handle *collection) {
         &field, 1U);
   }
   lc_error_cleanup(&error);
-  if (collection->active_fd >= 0)
+  if (collection->active.ops)
+    lc_collection_segment_close(&collection->active);
+  else if (collection->active_fd >= 0)
     (void)close(collection->active_fd);
   if (collection->head_fd >= 0)
     (void)close(collection->head_fd);
   lc_collection_order_close(&collection->order);
   lc_collection_ids_close(&collection->ids);
+  lc_collection_file_reads_cleanup(&collection->native_reads);
   if (collection->streams_fd >= 0)
     (void)close(collection->streams_fd);
   if (collection->session_fd >= 0)
@@ -1537,6 +1439,9 @@ static void lc_collection_destroy(lc_collection_handle *collection) {
   lc_free_with_allocator(&allocator, collection->catalog_base);
   lc_free_with_allocator(&allocator, collection->order_path);
   lc_free_with_allocator(&allocator, collection->ids_path);
+  collection->owner.ops->release(collection->owner.context);
+  if (entered)
+    lc_collection_root_end(&scope, &guard);
   lc_free_with_allocator(&allocator, collection);
   if (client != NULL)
     lc_client_handle_release(client);
@@ -1561,7 +1466,7 @@ static void lc_cc_close_method(lc_collection *self) {
 }
 
 static int lc_cc_stream_boundary(lc_collection_handle *c, lc_error *error) {
-  struct stat st;
+  uint64_t tail;
   int rc = lc_collection_head_read(c, error);
   if (rc == LC_OK)
     rc = lc_cc_active(c, error);
@@ -1570,10 +1475,10 @@ static int lc_cc_stream_boundary(lc_collection_handle *c, lc_error *error) {
   if (rc == LC_OK && c->trusted && !c->order.edit_in_progress &&
       c->order.snapshot == c->head.snapshot &&
       c->order.replay_segment == c->head.active) {
-    if (fstat(c->active_fd, &st) != 0 || st.st_size < 0)
-      return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                   "failed to inspect stream append boundary");
-    if ((lc_u64)st.st_size == c->order.replay_offset)
+    rc = lc_pouch_record_io_tail(c->active.io, &tail, error);
+    if (rc != LC_OK)
+      return rc;
+    if (tail == c->order.replay_offset)
       return LC_OK;
   }
   /* A dead producer or interrupted projection may have left an incomplete
@@ -1598,11 +1503,13 @@ static int lc_cc_write_enter(lc_collection_call *call,
   guard->collection = collection;
   rc = pthread_mutex_lock(&collection->append_mutex);
   if (rc == 0) {
-    rc = lc_cc_lock(collection->append_fd, LOCK_EX, error);
+    rc = lc_collection_lock_enter(collection->authority,
+                                  LC_COLLECTION_AUTH_APPEND, 0U, 1, 1,
+                                  &guard->append_pin, error);
     if (rc == LC_OK) {
       guard->append = 1;
       if (!appending)
-        rc = lc_cc_commit_enter(collection, 1, &guard->commit_fd, error);
+        rc = lc_cc_commit_enter(collection, 1, &guard->commit_pin, error);
       if (rc == LC_OK)
         rc = lc_collection_metadata_enter(collection, 1, error);
       if (rc == LC_OK) {
@@ -1613,7 +1520,7 @@ static int lc_cc_write_enter(lc_collection_call *call,
       }
     }
     if (rc != LC_OK) {
-      (void)flock(collection->append_fd, LOCK_UN);
+      lc_cc_append_release(collection, &guard->append_pin);
       pthread_mutex_unlock(&collection->append_mutex);
       guard->append = 0;
     }
@@ -1655,7 +1562,7 @@ int lc_collection_stream_enter(lc_collection_call *call,
 }
 
 int lc_collection_edit_barrier(lc_collection_guard *guard, lc_error *error) {
-  return lc_cc_commit_enter(guard->collection, 1, &guard->commit_fd, error);
+  return lc_cc_commit_enter(guard->collection, 1, &guard->commit_pin, error);
 }
 
 int lc_collection_control_enter(lc_collection_call *call,
@@ -1667,7 +1574,7 @@ int lc_collection_control_enter(lc_collection_call *call,
   if (rc != LC_OK)
     return rc;
   guard->collection = call->collection;
-  rc = lc_cc_commit_enter(call->collection, 1, &guard->commit_fd, error);
+  rc = lc_cc_commit_enter(call->collection, 1, &guard->commit_pin, error);
   if (rc == LC_OK) {
     rc = lc_collection_metadata_enter(call->collection, 1, error);
     if (rc == LC_OK) {
@@ -1688,7 +1595,7 @@ void lc_collection_control_leave(lc_collection_guard *guard) {
 
 static void lc_cc_write_unlock(lc_collection_guard *guard) {
   if (guard->append) {
-    (void)flock(guard->collection->append_fd, LOCK_UN);
+    lc_cc_append_release(guard->collection, &guard->append_pin);
     pthread_mutex_unlock(&guard->collection->append_mutex);
     guard->append = 0;
   }
@@ -1699,91 +1606,20 @@ void lc_collection_write_leave(lc_collection_guard *guard) {
   lc_cc_root_leave(guard);
 }
 
+static int file_layout_active(void *context, lc_error *error) {
+  return lc_cc_file_active(context, error);
+}
 static int lc_cc_rotate(lc_collection_handle *collection, int force,
                         lc_u64 limit, lc_error *error) {
-  char leaf[64];
-  struct stat st;
-  lc_u64 next;
-  int fd = -1, directory = -1;
-  int rc;
-  if (fstat(collection->active_fd, &st) != 0 || st.st_size < 0)
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to inspect collection segment size");
-  if (!force && (lc_u64)st.st_size < limit)
-    return LC_OK;
-  next = collection->head.active + 1U;
-  if (next >= LC_COLLECTION_SNAPSHOT_BIT)
-    return lc_collection_failure(error, LC_ERR_INVALID, "sequence_exhausted",
-                                 "collection segment identities are exhausted");
-  /* Seal canonical history before naming another segment. Projections remain
-   * rebuildable from that history; only a clean checkpoint promises their
-   * persistence and syncs them before publishing its marker. Even a segment
-   * containing only abandoned reservations needs durable framing: replay must
-   * be able to traverse it to reach acknowledged entries in its successors.
-   * Private writers still seal later writes before publishing cross-inode
-   * references; this boundary sync cannot cover writes made after rotation. */
-  if (
-#ifdef LOCKDC_TEST_BUILD
-      (lc_collection_test_rotate_sync_fd
-           ? lc_collection_test_rotate_sync_fd(collection->active_fd)
-           : fsync(collection->active_fd)) != 0)
-#else
-      fsync(collection->active_fd) != 0)
-#endif
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to sync collection segment boundary");
-  rc = lc_collection_record_leaf(next, leaf, error);
-  if (rc != LC_OK)
-    return rc;
-  directory = open(collection->directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (directory < 0)
-    return lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to open collection segment directory");
-  fd = openat(directory, leaf, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0 && errno == EEXIST) {
-    fd = openat(directory, leaf, O_RDWR | O_CLOEXEC);
-    /* A crash can leave a successor inode before head publication. This
-     * successor is outside the committed topology and can be reclaimed under
-     * current append authority. */
-    if (fd >= 0 && ftruncate(fd, 0) != 0) {
-      (void)close(fd);
-      fd = -1;
-      rc = lc_collection_failure(
-          error, LC_ERR_TRANSPORT, NULL,
-          "failed to reclaim unpublished collection segment");
-    }
-  }
-  if (fd < 0 && rc == LC_OK)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to create collection segment");
-  if (rc == LC_OK && fsync(fd) != 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to sync new collection segment");
-  if (rc == LC_OK) {
-    collection->head.active = next;
-    rc = lc_collection_head_write(collection, error);
-  }
-  if (rc == LC_OK) {
-    (void)close(collection->active_fd);
-    collection->active_fd = fd;
-    collection->active_fd_segment = next;
-    fd = -1;
-  }
-  if (fd >= 0)
-    (void)close(fd);
-  (void)close(directory);
-  if (rc != LC_OK)
-    collection->head_loaded = 0;
-  return rc;
+  return collection->layout.rotate(collection->layout.context, force, limit,
+                                   error);
 }
 
 typedef struct lc_cc_lookup {
   lc_collection_handle *collection;
   const char *append_id;
   lc_pouch_collection_record record;
-  int fd;
-  lc_u64 segment;
-  lc_u64 end;
+  lc_collection_input input;
 } lc_cc_lookup;
 
 int lc_collection_rotate(lc_collection_handle *collection, int force,
@@ -1805,8 +1641,7 @@ static int lc_cc_match(void *context, const lc_collection_id_ref *ref,
   int rc;
   lookup = (lc_cc_lookup *)context;
   rc = lc_collection_record_ref(lookup->collection, ref->segment, ref->offset,
-                                &lookup->fd, &lookup->segment, &lookup->end,
-                                &lookup->record, error);
+                                &lookup->input, &lookup->record, error);
   if (rc != LC_OK)
     return rc;
   if (lookup->record.kind == LC_POUCH_COLLECTION_EDIT) {
@@ -1833,7 +1668,6 @@ int lc_collection_lookup_id(lc_collection_handle *collection,
   memset(&lookup, 0, sizeof(lookup));
   lookup.collection = collection;
   lookup.append_id = append_id;
-  lookup.fd = -1;
   *found = 0;
   rc = lc_collection_hash(append_id, strlen(append_id), digest, error);
   if (rc == LC_OK)
@@ -1849,9 +1683,8 @@ int lc_collection_lookup_id(lc_collection_handle *collection,
       out->deleted = 1;
   }
   if (rc == LC_OK && *found && segment != NULL)
-    *segment = lookup.segment;
-  if (lookup.fd >= 0)
-    (void)close(lookup.fd);
+    *segment = lookup.input.segment;
+  lc_collection_input_close(&lookup.input);
   return rc;
 }
 
@@ -1917,7 +1750,8 @@ static void lc_cc_describe_result(lc_collection_handle *collection,
 static int lc_cc_describe(lc_collection *self, lc_collection_info *out,
                           lc_error *error) {
   lc_collection_call call;
-  int rc, pin;
+  int rc;
+  lc_collection_lock pin;
   if (out == NULL)
     return lc_collection_failure(error, LC_ERR_INVALID, NULL,
                                  "collection description requires output");
@@ -1972,10 +1806,7 @@ static int lc_cc_metadata(lc_collection *self,
       if (rc == LC_OK) {
         /* The durable override boundary cannot name a generation that a
          * NoSync power loss could discard and then reuse for a new append. */
-        if (fsync(call.collection->active_fd) != 0)
-          rc = lc_collection_failure(
-              error, LC_ERR_TRANSPORT, NULL,
-              "failed to sync collection policy boundary");
+        rc = lc_collection_segment_force(&call.collection->active, error);
       }
       if (rc == LC_OK) {
         call.collection->head.retention = deadline;
@@ -2009,7 +1840,8 @@ static int lc_cc_status(lc_collection *self, const char *append_id,
                         lc_collection_append_status_res *out, lc_error *error) {
   lc_collection_call call;
   lc_pouch_collection_record record;
-  int found, pin;
+  int found;
+  lc_collection_lock pin;
   int rc;
   if (!lc_cc_id_valid(append_id) || out == NULL)
     return lc_collection_failure(
@@ -2119,40 +1951,23 @@ static int lc_cc_verify_retry(lc_collection_handle *collection,
 }
 
 static int lc_cc_pin_segment(lc_collection_handle *collection, lc_u64 segment,
-                             int *fd, lc_error *error) {
-  char *path;
-  char leaf[64];
-  int rc;
-  *fd = -1;
+                             lc_collection_segment *pin, lc_error *error) {
+  if (segment == collection->head.active)
+    return lc_collection_segment_clone(&collection->active, pin, error);
   if (!collection->pouch->durable_sync)
     return LC_OK;
-  rc = LC_OK;
-  /* Another call may rotate this receiver as soon as append authority leaves.
-   * Pin the exact canonical inode, including a duplicate's older binding. */
-  if (segment == collection->active_fd_segment)
-    *fd = fcntl(collection->active_fd, F_DUPFD_CLOEXEC, 0);
-  else {
-    path = NULL;
-    rc = lc_collection_record_path(collection, segment, &path, leaf, error);
-    if (rc == LC_OK)
-      *fd = open(path, O_RDONLY | O_CLOEXEC);
-    lc_free_with_allocator(&collection->allocator, path);
-  }
-  if (rc == LC_OK && *fd < 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to pin collection commit segment");
-  return rc;
+  return collection->segments.open(collection->segments.context, segment, 0,
+                                   pin, error);
 }
 
 static int lc_cc_commit_pin(lc_collection_handle *collection,
-                            lc_collection_guard *guard, lc_u64 segment, int *fd,
-                            lc_error *error) {
-  int rc;
-  *fd = -1;
-  if (!collection->pouch->durable_sync)
-    return LC_OK;
-  rc = lc_cc_commit_enter(collection, 0, &guard->commit_fd, error);
-  return rc == LC_OK ? lc_cc_pin_segment(collection, segment, fd, error) : rc;
+                            lc_collection_guard *guard, lc_u64 segment,
+                            lc_collection_segment *pin, lc_error *error) {
+  int rc = LC_OK;
+  memset(pin, 0, sizeof(*pin));
+  if (collection->pouch->durable_sync)
+    rc = lc_cc_commit_enter(collection, 0, &guard->commit_pin, error);
+  return rc == LC_OK ? lc_cc_pin_segment(collection, segment, pin, error) : rc;
 }
 
 int lc_collection_append_validate(lc_collection_handle *collection,
@@ -2189,14 +2004,15 @@ static int lc_cc_append(lc_collection *self,
   lc_u64 ownership_generation;
   char leaf[64];
   int found;
-  int rc, sync_fd;
+  int rc;
+  lc_collection_segment commit;
   if (req == NULL || source == NULL || source->read == NULL || out == NULL)
     return lc_collection_failure(
         error, LC_ERR_INVALID, NULL,
         "collection append requires identity, source, and output");
   memset(out, 0, sizeof(*out));
   query_ordinal = LC_U64_MAX;
-  sync_fd = -1;
+  memset(&commit, 0, sizeof(commit));
   rc = lc_collection_call_begin(self, 1, &call, error);
   if (rc != LC_OK)
     return rc;
@@ -2241,7 +2057,7 @@ static int lc_cc_append(lc_collection *self,
     rc = lc_cc_verify_retry(collection, &guarded.pub, &record, error);
   } else if (rc == LC_OK) {
     rc = lc_pouch_collection_writer_open(
-        collection->pouch, collection->active_fd, leaf, collection->id,
+        collection->pouch, collection->active.io, leaf, collection->id,
         req->append_id, position, generation,
         req->has_retention_seconds
             ? -(lc_pouch_unix_seconds)req->retention_seconds
@@ -2256,7 +2072,7 @@ static int lc_cc_append(lc_collection *self,
                                               &guarded.pub, &record, error);
   }
   if (rc == LC_OK)
-    rc = lc_cc_commit_pin(collection, &guard, segment, &sync_fd, error);
+    rc = lc_cc_commit_pin(collection, &guard, segment, &commit, error);
   if (rc == LC_OK) {
     rc = lc_collection_metadata_enter(collection, 1, error);
     if (rc == LC_OK) {
@@ -2271,6 +2087,8 @@ static int lc_cc_append(lc_collection *self,
       if (rc == LC_OK && !found)
         rc = lc_pouch_collection_writer_publish(writer, leaf, position,
                                                 generation, &record, error);
+      if (rc == LC_OK && !found)
+        rc = lc_collection_segment_ready(&collection->active, error);
       if (record.published || (rc == LC_OK && found))
         lc_cc_append_result(&record, found, out);
       if (rc == LC_OK && !found)
@@ -2289,21 +2107,21 @@ static int lc_cc_append(lc_collection *self,
   lc_pouch_collection_writer_close(writer);
   if (rc != LC_OK && !found && record.published)
     collection->trusted = 0;
-  if (rc == LC_OK && sync_fd >= 0) {
+  if (rc == LC_OK && commit.ops) {
     /* The commit pin keeps capture/compaction behind this group. Appenders may
      * now stage the next complete record while this caller waits for sync. Keep
      * the root mode pin until the durable outcome is known. */
     lc_cc_write_unlock(&guard);
 #ifdef LOCKDC_TEST_BUILD
-    if (lc_collection_commit_wait_test_hook != NULL)
+    if (collection->pouch->durable_sync &&
+        lc_collection_commit_wait_test_hook != NULL)
       rc = lc_collection_commit_wait_test_hook(
           lc_collection_commit_wait_test_context, self, error);
 #endif
     if (rc == LC_OK)
-      rc = lc_pouch_fsync_commit(collection->pouch, sync_fd, error);
+      rc = lc_collection_segment_publish(&commit, collection->pouch, error);
   }
-  if (sync_fd >= 0)
-    (void)close(sync_fd);
+  lc_collection_segment_close(&commit);
   lc_collection_write_leave(&guard);
   if (rc == LC_OK && !found)
     lc_pouch_compaction_note_mutation(collection->pouch, collection->ns, 0);
@@ -2335,7 +2153,9 @@ int lc_collection_publish_stream(
   lc_pouch_collection_record current, proof;
   lc_u64 segment = 0U, query_ordinal = LC_U64_MAX;
   char leaf[64];
-  int found = 0, rc, sync_fd = -1;
+  int found = 0, rc;
+  lc_collection_segment commit;
+  memset(&commit, 0, sizeof(commit));
   memset(&current, 0, sizeof(current));
   memset(out, 0, sizeof(*out));
   rc = lc_collection_lease_check(collection, 1, error);
@@ -2374,7 +2194,7 @@ int lc_collection_publish_stream(
                                         LC_COLLECTION_APPEND_STAGED, error);
 #endif
   if (rc == LC_OK)
-    rc = lc_cc_commit_pin(collection, guard, segment, &sync_fd, error);
+    rc = lc_cc_commit_pin(collection, guard, segment, &commit, error);
   if (rc == LC_OK) {
     rc = lc_collection_metadata_enter(collection, 1, error);
     if (rc == LC_OK) {
@@ -2396,7 +2216,7 @@ int lc_collection_publish_stream(
       }
       if (rc == LC_OK && !found && body->stream_extents)
         rc = lc_pouch_collection_writer_publish_stream(
-            writer, collection->active_fd, leaf, body->stream_segment,
+            writer, collection->active.io, leaf, body->stream_segment,
             body->stream_offset, body->stream_extents, body->stream_root_bytes,
             body->stream_height, collection->order.upper_position + 1U,
             collection->order.generation + 1U, &current, error);
@@ -2404,6 +2224,8 @@ int lc_collection_publish_stream(
         rc = lc_pouch_collection_writer_publish(
             writer, leaf, collection->order.upper_position + 1U,
             collection->order.generation + 1U, &current, error);
+      if (rc == LC_OK && !found)
+        rc = lc_collection_segment_ready(&collection->active, error);
 #ifdef LOCKDC_TEST_BUILD
       if (rc == LC_OK && !found && lc_collection_append_test_hook != NULL)
         rc = lc_collection_append_test_hook(
@@ -2444,18 +2266,18 @@ int lc_collection_publish_stream(
     collection->trusted = 0;
   /* Roll back unpublished bytes while append authority still excludes peers. */
   lc_pouch_collection_writer_close(writer);
-  if (rc == LC_OK && sync_fd >= 0) {
+  if (rc == LC_OK && commit.ops) {
     lc_cc_write_unlock(guard);
 #ifdef LOCKDC_TEST_BUILD
-    if (lc_collection_commit_wait_test_hook != NULL)
+    if (collection->pouch->durable_sync &&
+        lc_collection_commit_wait_test_hook != NULL)
       rc = lc_collection_commit_wait_test_hook(
           lc_collection_commit_wait_test_context, &collection->pub, error);
 #endif
     if (rc == LC_OK)
-      rc = lc_pouch_fsync_commit(collection->pouch, sync_fd, error);
+      rc = lc_collection_segment_publish(&commit, collection->pouch, error);
   }
-  if (sync_fd >= 0)
-    (void)close(sync_fd);
+  lc_collection_segment_close(&commit);
   lc_collection_write_leave(guard);
   if (rc == LC_OK && !found)
     lc_pouch_compaction_note_mutation(collection->pouch, collection->ns, 0);
@@ -2483,9 +2305,10 @@ static int lc_cc_entry_metadata(lc_collection *self, uint64_t position,
   lc_collection_handle *collection;
   lc_collection_order_row row;
   lc_pouch_collection_record current, changed;
-  lc_u64 file_segment, file_end, segment, generation;
+  lc_u64 segment, generation;
+  lc_collection_input input;
   char leaf[64];
-  int fd, found, rc;
+  int found, rc;
   if (position == 0U || req == NULL || out == NULL || req->has_max_entries)
     return lc_collection_failure(
         error, LC_ERR_INVALID, NULL,
@@ -2505,8 +2328,8 @@ static int lc_cc_entry_metadata(lc_collection *self, uint64_t position,
     lc_collection_call_end(&call);
     return rc;
   }
-  fd = -1;
-  file_segment = file_end = segment = generation = 0U;
+  memset(&input, 0, sizeof(input));
+  segment = generation = 0U;
   memset(&changed, 0, sizeof(changed));
   rc = lc_collection_order_find(&collection->order, position, &row, &found,
                                 error);
@@ -2515,8 +2338,7 @@ static int lc_cc_entry_metadata(lc_collection *self, uint64_t position,
                                "entry metadata requires a live state object");
   if (rc == LC_OK)
     rc = lc_collection_record_ref(collection, row.segment, row.record_offset,
-                                  &fd, &file_segment, &file_end, &current,
-                                  error);
+                                  &input, &current, error);
   if (rc == LC_OK &&
       (current.deleted || current.position != position ||
        current.published_at != row.published_at || current.bytes != row.bytes))
@@ -2536,12 +2358,14 @@ static int lc_cc_entry_metadata(lc_collection *self, uint64_t position,
     lc_collection_metadata_leave(collection);
     if (rc == LC_OK)
       rc = lc_pouch_collection_record_metadata(
-          collection->pouch, collection->active_fd, leaf, &current, row.segment,
+          collection->pouch, collection->active.io, leaf, &current, row.segment,
           generation, -(lc_pouch_unix_seconds)req->retention_seconds, &changed,
           error);
     if (rc == LC_OK)
-      rc = lc_pouch_fsync_commit(collection->pouch, collection->active_fd,
-                                 error);
+      rc = lc_collection_segment_ready(&collection->active, error);
+    if (rc == LC_OK)
+      rc = lc_collection_segment_publish(&collection->active, collection->pouch,
+                                         error);
     if (changed.published)
       lc_cc_append_result(&changed, 0, out);
     if (rc == LC_OK) {
@@ -2562,8 +2386,7 @@ static int lc_cc_entry_metadata(lc_collection *self, uint64_t position,
       lc_cc_append_result(&current, 0, out);
     lc_collection_metadata_leave(collection);
   }
-  if (fd >= 0)
-    (void)close(fd);
+  lc_collection_input_close(&input);
   if (rc != LC_OK && changed.published)
     collection->trusted = 0;
   lc_collection_write_leave(&guard);
@@ -2583,11 +2406,10 @@ static int lc_cc_delete_current(lc_collection *self, uint64_t position,
   lc_pouch_collection_record record;
   lc_pouch_collection_record deleted;
   lc_collection_handle *collection;
-  lc_u64 file_segment;
-  lc_u64 file_end;
+  lc_collection_input input;
+  lc_pouch_record_io output;
   lc_u64 segment;
   lc_u64 generation;
-  int fd;
   int found;
   int changed;
   int rc;
@@ -2607,9 +2429,7 @@ static int lc_cc_delete_current(lc_collection *self, uint64_t position,
     lc_collection_call_end(&call);
     return rc;
   }
-  fd = -1;
-  file_segment = 0U;
-  file_end = 0U;
+  memset(&input, 0, sizeof(input));
   changed = 0;
   memset(&deleted, 0, sizeof(deleted));
   if (only_due == 2) {
@@ -2638,9 +2458,8 @@ static int lc_cc_delete_current(lc_collection *self, uint64_t position,
     out->deleted = 1;
     out->already_deleted = 1;
   } else if (rc == LC_OK) {
-    rc =
-        lc_collection_record_ref(collection, row.segment, row.record_offset,
-                                 &fd, &file_segment, &file_end, &record, error);
+    rc = lc_collection_record_ref(collection, row.segment, row.record_offset,
+                                  &input, &record, error);
     if (rc == LC_OK &&
         (record.deleted || record.position != position ||
          record.published_at != row.published_at || record.bytes != row.bytes))
@@ -2659,14 +2478,18 @@ static int lc_cc_delete_current(lc_collection *self, uint64_t position,
       rc = lc_collection_rotate(collection, 0, error);
     segment = collection->head.active;
     generation = collection->order.generation + 1U;
+    output = collection->active.io;
+    if (only_due && collection->active.retention_io.ops)
+      output = collection->active.retention_io;
     lc_collection_metadata_leave(collection);
     if (rc == LC_OK)
-      rc = lc_pouch_collection_record_delete(collection->pouch,
-                                             collection->active_fd, &record,
+      rc = lc_pouch_collection_record_delete(collection->pouch, output, &record,
                                              generation, &deleted, error);
     if (rc == LC_OK)
-      rc = lc_pouch_fsync_commit(collection->pouch, collection->active_fd,
-                                 error);
+      rc = lc_collection_segment_ready(&collection->active, error);
+    if (rc == LC_OK)
+      rc = lc_collection_segment_publish(&collection->active, collection->pouch,
+                                         error);
     if (rc == LC_OK) {
       rc = lc_collection_metadata_enter(collection, 1, error);
       if (rc == LC_OK) {
@@ -2689,8 +2512,7 @@ static int lc_cc_delete_current(lc_collection *self, uint64_t position,
   }
   lc_collection_metadata_leave(collection);
 finish_delete:
-  if (fd >= 0)
-    (void)close(fd);
+  lc_collection_input_close(&input);
   if (rc != LC_OK && deleted.published)
     collection->trusted = 0;
   lc_collection_write_leave(&guard);
@@ -2724,7 +2546,7 @@ static int lc_cc_drop_current(lc_collection *self, int only_due,
   lc_collection_guard guard;
   lc_collection_guard root_guard;
   lc_collection_handle *collection;
-  int catalog_fd;
+  lc_collection_lock catalog_pin;
   int rc;
   *removed = 0;
   rc = lc_collection_call_begin(self, 1, &call, error);
@@ -2733,13 +2555,15 @@ static int lc_cc_drop_current(lc_collection *self, int only_due,
   error = call.error;
   call.maintenance = only_due != 0;
   collection = call.collection;
-  catalog_fd = -1;
+  memset(&catalog_pin, 0, sizeof(catalog_pin));
   rc = lc_collection_root_begin(collection->pouch, &scope, &root_guard, error);
   if (rc != LC_OK) {
     lc_collection_call_end(&call);
     return rc;
   }
-  rc = lc_collection_catalog_lock(collection->catalog_base, &catalog_fd, error);
+  rc = lc_collection_lock_enter(collection->authority,
+                                LC_COLLECTION_AUTH_CATALOG, 0U, 1, 1,
+                                &catalog_pin, error);
   if (rc == LC_OK) {
     rc = lc_collection_write_enter(&call, &guard, error);
     if (rc == LC_OK) {
@@ -2754,30 +2578,15 @@ static int lc_cc_drop_current(lc_collection *self, int only_due,
         /* Logical deletion is the authority even if catalog cleanup fails. */
         collection->trusted = 0;
       }
-      if (rc == LC_OK && unlink(collection->catalog_path) != 0 &&
-          errno != ENOENT)
-        rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                   "failed to remove collection name");
-      if (rc == LC_OK) {
-        char *names;
-        names = lc_pouch_path_join(&collection->allocator,
-                                   collection->catalog_base, "names");
-        if (names == NULL)
-          rc = lc_collection_failure(
-              error, LC_ERR_NOMEM, NULL,
-              "failed to allocate collection catalog path");
-        else
-          rc = lc_pouch_path_fsync_directory(
-              names, "failed to sync collection drop", error);
-        lc_free_with_allocator(&collection->allocator, names);
-      }
+      if (rc == LC_OK)
+        rc = collection->owner.ops->remove(collection->owner.context, error);
       if (rc == LC_OK)
         *removed = 1;
     leave_drop:
       lc_collection_metadata_leave(collection);
       lc_collection_write_leave(&guard);
     }
-    (void)close(catalog_fd);
+    lc_collection_lock_leave(&catalog_pin);
   }
   lc_collection_root_end(&scope, &root_guard);
   lc_collection_call_end(&call);
@@ -2794,237 +2603,7 @@ int lc_collection_expire(lc_collection *self, lc_pouch_unix_seconds now,
   return lc_cc_drop_current(self, 1, now, removed, error);
 }
 
-int lc_collection_open_bound(lc_client_handle *client, const char *ns,
-                             const char *name, const char *id, const char *base,
-                             const char *catalog, int create,
-                             lc_pouch_unix_seconds retention,
-                             lc_u64 max_entries, lc_collection **out,
-                             lc_error *error) {
-  return lc_collection_storage_open(client->pouch, client, ns, name, id, base,
-                                    catalog, create, retention, max_entries,
-                                    out, error);
-}
-
-int lc_collection_storage_open(lc_pouch *pouch, lc_client_handle *client,
-                               const char *ns, const char *name, const char *id,
-                               const char *base, const char *catalog,
-                               int create, lc_pouch_unix_seconds retention,
-                               lc_u64 max_entries, lc_collection **out,
-                               lc_error *error) {
-  lc_collection_handle *collection;
-  const lc_allocator *allocator;
-  lc_collection_guard guard;
-  lc_collection_guard root_guard;
-  lc_collection_call scope;
-  lc_pouch_unix_seconds now;
-  char *data;
-  int first;
-  int valid;
-  int rc;
-  int entered;
-  allocator = &pouch->allocator;
-  collection = (lc_collection_handle *)lc_calloc_with_allocator(
-      allocator, 1U, sizeof(*collection));
-  if (collection == NULL)
-    return lc_collection_failure(error, LC_ERR_NOMEM, NULL,
-                                 "failed to allocate collection receiver");
-  collection->client = client;
-  collection->pouch = pouch;
-  collection->allocator = *allocator;
-  if (client != NULL)
-    lc_client_handle_retain(client);
-  collection->session_fd = collection->join_fd = collection->metadata_fd =
-      collection->append_fd = collection->active_fd = collection->head_fd =
-          collection->streams_fd = -1;
-  collection->order.fd = collection->ids.fd = -1;
-  collection->references = 1UL;
-  memcpy(collection->id, id, sizeof(collection->id));
-  collection->ns = lc_strdup_with_allocator(allocator, ns);
-  collection->name = lc_strdup_with_allocator(allocator, name);
-  collection->catalog_path = lc_strdup_with_allocator(allocator, catalog);
-  collection->catalog_base = lc_strdup_with_allocator(allocator, base);
-  data = lc_pouch_path_join(allocator, base, "data");
-  if (data != NULL)
-    collection->directory = lc_pouch_path_join(allocator, data, id);
-  lc_free_with_allocator(allocator, data);
-  if (collection->directory != NULL) {
-    collection->head_path = lc_cc_path(collection, "head");
-    collection->order_path = lc_cc_path(collection, "order");
-    collection->ids_path = lc_cc_path(collection, "ids");
-  }
-  rc = LC_OK;
-  entered = 0;
-  if (collection->ns == NULL || collection->name == NULL ||
-      collection->directory == NULL || collection->catalog_path == NULL ||
-      collection->catalog_base == NULL || collection->head_path == NULL ||
-      collection->order_path == NULL || collection->ids_path == NULL)
-    rc = lc_collection_failure(error, LC_ERR_NOMEM, NULL,
-                               "failed to allocate collection identity paths");
-  if (rc == LC_OK) {
-    rc = lc_collection_root_begin(pouch, &scope, &root_guard, error);
-    entered = rc == LC_OK;
-  }
-  if (rc == LC_OK && create)
-    rc = lc_collection_maintenance_note(pouch, ns, error);
-  if (rc == LC_OK && create && mkdir(collection->directory, 0700) != 0)
-    rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                               "failed to create collection partition");
-  if (rc == LC_OK && create)
-    lc_pouch_compaction_note_mutation(pouch, ns, 0);
-  if (rc == LC_OK) {
-    if (pthread_mutex_init(&collection->metadata_mutex, NULL) != 0)
-      rc = lc_collection_failure(
-          error, LC_ERR_TRANSPORT, NULL,
-          "failed to initialize collection metadata mutex");
-    else
-      collection->metadata_mutex_initialized = 1;
-  }
-  if (rc == LC_OK) {
-    if (pthread_mutex_init(&collection->append_mutex, NULL) != 0)
-      rc =
-          lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                "failed to initialize collection append mutex");
-    else
-      collection->append_mutex_initialized = 1;
-  }
-  if (rc == LC_OK)
-    rc = lc_cc_open_file(collection, ".session.lock", O_RDWR | O_CREAT,
-                         &collection->session_fd, error);
-  if (rc == LC_OK)
-    rc = lc_cc_open_file(collection, ".join.lock", O_RDWR | O_CREAT,
-                         &collection->join_fd, error);
-  if (rc == LC_OK)
-    rc = lc_cc_open_file(collection, ".metadata.lock", O_RDWR | O_CREAT,
-                         &collection->metadata_fd, error);
-  if (rc == LC_OK)
-    rc = lc_cc_open_file(collection, ".append.lock", O_RDWR | O_CREAT,
-                         &collection->append_fd, error);
-  first = 0;
-  if (rc == LC_OK)
-    rc = lc_cc_lock(collection->join_fd, LOCK_EX, error);
-  if (rc == LC_OK) {
-    if (flock(collection->session_fd, LOCK_EX | LOCK_NB) == 0)
-      first = 1;
-    else if (errno == EWOULDBLOCK || errno == EAGAIN)
-      rc = lc_cc_lock(collection->session_fd, LOCK_SH, error);
-    else
-      rc = lc_collection_failure(error, LC_ERR_TRANSPORT, NULL,
-                                 "failed to enter collection session");
-  }
-  if (rc == LC_OK && (first || create))
-    rc = lc_cc_root_enter(collection->pouch, NULL, &guard, error);
-  if (rc == LC_OK && (first || create)) {
-    rc = lc_cc_lock(collection->append_fd, LOCK_EX, error);
-    if (rc == LC_OK) {
-      rc = lc_collection_metadata_enter(collection, 1, error);
-      if (rc == LC_OK) {
-        if (create) {
-          collection->head.max_entries = max_entries;
-          collection->head.active = collection->head.tail_segment = 1U;
-          rc = lc_cc_open_file(collection, "seg-00000000000000000001.log",
-                               O_RDWR | O_CREAT | O_EXCL,
-                               &collection->active_fd, error);
-          collection->active_fd_segment = 1U;
-          if (rc == LC_OK && fsync(collection->active_fd) != 0)
-            rc = lc_collection_failure(
-                error, LC_ERR_TRANSPORT, NULL,
-                "failed to sync initial collection segment");
-          if (rc == LC_OK)
-            rc = lc_pouch_now_unix(&now, error);
-          if (rc == LC_OK)
-            rc = lc_pouch_retention_resolve(retention, now,
-                                            &collection->head.retention, error);
-          if (rc == LC_OK)
-            rc = lc_collection_head_write(collection, error);
-          if (rc == LC_OK)
-            rc = lc_collection_order_open(collection->order_path, 1,
-                                          &collection->order, error);
-          if (rc == LC_OK)
-            rc = lc_collection_ids_open(collection->ids_path, 1, allocator,
-                                        &collection->ids, error);
-          if (rc == LC_OK)
-            rc = lc_collection_order_checkpoint(&collection->order, 1U, 0U,
-                                                error);
-          if (rc == LC_OK)
-            rc = lc_collection_ids_checkpoint(&collection->ids, 0U, 0U, 1U, 0U,
-                                              error);
-          if (rc == LC_OK)
-            collection->trusted = 1;
-        } else {
-          rc = lc_collection_head_read(collection, error);
-          valid = 0;
-          if (rc == LC_OK && first) {
-            rc = lc_cc_order_refresh(collection, error);
-            if (rc == LC_OK)
-              rc = lc_collection_ids_open(collection->ids_path, 0, allocator,
-                                          &collection->ids, error);
-            if (rc == LC_OK)
-              rc = lc_cc_checkpoint(collection, 0, &valid, error);
-            else if (rc == LC_ERR_PROTOCOL ||
-                     (rc == LC_ERR_TRANSPORT && errno == ENOENT)) {
-              lc_error_cleanup(error);
-              lc_error_init(error);
-              rc = LC_OK;
-            }
-          }
-          collection->trusted = !first || valid;
-          if (rc == LC_OK)
-            rc = lc_collection_reconcile(collection, error);
-        }
-        if (rc == LC_OK && first)
-          rc = lc_cc_invalidate_clean(collection, error);
-        lc_collection_metadata_leave(collection);
-      }
-      (void)flock(collection->append_fd, LOCK_UN);
-    }
-    lc_cc_root_leave(&guard);
-  }
-  if (rc == LC_OK && !first && !create) {
-    collection->trusted = 1;
-    rc = lc_collection_prepare(collection, error);
-    if (rc == LC_OK) {
-      rc = lc_collection_metadata_enter(collection, 0, error);
-      if (rc == LC_OK) {
-        rc = lc_collection_refresh_view(collection, error);
-        if (rc == LC_OK && collection->ids.fd < 0)
-          rc = lc_collection_ids_open(collection->ids_path, 0, allocator,
-                                      &collection->ids, error);
-        lc_collection_metadata_leave(collection);
-      }
-    }
-  }
-  if (rc == LC_OK && first)
-    rc = lc_cc_lock(collection->session_fd, LOCK_SH, error);
-  if (collection->join_fd >= 0)
-    (void)flock(collection->join_fd, LOCK_UN);
-  if (rc == LC_OK && create) {
-    data = lc_pouch_path_join(allocator, base, "data");
-    if (data == NULL)
-      rc = lc_collection_failure(
-          error, LC_ERR_NOMEM, NULL,
-          "failed to allocate collection partition parent");
-    else
-      rc = lc_pouch_path_fsync_directory(
-          data, "failed to sync collection partition creation", error);
-    lc_free_with_allocator(allocator, data);
-    if (rc == LC_OK) {
-      data = lc_cc_path(collection, "identity");
-      if (data == NULL)
-        rc = lc_collection_failure(
-            error, LC_ERR_NOMEM, NULL,
-            "failed to allocate collection identity path");
-      else
-        rc = lc_collection_catalog_write(data, id, name, error);
-      lc_free_with_allocator(allocator, data);
-    }
-  }
-  if (entered)
-    lc_collection_root_end(&scope, &root_guard);
-  if (rc != LC_OK) {
-    collection->trusted = 0;
-    lc_collection_destroy(collection);
-    return rc;
-  }
+static void lc_cc_bind_methods(lc_collection_handle *collection) {
   collection->pub.head = lc_collection_head_method;
   collection->pub.edit = lc_collection_edit_method;
   collection->pub.edit_status = lc_collection_edit_status_method;
@@ -3047,22 +2626,132 @@ int lc_collection_storage_open(lc_pouch *pouch, lc_client_handle *client,
   collection->pub.name = collection->name;
   collection->pub.collection_id = collection->id;
   collection->pub.impl = collection;
-  *out = &collection->pub;
-  return LC_OK;
+}
+
+int lc_collection_owned_open(lc_pouch *pouch, lc_client_handle *client,
+                             const char *ns, const char *name, const char *id,
+                             lc_collection_owner owner, lc_collection **out,
+                             lc_error *error) {
+  lc_collection_handle *collection;
+  lc_collection_call scope;
+  lc_collection_guard guard;
+  lc_collection_lock append_pin;
+  int rc = LC_OK, entered = 0, appended = 0;
+  if (out)
+    *out = NULL;
+  if (!pouch || !out || !ns || !name || !id || !lc_xid_is_valid(id) ||
+      !owner.ops || !owner.ops->attach || !owner.ops->release ||
+      !owner.ops->finish || !owner.ops->clone || !owner.ops->bound ||
+      !owner.ops->remove) {
+    if (owner.ops && owner.ops->release)
+      owner.ops->release(owner.context);
+    return lc_collection_failure(error, LC_ERR_INVALID, NULL,
+                                 "collection admission requires a bound owner");
+  }
+  collection =
+      lc_calloc_with_allocator(&pouch->allocator, 1U, sizeof(*collection));
+  if (!collection) {
+    owner.ops->release(owner.context);
+    return lc_collection_failure(error, LC_ERR_NOMEM, NULL,
+                                 "cannot allocate collection receiver");
+  }
+  collection->owner = owner;
+  collection->pouch = pouch;
+  collection->client = client;
+  collection->allocator = pouch->allocator;
+  if (client)
+    lc_client_handle_retain(client);
+  collection->session_fd = collection->join_fd = collection->metadata_fd =
+      collection->append_fd = collection->active_fd = collection->head_fd =
+          collection->streams_fd = -1;
+  collection->native_reads.fd = -1;
+  collection->order.fd = collection->ids.fd = -1;
+  collection->references = 1UL;
+  memcpy(collection->id, id, sizeof(collection->id));
+  collection->ns = lc_strdup_with_allocator(&collection->allocator, ns);
+  collection->name = lc_strdup_with_allocator(&collection->allocator, name);
+  if (!collection->ns || !collection->name)
+    rc = lc_collection_failure(error, LC_ERR_NOMEM, NULL,
+                               "cannot retain collection identity");
+  if (rc == LC_OK) {
+    if (pthread_mutex_init(&collection->metadata_mutex, NULL) != 0)
+      rc = lc_collection_failure(
+          error, LC_ERR_TRANSPORT, NULL,
+          "cannot initialize collection metadata authority");
+    else
+      collection->metadata_mutex_initialized = 1;
+  }
+  if (rc == LC_OK) {
+    if (pthread_mutex_init(&collection->append_mutex, NULL) != 0)
+      rc = lc_collection_failure(
+          error, LC_ERR_TRANSPORT, NULL,
+          "cannot initialize collection append authority");
+    else
+      collection->append_mutex_initialized = 1;
+  }
+  lc_cc_bind_methods(collection);
+  if (rc == LC_OK) {
+    rc = lc_collection_root_begin(pouch, &scope, &guard, error);
+    entered = rc == LC_OK;
+  }
+  if (rc == LC_OK)
+    rc = owner.ops->attach(owner.context, collection, error);
+  if (rc == LC_OK) {
+    rc = lc_collection_lock_enter(collection->authority,
+                                  LC_COLLECTION_AUTH_APPEND, 0U, 1, 1,
+                                  &append_pin, error);
+    appended = rc == LC_OK;
+    /* A peer created from a pull callback must be able to change lease
+     * metadata while the source retains append ownership. Its first data
+     * operation will load the published projection under its own authority. */
+    if (rc == LC_ERR_PENDING && lc_collection_source_callback_active()) {
+      lc_error_cleanup(error);
+      rc = LC_OK;
+    }
+  }
+  if (appended) {
+    rc = lc_collection_metadata_enter(collection, 1, error);
+    if (rc == LC_OK) {
+      rc = lc_collection_reconcile(collection, error);
+      lc_collection_metadata_leave(collection);
+    }
+  }
+  if (appended)
+    lc_cc_append_release(collection, &append_pin);
+  if (entered)
+    lc_collection_root_end(&scope, &guard);
+  if (rc != LC_OK) {
+    collection->trusted = 0;
+    lc_collection_destroy(collection);
+  } else
+    *out = &collection->pub;
+  return rc;
 }
 
 int lc_collection_recode_head(lc_pouch *pouch, const char *directory,
                               lc_collection_disk_head *head, lc_error *error) {
   lc_collection_handle collection;
+  struct stat identity;
   int rc;
   memset(&collection, 0, sizeof(collection));
+  collection.control = lc_collection_file_control(&collection);
   collection.pouch = pouch;
   collection.allocator = pouch->allocator;
   collection.directory = (char *)directory;
   collection.head_fd = -1;
   collection.head_path = lc_cc_path(&collection, "head");
-  rc = collection.head_path ? lc_collection_head_read(&collection, error)
-                            : LC_ERR_NOMEM;
+  if (!collection.head_path) {
+    rc = LC_ERR_NOMEM;
+  } else if (pouch->legacy_state_format &&
+             stat(collection.head_path, &identity) == 0 &&
+             identity.st_size == 128) {
+    unsigned char bytes[LC_COLLECTION_HEAD_BYTES];
+    rc = lc_collection_read_legacy_head(collection.head_path, bytes, error);
+    if (rc == LC_OK)
+      rc = lc_collection_head_decode(bytes, &collection.head, error);
+  } else {
+    rc = lc_collection_head_read(&collection, error);
+  }
   if (collection.head_fd >= 0)
     (void)close(collection.head_fd);
   lc_free_with_allocator(&collection.allocator, collection.head_path);
@@ -3090,6 +2779,13 @@ int lc_collection_recode_finish(lc_pouch_recode *work, const char *source,
   collection.pouch = work->pouch;
   collection.allocator = work->pouch->allocator;
   collection.directory = (char *)target;
+  collection.control = lc_collection_file_control(&collection);
+  collection.projections = lc_collection_file_projections(&collection);
+  collection.layout.active = file_layout_active;
+  collection.layout.context = &collection;
+  collection.segments = lc_collection_file_segments(&collection);
+  lc_collection_file_reads_init(&collection.native_reads, target);
+  collection.reads = lc_collection_file_reads_access(&collection.native_reads);
   collection.active_fd = collection.head_fd = collection.order.fd =
       collection.ids.fd = -1;
   strcpy(collection.id, id);
@@ -3155,12 +2851,19 @@ int lc_collection_recode_finish(lc_pouch_recode *work, const char *source,
     rc = lc_cc_checkpoint(&collection, 1, &valid, error);
   lc_collection_order_close(&collection.order);
   lc_collection_ids_close(&collection.ids);
-  if (collection.active_fd >= 0)
+  if (collection.active.ops)
+    lc_collection_segment_close(&collection.active);
+  else if (collection.active_fd >= 0)
     (void)close(collection.active_fd);
   if (collection.head_fd >= 0)
     (void)close(collection.head_fd);
+  lc_collection_file_reads_cleanup(&collection.native_reads);
   lc_free_with_allocator(&collection.allocator, collection.order_path);
   lc_free_with_allocator(&collection.allocator, collection.ids_path);
   lc_free_with_allocator(&collection.allocator, collection.head_path);
   return rc;
 }
+
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+#include "lc_collection_multifile_receiver.h"
+#endif

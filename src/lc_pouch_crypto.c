@@ -123,6 +123,7 @@ struct lc_pouch_crypto_reader {
   EVP_MAC_CTX *derivation;
   EVP_CIPHER_CTX *binding;
   lc_source *active;
+  lc_source *owned_input;
   int owned_fd;
 };
 
@@ -1243,6 +1244,33 @@ int lc_pouch_crypto_open(const lc_allocator *allocator,
   return LC_OK;
 }
 
+int lc_pouch_crypto_clone(const lc_allocator *allocator,
+                          const lc_pouch_crypto *source,
+                          int compression_enabled, lc_pouch_crypto **out,
+                          lc_error *error) {
+  lc_pouch_crypto *copy;
+  if (!out)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "pouch key copy requires output", NULL, NULL, "pouch");
+  *out = NULL;
+  copy = lc_calloc_with_allocator(allocator, 1, sizeof(*copy));
+  if (!copy)
+    return lc_error_set(error, LC_ERR_NOMEM, 0,
+                        "cannot allocate pouch key copy", NULL, NULL, "pouch");
+  if (allocator)
+    copy->allocator = *allocator;
+  else
+    lc_allocator_init(&copy->allocator);
+  if (source && source->encryption_enabled) {
+    memcpy(copy->root_key, source->root_key, sizeof(copy->root_key));
+    memcpy(copy->data_key, source->data_key, sizeof(copy->data_key));
+    copy->encryption_enabled = 1;
+  }
+  copy->compression_enabled = compression_enabled != 0;
+  *out = copy;
+  return LC_OK;
+}
+
 void lc_pouch_crypto_close(lc_pouch_crypto *crypto) {
   lc_allocator allocator;
 
@@ -2052,26 +2080,45 @@ static int lc_pouch_crypto_encrypt_frame(
   return rc;
 }
 
-static int lc_pouch_crypto_stream_plain_to_fd(const lc_allocator *allocator,
-                                              int fd, lc_source *body,
-                                              uint64_t *plain_bytes,
-                                              uint64_t *cipher_bytes,
-                                              unsigned long *stored_crc,
-                                              lc_error *error) {
+static int lc_pouch_crypto_read_chunk(lc_source *source, void *buffer,
+                                      size_t capacity, size_t *got,
+                                      lc_error *error) {
+  lc_error local;
+  int rc;
+
+  /* Read callbacks distinguish failure from EOF through the error object. */
+  if (error == NULL) {
+    lc_error_init(&local);
+    error = &local;
+  }
+  *got = source->read(source, buffer, capacity, error);
+  rc = error->code;
+  if (rc == LC_OK && *got > capacity) {
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "pouch source exceeded requested chunk size", NULL, NULL,
+                      "pouch");
+  }
+  if (error == &local)
+    lc_error_cleanup(&local);
+  return rc;
+}
+
+static int lc_pouch_crypto_stream_plain(const lc_allocator *allocator, int fd,
+                                        lc_sink *sink, lc_source *body,
+                                        uint64_t *plain_bytes,
+                                        uint64_t *cipher_bytes,
+                                        unsigned long *stored_crc,
+                                        lc_error *error) {
+  /* A borrowed sink consumes each chunk before returning. It needs no codec
+   * frame buffer and can coalesce its own writes. Keep the fd cadence. */
+  const size_t capacity = sink ? 16384U : LC_POUCH_FRAME_PLAINTEXT_BYTES;
   unsigned char *buffer;
   uint64_t total;
   int rc;
 
-  if (fd < 0 || body == NULL || plain_bytes == NULL || cipher_bytes == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch plaintext stream write requires fd, body, and "
-                        "byte outputs",
-                        NULL, NULL, "pouch");
-  }
   /* Source callbacks may run on small pthread stacks. Keep this bounded
    * streaming scratch outside that stack while preserving direct flow. */
-  buffer = (unsigned char *)lc_alloc_with_allocator(
-      allocator, LC_POUCH_FRAME_PLAINTEXT_BYTES);
+  buffer = lc_alloc_with_allocator(allocator, capacity);
   if (buffer == NULL) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to allocate pouch streaming buffer", NULL, NULL,
@@ -2082,19 +2129,18 @@ static int lc_pouch_crypto_stream_plain_to_fd(const lc_allocator *allocator,
   for (;;) {
     size_t got;
 
-    got = body->read(body, buffer, LC_POUCH_FRAME_PLAINTEXT_BYTES, error);
-    if (got == 0U) {
-      if (error != NULL && error->code != LC_OK) {
-        rc = error->code;
-      }
+    rc = lc_pouch_crypto_read_chunk(body, buffer, capacity, &got, error);
+    if (rc != LC_OK || got == 0U)
       break;
-    }
     rc = lc_pouch_crypto_check_byte_counter(
         total, got, "pouch payload byte count exceeds platform limit", error);
     if (rc != LC_OK) {
       break;
     }
-    rc = lc_pouch_crypto_write_all_fd(fd, buffer, got, error);
+    rc = sink == NULL ? lc_pouch_crypto_write_all_fd(fd, buffer, got, error)
+         : sink->write(sink, buffer, got, error) ? LC_OK
+         : error != NULL && error->code != LC_OK ? error->code
+                                                 : LC_ERR_TRANSPORT;
     if (rc != LC_OK) {
       break;
     }
@@ -2103,7 +2149,7 @@ static int lc_pouch_crypto_stream_plain_to_fd(const lc_allocator *allocator,
     }
     total += (uint64_t)got;
   }
-  OPENSSL_cleanse(buffer, LC_POUCH_FRAME_PLAINTEXT_BYTES);
+  OPENSSL_cleanse(buffer, capacity);
   lc_free_with_allocator(allocator, buffer);
   if (rc == LC_OK) {
     *plain_bytes = total;
@@ -2759,24 +2805,40 @@ int lc_pouch_crypto_writer_finish(lc_pouch_crypto_writer *out,
   return rc;
 }
 
-uint64_t lc_pouch_crypto_writer_bound(lc_pouch_crypto_writer *out,
-                                      uint64_t plain) {
-  uint64_t encoded, frames;
-  if (!out || plain > ((uint64_t)ULONG_MAX - 64U) / 2U)
-    return LC_U64_MAX;
-  encoded =
-      out->desc.compressed ? (uint64_t)compressBound((uLong)plain) : plain;
-  if (out->desc.encrypted) {
-    frames = encoded <= LC_POUCH_FIRST_FRAME_PLAINTEXT_BYTES
-                 ? 1U
-                 : 1U + (encoded - LC_POUCH_FIRST_FRAME_PLAINTEXT_BYTES +
-                         LC_POUCH_FRAME_PLAINTEXT_BYTES - 1U) /
-                            LC_POUCH_FRAME_PLAINTEXT_BYTES;
-    if (frames > (LC_U64_MAX - encoded) / (8U + LC_POUCH_GCM_TAG_BYTES) - 1U)
+static uint64_t lc_pouch_crypto_encoded_bound(uint64_t plain, int encrypted,
+                                              int compressed) {
+  uint64_t encoded = plain;
+  if (compressed) {
+    if (plain > ((uint64_t)ULONG_MAX - 64U) / 2U)
       return LC_U64_MAX;
-    encoded += (frames + 1U) * (8U + LC_POUCH_GCM_TAG_BYTES);
+    encoded = (uint64_t)compressBound((uLong)plain);
+  }
+  if (encrypted) {
+    const unsigned int overhead = 8U + LC_POUCH_GCM_TAG_BYTES;
+    uint64_t frames = 2U; /* First data frame and terminal frame. */
+    if (encoded > LC_POUCH_FIRST_FRAME_PLAINTEXT_BYTES)
+      frames += 1U + (encoded - LC_POUCH_FIRST_FRAME_PLAINTEXT_BYTES - 1U) /
+                         LC_POUCH_FRAME_PLAINTEXT_BYTES;
+    if (frames > (LC_U64_MAX - encoded) / overhead)
+      return LC_U64_MAX;
+    encoded += frames * overhead;
   }
   return encoded;
+}
+uint64_t lc_pouch_crypto_writer_bound(lc_pouch_crypto_writer *out,
+                                      uint64_t plain) {
+  return out ? lc_pouch_crypto_encoded_bound(plain, out->desc.encrypted,
+                                             out->desc.compressed)
+             : LC_U64_MAX;
+}
+uint64_t lc_pouch_crypto_stream_bound(lc_pouch_crypto *crypto, uint64_t plain,
+                                      int allow_compression,
+                                      size_t *descriptor_bytes) {
+  if (descriptor_bytes)
+    *descriptor_bytes = LC_POUCH_DESC_TEXT_BYTES;
+  return lc_pouch_crypto_encoded_bound(
+      plain, lc_pouch_crypto_enabled(crypto),
+      allow_compression && lc_pouch_crypto_compression_enabled(crypto));
 }
 
 int lc_pouch_crypto_writer_restart(lc_pouch_crypto_writer *out,
@@ -2864,19 +2926,10 @@ static int lc_pouch_crypto_produce_source(void *context, lc_sink *sink,
       target = out->counter == 0UL ? LC_POUCH_FIRST_FRAME_PLAINTEXT_BYTES
                                    : LC_POUCH_FRAME_PLAINTEXT_BYTES;
       capacity = target - out->fill;
-      got = producer->source->read(producer->source, out->plain + out->fill,
-                                   capacity, error);
-      if (error != NULL && error->code != LC_OK) {
-        return error->code;
-      }
-      if (got > capacity) {
-        return lc_error_set(error, LC_ERR_INVALID, 0L,
-                            "pouch source exceeded requested chunk size", NULL,
-                            NULL, "pouch");
-      }
-      if (got == 0U) {
-        return LC_OK;
-      }
+      rc = lc_pouch_crypto_read_chunk(producer->source, out->plain + out->fill,
+                                      capacity, &got, error);
+      if (rc != LC_OK || got == 0U)
+        return rc;
       rc = lc_pouch_crypto_check_byte_counter(
           out->plain_total, got,
           "pouch plaintext byte count exceeds platform limit", error);
@@ -2902,21 +2955,10 @@ static int lc_pouch_crypto_produce_source(void *context, lc_sink *sink,
   }
   rc = LC_OK;
   for (;;) {
-    got = producer->source->read(producer->source, bytes,
-                                 LC_POUCH_FRAME_PLAINTEXT_BYTES, error);
-    if (error != NULL && error->code != LC_OK) {
-      rc = error->code;
+    rc = lc_pouch_crypto_read_chunk(
+        producer->source, bytes, LC_POUCH_FRAME_PLAINTEXT_BYTES, &got, error);
+    if (rc != LC_OK || got == 0U)
       break;
-    }
-    if (got > LC_POUCH_FRAME_PLAINTEXT_BYTES) {
-      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch source exceeded requested chunk size", NULL,
-                        NULL, "pouch");
-      break;
-    }
-    if (got == 0U) {
-      break;
-    }
     if (!sink->write(sink, bytes, got, error)) {
       rc = error != NULL && error->code != LC_OK ? error->code
                                                  : LC_ERR_TRANSPORT;
@@ -2949,8 +2991,8 @@ static int lc_pouch_crypto_stream_to_fd_crc_impl(
   if (crypto == NULL ||
       (!crypto->encryption_enabled &&
        (!allow_compression || !crypto->compression_enabled))) {
-    return lc_pouch_crypto_stream_plain_to_fd(
-        crypto != NULL ? &crypto->allocator : NULL, fd, body, plain_bytes,
+    return lc_pouch_crypto_stream_plain(
+        crypto != NULL ? &crypto->allocator : NULL, fd, NULL, body, plain_bytes,
         cipher_bytes, stored_crc, error);
   }
   producer.source = body;
@@ -2969,6 +3011,52 @@ int lc_pouch_crypto_stream_to_fd_crc(lc_pouch_crypto *crypto,
   return lc_pouch_crypto_stream_to_fd_crc_with_compression(
       crypto, context, fd, body, plain_bytes, cipher_bytes, stored_crc,
       descriptor_out, 1, error);
+}
+
+int lc_pouch_crypto_stream_to_sink(lc_pouch_crypto *crypto, const char *context,
+                                   lc_sink *sink, lc_source *body,
+                                   uint64_t *plain_bytes,
+                                   uint64_t *stored_bytes,
+                                   unsigned long *stored_crc, char **descriptor,
+                                   int allow_compression, lc_error *error) {
+  lc_pouch_crypto_pull_producer producer;
+  lc_pouch_crypto_writer *writer = NULL;
+  int rc;
+  if (descriptor != NULL)
+    *descriptor = NULL;
+  if (sink == NULL || sink->write == NULL || body == NULL ||
+      body->read == NULL || plain_bytes == NULL || stored_bytes == NULL ||
+      stored_crc == NULL || descriptor == NULL)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch crypto stream requires source, sink and outputs",
+                        NULL, NULL, "pouch");
+  *plain_bytes = *stored_bytes = 0U;
+  *stored_crc = 0UL;
+  if (crypto == NULL ||
+      (!crypto->encryption_enabled &&
+       (!allow_compression || !crypto->compression_enabled))) {
+    unsigned long crc = 0UL;
+    rc = lc_pouch_crypto_stream_plain(
+        crypto != NULL ? &crypto->allocator : NULL, -1, sink, body, plain_bytes,
+        stored_bytes, &crc, error);
+    if (rc == LC_OK)
+      *stored_crc = crc;
+    return rc;
+  }
+  producer.source = body;
+  producer.allocator = crypto != NULL ? &crypto->allocator : NULL;
+  rc = lc_pouch_crypto_writer_open_output(crypto, context, -1, sink,
+                                          allow_compression, &writer, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_produce_source(
+        &producer, lc_pouch_crypto_writer_sink(writer), error);
+  if (rc == LC_OK && error != NULL && error->code != LC_OK)
+    rc = error->code;
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_writer_finish(writer, plain_bytes, stored_bytes,
+                                       stored_crc, descriptor, error);
+  lc_pouch_crypto_writer_close(writer);
+  return rc;
 }
 
 int lc_pouch_crypto_stream_to_fd_crc_with_compression(
@@ -3586,6 +3674,9 @@ void lc_pouch_crypto_reader_clear(lc_pouch_crypto_reader *reader) {
     reader->decryptor->fd = -1;
     reader->decryptor->input = NULL;
   }
+  if (reader->owned_input != NULL)
+    reader->owned_input->close(reader->owned_input);
+  reader->owned_input = NULL;
 }
 
 void lc_pouch_crypto_reader_close(lc_pouch_crypto_reader *reader) {
@@ -3676,6 +3767,22 @@ static int lc_pouch_crypto_reader_keys_open(lc_pouch_crypto_reader *reader,
   return LC_OK;
 }
 
+int lc_pouch_crypto_descriptor_matches(lc_pouch_crypto *crypto,
+                                       const char *descriptor, int *matches,
+                                       lc_error *error) {
+  lc_pouch_crypto_desc desc;
+  int rc;
+  if (!matches)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "codec policy comparison requires output", NULL, NULL,
+                        "pouch");
+  *matches = 0;
+  rc = lc_pouch_crypto_optional_descriptor(descriptor, &desc, error);
+  if (rc == LC_OK)
+    *matches = desc.encrypted == lc_pouch_crypto_enabled(crypto) &&
+               desc.compressed == lc_pouch_crypto_compression_enabled(crypto);
+  return rc;
+}
 int lc_pouch_crypto_reader_verify(lc_pouch_crypto_reader *reader,
                                   const char *descriptor, const char *binding,
                                   lc_error *error) {
@@ -3859,6 +3966,35 @@ int lc_pouch_crypto_reader_bind_source(lc_pouch_crypto_reader *reader,
                                        lc_error *error) {
   return lc_pouch_crypto_reader_bind_input(reader, context, binding, -1, input,
                                            0, length, descriptor, out, error);
+}
+
+int lc_pouch_crypto_source_from_source(lc_pouch_crypto *crypto,
+                                       const char *context, const char *binding,
+                                       lc_source *input, uint64_t length,
+                                       const char *descriptor, lc_source **out,
+                                       lc_error *error) {
+  lc_pouch_crypto_reader *reader = NULL;
+  int rc;
+  if (out != NULL)
+    *out = NULL;
+  if (input == NULL || out == NULL) {
+    if (input != NULL)
+      input->close(input);
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch crypto source requires input and output", NULL,
+                        NULL, "pouch");
+  }
+  rc = lc_pouch_crypto_reader_open(crypto, &reader, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_crypto_reader_bind_source(reader, context, binding, input,
+                                            length, descriptor, out, error);
+  if (rc != LC_OK) {
+    lc_pouch_crypto_reader_close(reader);
+    input->close(input);
+    return rc;
+  }
+  reader->owned_input = input;
+  return LC_OK;
 }
 
 /* Fill one bounded frame buffer. Small spans include their terminal frame in

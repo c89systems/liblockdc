@@ -13,10 +13,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../support/lc_test_cases.h"
 #include "../support/lc_test_tmp.h"
 #include "lc_collection_internal.h"
 #include "lc_collection_query.h"
 #include "lc_pouch_namespace.h"
+#include "lc_pouch_storage.h"
 
 #define PREFIX LC_COLLECTION_TMP_PARENT "/mixed-storage-"
 #define WRITERS 3
@@ -76,7 +78,7 @@ static void open_client(fixture *f, int create, int durable, uint64_t segment,
   config.endpoint_count = 1;
   config.default_namespace = "mixed";
   config.pouch_settings = &settings;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
   collection.name = "events";
   check(f, create ? lc_client_create_collection(f->client, &collection,
                                                 &f->collection, &f->error)
@@ -643,16 +645,17 @@ test_mixed_process_churn_crosses_rotation_and_index_pages(void **state) {
   lc_collection_call_end(&call);
   check(f, rc);
   lc_collection_order_row rows[LC_COLLECTION_ORDER_PAGE_ROWS];
+  unsigned char proof[LC_COLLECTION_PAGE_PROOF_BYTES];
   lc_collection_index index = {0};
   size_t row_count;
   int found;
   check(f, lc_collection_order_rows(&handle->order, 0, rows,
                                     LC_COLLECTION_ORDER_PAGE_ROWS, &row_count,
-                                    &f->error));
+                                    proof, &f->error));
   check(f,
         lc_collection_query_load(handle, handle->order.query_id, 0,
                                  lc_collection_query_row_hash(rows, row_count),
-                                 &index, &found, &f->error));
+                                 proof, &index, &found, &f->error));
   assert_true(found && index.rows == LC_COLLECTION_ORDER_PAGE_ROWS);
   lc_collection_index_cleanup(&index);
   close_client(f);
@@ -1103,7 +1106,7 @@ test_mixed_retention_renewal_compaction_and_parent_expiry(void **state) {
   assert_collection(f, NULL, 1, 1);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   const struct CMUnitTest tests[] = {
       cmocka_unit_test_setup_teardown(
           test_background_maintenance_sources_do_not_starve, setup, teardown),
@@ -1126,5 +1129,6 @@ int main(void) {
   };
   if (lc_allocator_tracking_configure(1, NULL) != LC_OK)
     return 1;
-  return cmocka_run_group_tests(tests, NULL, NULL);
+  return lc_test_run_cases(tests, sizeof(tests) / sizeof(*tests), argc, argv,
+                           NULL, NULL);
 }

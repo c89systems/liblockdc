@@ -9,10 +9,11 @@
 #include "lc/lc.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
+#include "lc_pouch_outbox_store.h"
 
+#include "../support/lc_test_barrier.h"
 #include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 #include "../support/lc_test_cases.h"
+#include "lc_pouch_storage.h"
 
 #define OUTBOX_TMP_PREFIX "/tmp/liblockdc-unit-outbox-"
 #define OUTBOX_RECONCILIATION_RECORDS 256U
@@ -495,14 +497,6 @@ static int outbox_delete_outbox_once(void *context, lc_error *error) {
   hook->rc = rc;
   assert_int_equal(pthread_mutex_unlock(&hook->mutex), 0);
   return rc;
-}
-
-static void outbox_delete_outbox_after_reconcile(void *context) {
-  lc_error error;
-
-  lc_error_init(&error);
-  (void)outbox_delete_outbox_once(context, &error);
-  lc_error_cleanup(&error);
 }
 
 static void outbox_hold_dead_letter_for_export(void *context) {
@@ -1207,6 +1201,7 @@ typedef struct outbox_recovery_overflow_drain_hook {
   pthread_cond_t condition;
   int calls;
   int query_gate_calls;
+  int fill_on_query;
   int query_started;
   int allow_query;
   int overflowed;
@@ -1543,7 +1538,7 @@ outbox_shared_process_claim(const char *root, const char *ns, int start_fd) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  result.rc = lc_client_open(&client_config, &client, &error);
+  result.rc = lc_pouch_legacy_client_open(&client_config, &client, &error);
   if (result.rc == LC_OK) {
     lc_outbox_config_init(&outbox_config);
     outbox_config.ns = ns;
@@ -1614,7 +1609,7 @@ static outbox_process_result outbox_shared_process_drain(const char *root,
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  result.rc = lc_client_open(&client_config, &client, &error);
+  result.rc = lc_pouch_legacy_client_open(&client_config, &client, &error);
   if (result.rc == LC_OK) {
     lc_outbox_config_init(&outbox_config);
     outbox_config.ns = ns;
@@ -1818,7 +1813,8 @@ static void outbox_gate_first_recovery_query(void *context) {
     assert_int_equal(pthread_cond_broadcast(&hook->condition), 0);
     while (!hook->allow_query)
       assert_int_equal(pthread_cond_wait(&hook->condition, &hook->mutex), 0);
-  } else if (hook->query_gate_calls == 2) {
+  }
+  if (hook->query_gate_calls == hook->fill_on_query) {
     lc_error error;
 
     assert_non_null(hook->dispatcher);
@@ -1904,7 +1900,8 @@ static void test_pouch_claim_recovery_respects_combined_capacity(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-claim-capacity";
   outbox_config.owner = "outbox-claim-capacity-test";
@@ -1976,7 +1973,8 @@ test_pouch_outbox_duplicate_rejects_immutable_envelope_conflicts(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox";
   outbox_config.owner = "outbox-immutable-envelope";
@@ -2088,6 +2086,63 @@ test_pouch_outbox_duplicate_rejects_immutable_envelope_conflicts(void **state) {
  * survives a terminal dead-letter/replay cycle, but a completed effect has no
  * future delivery that could consume it and must reclaim it before the parent
  * job is released. */
+static void outbox_assert_marker_presence(lc_client *client, const char *ns,
+                                          int kind, const char *name,
+                                          int present) {
+  lc_pouch *pouch = ((lc_client_handle *)client)->pouch;
+  lc_pouch_outbox_store store = {0};
+  unsigned char *bytes = NULL;
+  size_t length = 0U;
+  lc_error error;
+  int rc;
+  lc_error_init(&error);
+  assert_int_equal(
+      lc_pouch_outbox_store_open(pouch, ns, kind, 0, &store, &error), LC_OK);
+  rc = store.ops->read(store.context, name, &pouch->allocator, 1U,
+                       LC_POUCH_OUTBOX_MARKER_MAX_BYTES, &bytes, &length,
+                       &error);
+  assert_int_equal(rc, present ? LC_OK : LC_POUCH_OUTBOX_MARKER_MISSING);
+  assert_int_equal(bytes != NULL, present);
+  lc_free_with_allocator(&pouch->allocator, bytes);
+  assert_int_equal(lc_pouch_outbox_store_close(&store, LC_OK, &error), LC_OK);
+  lc_error_cleanup(&error);
+}
+static void outbox_assert_stateful_remote_rejected(void) {
+  const char *endpoint = "http://127.0.0.1:1";
+  lc_client_config config;
+  lc_outbox_config outbox_config;
+  lc_client *client = NULL;
+  lc_outbox *outbox = NULL;
+  lc_outbox_dispatcher *dispatcher = NULL;
+  lc_outbox_job *job = (lc_outbox_job *)(uintptr_t)1;
+  lc_error error;
+
+  lc_error_init(&error);
+  lc_client_config_init(&config);
+  config.endpoints = &endpoint;
+  config.endpoint_count = 1U;
+  config.disable_mtls = 1;
+  assert_int_equal(lc_pouch_legacy_client_open(&config, &client, &error),
+                   LC_OK);
+  lc_outbox_config_init(&outbox_config);
+  outbox_config.ns = "stateful-rejection";
+  assert_int_equal(
+      lc_client_new_outbox(client, &outbox_config, &outbox, &error), LC_OK);
+  dispatcher = outbox_test_dispatcher(outbox, &error);
+  assert_non_null(dispatcher);
+  assert_int_equal(
+      lc_outbox_dispatcher_next_with_state(dispatcher, 0L, &job, &error),
+      LC_ERR_INVALID);
+  assert_null(job);
+  assert_non_null(strstr(error.message, "requires Pouch"));
+  lc_error_cleanup(&error);
+  lc_error_init(&error);
+  assert_int_equal(lc_outbox_dispatcher_stop(dispatcher, -1L, &error), LC_OK);
+  lc_outbox_dispatcher_close(dispatcher);
+  lc_outbox_close(outbox);
+  lc_client_close(client);
+  lc_error_cleanup(&error);
+}
 static void test_pouch_outbox_stateful_delivery_lifecycle(void **state) {
   char root[256], template_path[256], endpoint[320], state_key[192],
       retried_state_key[192], deleted_state_key[192], crashed_state_key[192],
@@ -2102,9 +2157,7 @@ static void test_pouch_outbox_stateful_delivery_lifecycle(void **state) {
   lc_outbox_receipt receipt;
   lc_outbox_job *job;
   lc_client *client;
-  lc_client_handle *client_handle;
   lc_outbox *outbox;
-  lc_outbox_dispatcher *dispatcher;
   lc_lease *state_lease;
   lc_source *payload;
   lc_source *checkpoint;
@@ -2151,7 +2204,8 @@ static void test_pouch_outbox_stateful_delivery_lifecycle(void **state) {
   memset(&attachments, 0, sizeof(attachments));
   lc_attachment_list_req_init(&attachment_list);
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-stateful-lifecycle";
   outbox_config.owner = "outbox-stateful-lifecycle-owner";
@@ -2159,28 +2213,18 @@ static void test_pouch_outbox_stateful_delivery_lifecycle(void **state) {
       lc_client_new_outbox(client, &outbox_config, &outbox, &error), LC_OK);
   /* Stateful delivery is deliberately Pouch-only. It must reject before any
    * wait or claim, and must never silently produce a stateless job. */
-  dispatcher = outbox_test_dispatcher(outbox, &error);
-  assert_non_null(dispatcher);
-  client_handle = (lc_client_handle *)client;
-  client_handle->is_pouch = 0;
-  job = (lc_outbox_job *)(uintptr_t)1;
-  assert_int_equal(
-      lc_outbox_dispatcher_next_with_state(dispatcher, 0L, &job, &error),
-      LC_ERR_INVALID);
-  assert_null(job);
-  client_handle->is_pouch = 1;
-  lc_outbox_dispatcher_close(dispatcher);
-  lc_error_cleanup(&error);
-  lc_error_init(&error);
+  outbox_assert_stateful_remote_rejected();
   /* A normal non-query probe remains entirely stateless: it must not even
    * create the private crash-reclaim marker directory. */
   assert_int_equal(outbox_test_next(outbox, 0L, &job, &error), LC_OK);
   assert_null(job);
   assert_true(snprintf(reclaim_directory, sizeof(reclaim_directory),
                        "%s/.lockd/outbox-state-reclaim", root) > 0);
-  errno = 0;
-  assert_int_equal(access(reclaim_directory, F_OK), -1);
-  assert_int_equal(errno, ENOENT);
+  if (!((lc_client_handle *)client)->pouch->storage.ops) {
+    errno = 0;
+    assert_int_equal(access(reclaim_directory, F_OK), -1);
+    assert_int_equal(errno, ENOENT);
+  }
   lc_outbox_entry_init(&entry);
   entry.operation_id = "stateful-lifecycle-operation";
   entry.effect_id = "stateful-lifecycle-effect";
@@ -2536,13 +2580,20 @@ static void test_pouch_outbox_stateful_delivery_lifecycle(void **state) {
                        sizeof(deleted_state_marker_path),
                        "%s/.lockd/outbox-state-reclaim/%s/%s", root,
                        outbox_config.ns, deleted_state_marker_id) > 0);
-  assert_int_equal(access(deleted_state_marker_path, F_OK), 0);
+  outbox_assert_marker_presence(client, outbox_config.ns, -1,
+                                deleted_state_marker_id, 1);
+  if (!((lc_client_handle *)client)->pouch->storage.ops)
+    assert_int_equal(access(deleted_state_marker_path, F_OK), 0);
   assert_int_equal(
       outbox_test_delete_dead_letter(outbox, receipt.outbox_key, &error),
       LC_OK);
-  errno = 0;
-  assert_int_equal(access(deleted_state_marker_path, F_OK), -1);
-  assert_int_equal(errno, ENOENT);
+  outbox_assert_marker_presence(client, outbox_config.ns, -1,
+                                deleted_state_marker_id, 0);
+  if (!((lc_client_handle *)client)->pouch->storage.ops) {
+    errno = 0;
+    assert_int_equal(access(deleted_state_marker_path, F_OK), -1);
+    assert_int_equal(errno, ENOENT);
+  }
   lc_acquire_req_init(&inspect_acquire);
   inspect_acquire.ns = outbox_config.ns;
   inspect_acquire.key = deleted_state_key;
@@ -2645,7 +2696,8 @@ static void outbox_renewal_terminal_case(int shared, int sequence, int terminal,
                       LC_POUCH_SETTING_QUERY_INDEXING;
   settings.single_writer = !shared;
   config.pouch_settings = &settings;
-  assert_int_equal(lc_client_open(&config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-renewal";
   outbox_config.claim_ttl_seconds = 30L;
@@ -2851,7 +2903,8 @@ test_pouch_outbox_stateful_handoff_failure_rolls_back(void **state) {
   payload = NULL;
   memset(&failure, 0, sizeof(failure));
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-stateful-handoff-failure";
   outbox_config.owner = "outbox-stateful-handoff-failure-owner";
@@ -2947,7 +3000,8 @@ static void test_pouch_outbox_transaction_and_duplicate(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox";
   outbox_config.owner = "outbox-test";
@@ -3231,7 +3285,8 @@ test_pouch_duplicate_inbox_handles_json_runtime_failure(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-json-runtime";
   outbox_config.owner = "outbox-json-runtime-test";
@@ -3340,7 +3395,8 @@ test_pouch_participant_cleanup_after_transaction_close(void **state) {
   outbox = NULL;
   transaction = NULL;
   participant = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "participant-lifetime";
   outbox_config.owner = "participant-lifetime-test";
@@ -3426,7 +3482,8 @@ test_pouch_participant_allocation_failure_rolls_back_enrollment(void **state) {
   outbox = NULL;
   transaction = NULL;
   participant = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "participant-oom";
   outbox_config.owner = "participant-oom-test";
@@ -3518,7 +3575,8 @@ static void test_pouch_command_receipt_allocation_failure_rolls_back_enrollment(
   outbox = NULL;
   transaction = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "command-oom";
   outbox_config.owner = "command-oom-test";
@@ -3613,7 +3671,8 @@ test_pouch_command_terminal_load_failure_cleans_record(void **state) {
   outbox = NULL;
   transaction = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "command-terminal-load";
   assert_int_equal(
@@ -3682,7 +3741,8 @@ test_pouch_outbox_allocation_failures_roll_back_enrollment(void **state) {
   participant = NULL;
   payload = NULL;
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-oom";
   outbox_config.owner = "outbox-oom-test";
@@ -3851,7 +3911,8 @@ test_pouch_notification_allocation_failure_reconciles_committed_outbox(
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "notify-oom";
   outbox_config.owner = "notify-oom-test";
@@ -3929,7 +3990,8 @@ test_pouch_retry_notification_allocation_failure_recovers_at_deadline(
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "retry-oom";
   outbox_config.owner = "retry-oom-test";
@@ -4093,7 +4155,8 @@ static void test_pouch_transient_claim_failure_is_rescheduled(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "claim-retry";
   outbox_config.owner = "claim-retry-test";
@@ -4193,7 +4256,8 @@ test_pouch_reconciliation_preserves_earliest_claim_recovery(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "claim-recovery-deadline";
   outbox_config.owner = "claim-recovery-deadline-test";
@@ -4283,7 +4347,8 @@ static void test_pouch_overflowing_foreground_retry_reconciles(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "claim-retry-overflow";
   outbox_config.owner = "claim-retry-overflow-test";
@@ -4369,7 +4434,8 @@ static void test_pouch_auto_retry_long_max_cap_is_safe(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "retry-long-max";
   outbox_config.owner = "retry-long-max-test";
@@ -4441,7 +4507,8 @@ test_pouch_claim_recovery_allocation_failure_recovers_at_expiry(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "claim-recovery-oom";
   outbox_config.owner = "claim-recovery-oom-test";
@@ -4541,7 +4608,8 @@ test_pouch_command_receipt_commits_with_outbox_and_result(void **state) {
   lc_command_receipt_init(&active_receipt);
   lc_command_receipt_init(&active_duplicate_receipt);
   lc_outbox_receipt_init(&outbox_receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "command-outbox";
   outbox_config.owner = "command-owner";
@@ -4734,6 +4802,29 @@ test_pouch_command_receipt_commits_with_outbox_and_result(void **state) {
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
 }
 
+static int (*command_wait_load)(lc_client *, const char *, const char *,
+                                const lonejson_map *, void *,
+                                const lc_get_opts *, lc_get_res *, lc_error *);
+static const char *command_wait_pending_code;
+static unsigned int command_wait_pending_reads;
+
+static int command_wait_load_pending(lc_client *client, const char *ns,
+                                     const char *key, const lonejson_map *map,
+                                     void *dst, const lc_get_opts *options,
+                                     lc_get_res *result, lc_error *error) {
+  if (command_wait_pending_reads > 0U) {
+    --command_wait_pending_reads;
+    return lc_error_set(error, LC_ERR_PENDING, 0L, "receipt read is busy", NULL,
+                        command_wait_pending_code, "pouch");
+  }
+  return command_wait_load(client, ns, key, map, dst, options, result, error);
+}
+
+static void command_wait_hold_after_pending(void *context) {
+  (void)context;
+  command_wait_pending_reads = 1000U;
+}
+
 static void test_pouch_generated_command_key_waits_by_id(void **state) {
   char root[256], template_path[256], endpoint[320], command_id[48],
       unknown_command_id[48];
@@ -4763,7 +4854,8 @@ static void test_pouch_generated_command_key_waits_by_id(void **state) {
   outbox = NULL;
   transaction = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "generated-command-outbox";
   outbox_config.owner = "generated-command-owner";
@@ -4797,6 +4889,25 @@ static void test_pouch_generated_command_key_waits_by_id(void **state) {
       LC_ERR_TIMEOUT);
   assert_int_equal(receipt.state, LC_COMMAND_PENDING);
   lc_error_cleanup(&error);
+  command_wait_load = client->load_in_namespace;
+  client->load_in_namespace = command_wait_load_pending;
+  command_wait_pending_code = "pouch_namespace_state_busy";
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 0L, &receipt, &error),
+      LC_ERR_PENDING);
+  assert_string_equal(error.server_code, command_wait_pending_code);
+  lc_error_cleanup(&error);
+  lc_outbox_test_after_command_wait_pending_read_hook =
+      command_wait_hold_after_pending;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 100L, &receipt, &error),
+      LC_ERR_TIMEOUT);
+  assert_int_equal(receipt.state, LC_COMMAND_PENDING);
+  lc_outbox_test_after_command_wait_pending_read_hook = NULL;
+  command_wait_pending_reads = 0U;
+  lc_error_cleanup(&error);
+  client->load_in_namespace = command_wait_load;
   lc_error_init(&error);
   assert_int_equal(lc_outbox_resume_command_by_id(
                        outbox, command_id, &transaction, &receipt, &error),
@@ -4813,6 +4924,24 @@ static void test_pouch_generated_command_key_waits_by_id(void **state) {
   assert_int_equal(
       lc_outbox_wait_command(outbox, command_id, 0L, &receipt, &error), LC_OK);
   assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  client->load_in_namespace = command_wait_load_pending;
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, -1L, &receipt, &error), LC_OK);
+  assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  assert_null(error.server_code);
+  command_wait_pending_reads = 2U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 1000L, &receipt, NULL), LC_OK);
+  assert_int_equal(receipt.state, LC_COMMAND_COMPLETED);
+  command_wait_pending_code = "another_pending_condition";
+  command_wait_pending_reads = 1U;
+  assert_int_equal(
+      lc_outbox_wait_command(outbox, command_id, 1000L, &receipt, &error),
+      LC_ERR_PENDING);
+  assert_string_equal(error.server_code, command_wait_pending_code);
+  lc_error_cleanup(&error);
+  client->load_in_namespace = command_wait_load;
   assert_int_equal(lc_outbox_get_command_receipt_by_id(outbox, "cmd_invalid",
                                                        &receipt, &error),
                    LC_ERR_INVALID);
@@ -4895,7 +5024,8 @@ test_pouch_command_attachment_failure_aborts_transaction(void **state) {
   command.identity.idempotency_key = "attachment-failure-request";
   command.request_digest = "attachment-failure-digest";
   command.operation_id = "attachment-failure-operation";
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "command-attachment-failure";
   assert_int_equal(
@@ -4989,7 +5119,8 @@ static void test_pouch_outbox_rejects_overflowing_deadlines(void **state) {
   job = NULL;
   payload = NULL;
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
 
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "deadline-overflow";
@@ -5096,7 +5227,8 @@ test_pouch_outbox_periodic_schedule_failure_does_not_deadlock(void **state) {
   lc_outbox_test_before_periodic_recovery_schedule_hook =
       outbox_periodic_recovery_schedule_failure;
   lc_outbox_test_before_periodic_recovery_schedule_context = &race;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "periodic-schedule-race";
   outbox_config.recovery_interval_seconds = 1L;
@@ -5160,8 +5292,9 @@ static void test_pouch_shared_command_resume_is_durable(void **state) {
   command.identity.command_type = "orders.cancel.v1";
   command.identity.idempotency_key = "shared-request";
   command.request_digest = "shared-request-digest";
-  assert_int_equal(lc_client_open(&client_config, &first_client, &error),
-                   LC_OK);
+  assert_int_equal(
+      lc_pouch_legacy_client_open(&client_config, &first_client, &error),
+      LC_OK);
   assert_int_equal(
       lc_client_new_outbox(first_client, &outbox_config, &first_outbox, &error),
       LC_OK);
@@ -5174,8 +5307,9 @@ static void test_pouch_shared_command_resume_is_durable(void **state) {
   lc_outbox_close(first_outbox);
   lc_client_close(first_client);
   outbox_config.owner = "command-shared-second";
-  assert_int_equal(lc_client_open(&client_config, &second_client, &error),
-                   LC_OK);
+  assert_int_equal(
+      lc_pouch_legacy_client_open(&client_config, &second_client, &error),
+      LC_OK);
   assert_int_equal(lc_client_new_outbox(second_client, &outbox_config,
                                         &second_outbox, &error),
                    LC_OK);
@@ -5253,7 +5387,8 @@ test_pouch_multikey_prevote_failure_publishes_nothing(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client_config.default_namespace = "outbox-atomic";
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-atomic";
   outbox_config.owner = "outbox-atomic-test";
@@ -5352,7 +5487,8 @@ test_pouch_multikey_commit_retry_retains_outbox_notification(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-atomic-retry";
   outbox_config.owner = "outbox-atomic-retry-test";
@@ -5449,7 +5585,8 @@ test_pouch_partial_command_commit_freezes_transaction(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "partial-command";
   outbox_config.owner = "partial-command-test";
@@ -5547,7 +5684,8 @@ test_pouch_indeterminate_first_vote_freezes_transaction(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "indeterminate-first-vote";
   outbox_config.owner = "indeterminate-first-vote-test";
@@ -5640,7 +5778,8 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-indeterminate-replay";
   outbox_config.owner = "outbox-indeterminate-replay-test";
@@ -5742,7 +5881,8 @@ test_pouch_expired_commit_reports_rollback_without_signal(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client_config.default_namespace = "outbox-expired-terminal";
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-expired-terminal";
   outbox_config.owner = "outbox-expired-terminal-test";
@@ -5852,8 +5992,7 @@ test_pouch_expired_commit_reports_rollback_without_signal(void **state) {
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
 }
 
-static void
-test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
+static void outbox_recovery_overflow_resumes_after_capacity_frees(int claimed) {
   char root[256];
   char template_path[256];
   char endpoint[320];
@@ -5867,14 +6006,13 @@ test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
   lc_outbox_job *job;
   lc_error error;
 
-  (void)state;
   assert_true(snprintf(template_path, sizeof(template_path),
                        OUTBOX_TMP_PREFIX
                        "recovery-overflow-resume-XXXXXX") > 0);
   assert_true(lc_test_tmp_mkdtemp(template_path, root, sizeof(root),
                                   OUTBOX_TMP_PREFIX));
-  assert_true(snprintf(endpoint, sizeof(endpoint),
-                       "pouch://%s?query_indexing=false", root) > 0);
+  assert_true(snprintf(endpoint, sizeof(endpoint), "pouch://%s%s", root,
+                       claimed ? "" : "?query_indexing=false") > 0);
   endpoints[0] = endpoint;
   client = NULL;
   outbox = NULL;
@@ -5887,7 +6025,8 @@ test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-recovery-overflow-resume";
   outbox_config.owner = "outbox-recovery-overflow-resume-owner";
@@ -5897,19 +6036,18 @@ test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
       lc_client_new_outbox(client, &outbox_config, &outbox, &error), LC_OK);
   dispatcher = outbox_test_dispatcher(outbox, &error);
   assert_non_null(dispatcher);
-  seed_recovery_outbox(client, outbox_config.ns,
-                       "__lockdc_io/v1/outbox/recovery-overflow-pending",
-                       &error);
+  seed_outbox_with_counters(client, outbox_config.ns,
+                            "__lockdc_io/v1/outbox/recovery-overflow-candidate",
+                            claimed ? "claimed" : "pending", "0", "0", &error);
   seed_terminal_outbox(client, outbox_config.ns,
                        "__lockdc_io/v1/outbox/recovery-overflow-terminal",
                        &error);
-  /* The first gated recovery turn checks claimed records. On its subsequent
-   * pending turn, the gate injects this stale direct key after the available
-   * budget is calculated but before the query delivers the durable pending
-   * key. The overflow hook consumes that stale key before completion. */
+  /* Inject a stale direct key after the scan has measured candidate space.
+   * The overflow hook consumes that stale key before the scan completes. */
   hook.outbox = outbox;
   hook.dispatcher = dispatcher;
   hook.terminal_key = "__lockdc_io/v1/outbox/recovery-overflow-terminal";
+  hook.fill_on_query = claimed ? 1 : 2;
   lc_outbox_test_before_recovery_query_context = &hook;
   lc_outbox_test_before_recovery_query_hook = outbox_gate_first_recovery_query;
   lc_outbox_test_after_recovery_overflow_context = &hook;
@@ -5929,6 +6067,8 @@ test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
   assert_int_equal(lc_outbox_dispatcher_next(dispatcher, 3000L, &job, &error),
                    LC_OK);
   assert_non_null(job);
+  assert_string_equal(job->outbox_key,
+                      "__lockdc_io/v1/outbox/recovery-overflow-candidate");
   assert_int_equal(lc_outbox_job_complete(job, NULL, &error), LC_OK);
   job = NULL;
   assert_int_equal(hook.calls, 1);
@@ -5941,6 +6081,17 @@ test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
   assert_int_equal(pthread_mutex_destroy(&hook.mutex), 0);
   lc_error_cleanup(&error);
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
+}
+
+static void
+test_pouch_recovery_overflow_resumes_after_capacity_frees(void **state) {
+  (void)state;
+  outbox_recovery_overflow_resumes_after_capacity_frees(0);
+}
+
+static void test_pouch_claim_recovery_overflow_resumes(void **state) {
+  (void)state;
+  outbox_recovery_overflow_resumes_after_capacity_frees(1);
 }
 
 static void
@@ -5974,7 +6125,8 @@ test_pouch_delayed_wake_does_not_block_ready_reconciliation(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-delayed-wake-progress";
   outbox_config.owner = "outbox-delayed-wake-progress-owner";
@@ -6048,7 +6200,8 @@ static void test_pouch_evicted_claim_wake_recovers_at_expiry(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-evicted-claim-wake";
   outbox_config.owner = "outbox-evicted-claim-wake-owner";
@@ -6139,7 +6292,8 @@ static void test_pouch_claim_recovery_survives_capacity_pause(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-claim-recovery-capacity-pause";
   outbox_config.owner = "outbox-claim-recovery-capacity-pause-owner";
@@ -6218,7 +6372,8 @@ test_pouch_concurrent_dispatcher_acquisition_keeps_one_attachment_ref(
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
 
   for (iteration = 0U; iteration < 20U; ++iteration) {
     pthread_barrier_t barrier;
@@ -6301,7 +6456,8 @@ static void test_pouch_reconciliation_retains_overflow_request(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client_config.default_namespace = "outbox-reconcile-overflow";
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-reconcile-overflow";
   outbox_config.owner = "outbox-reconcile-overflow-test";
@@ -6377,7 +6533,8 @@ static void test_pouch_reconciliation_skips_disappeared_outbox(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client_config.default_namespace = ns;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = ns;
   outbox_config.owner = "outbox-reconcile-disappeared-test";
@@ -6387,9 +6544,10 @@ static void test_pouch_reconciliation_skips_disappeared_outbox(void **state) {
   seed_recovery_outbox(client, ns, outbox_key, &error);
   seed_recovery_outbox(client, ns, "__lockdc_io/v1/outbox/zz-sentinel", &error);
   outbox_delete_outbox_hook_init(&hook, client, ns, outbox_key);
-  lc_outbox_test_after_reconcile_query_hook =
-      outbox_delete_outbox_after_reconcile;
-  lc_outbox_test_after_reconcile_query_context = &hook;
+  /* Delete the key after the query queues it and before the consumer acquires
+   * its lease. A dispatcher callback after the query races the consumer. */
+  lc_outbox_test_before_claim_outbox_hook = outbox_delete_outbox_once;
+  lc_outbox_test_before_claim_outbox_context = &hook;
   assert_int_equal(lc_outbox_reconcile(outbox, &error), LC_OK);
   assert_int_equal(
       lc_outbox_next(outbox, outbox_claim_next_timeout_ms(), &job, &error),
@@ -6398,8 +6556,8 @@ static void test_pouch_reconciliation_skips_disappeared_outbox(void **state) {
   assert_string_equal(job->outbox_key, "__lockdc_io/v1/outbox/zz-sentinel");
   assert_int_equal(lc_outbox_job_complete(job, NULL, &error), LC_OK);
   job = NULL;
-  lc_outbox_test_after_reconcile_query_hook = NULL;
-  lc_outbox_test_after_reconcile_query_context = NULL;
+  lc_outbox_test_before_claim_outbox_hook = NULL;
+  lc_outbox_test_before_claim_outbox_context = NULL;
   outbox_delete_outbox_hook_assert(&hook);
 
   assert_int_equal(lc_outbox_get_stats(outbox, &stats, &error), LC_OK);
@@ -6453,7 +6611,8 @@ static void test_pouch_handoff_skips_disappeared_outbox(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client_config.default_namespace = ns;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = ns;
   outbox_config.owner = "outbox-handoff-disappeared-test";
@@ -6563,7 +6722,8 @@ static void test_pouch_dead_letter_operations(void **state) {
   memset(&export_hook, 0, sizeof(export_hook));
   memset(&attachments, 0, sizeof(attachments));
   memset(&retained_marker, 0, sizeof(retained_marker));
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-dead-letter";
   outbox_config.owner = "outbox-dead-letter-test";
@@ -6855,7 +7015,8 @@ static void test_pouch_startup_replay_precedes_due_retention(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-startup-retention";
   outbox_config.owner = "outbox-startup-retention-test";
@@ -6920,7 +7081,8 @@ test_pouch_dead_letter_management_rejects_invalid_candidates(void **state) {
   sink = NULL;
   memset(&attachments, 0, sizeof(attachments));
   memset(&get_result, 0, sizeof(get_result));
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_dead_letter_outbox_with_replay_count(
       client, "outbox-dead-letter-boundary", unreserved_key, "0", &error);
   seed_malformed_dead_letter_outbox(client, "outbox-dead-letter-boundary",
@@ -7014,7 +7176,8 @@ static void test_pouch_startup_recovery_claims_seeded_outbox(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-recovery",
                        "__lockdc_io/v1/outbox/recovery", &error);
   lc_outbox_config_init(&outbox_config);
@@ -7088,7 +7251,8 @@ static void test_pouch_reopen_reconciles_durable_index_mode(int shared) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < OUTBOX_CLEAN_REOPEN_FOREIGN_CHURN; ++index) {
     size_t key_index;
 
@@ -7120,7 +7284,8 @@ static void test_pouch_reopen_reconciles_durable_index_mode(int shared) {
   lc_client_close(client);
   client = NULL;
 
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_query_req_init(&query_request);
   memset(&query_handler, 0, sizeof(query_handler));
   memset(&query_result, 0, sizeof(query_result));
@@ -7205,7 +7370,8 @@ test_pouch_compacted_reopen_reconciles_released_outbox(void **state) {
   client_config.endpoint_count = 1U;
   client = NULL;
   outbox = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (rewrite = 0U; rewrite < 5U; ++rewrite) {
     for (index = 0U; index < 64U; ++index) {
       char key[128];
@@ -7238,7 +7404,8 @@ test_pouch_compacted_reopen_reconciles_released_outbox(void **state) {
   lc_client_close(client);
   client = NULL;
 
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-compacted-reopen";
   outbox_config.owner = "outbox-compacted-reopen-test";
@@ -7309,7 +7476,8 @@ test_pouch_dispatcher_wakeup_isolated_from_next_waiters(void **state) {
   lc_outbox_test_before_dispatcher_wait_context = &race;
   lc_outbox_test_before_next_wait_hook = outbox_next_wait_hook;
   lc_outbox_test_before_next_wait_context = &race;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "dispatcher-wakeup";
   /* This race asserts only dispatcher/foreground wake isolation. Disable
@@ -7408,7 +7576,8 @@ static void test_pouch_next_timeout_uses_one_deadline(void **state) {
   outbox_reset_allocation_failures();
   lc_outbox_test_before_next_wait_hook = outbox_next_wait_observed_hook;
   lc_outbox_test_before_next_wait_context = &race;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "next-deadline";
   assert_int_equal(
@@ -7470,7 +7639,8 @@ test_pouch_next_long_max_timeout_waits_until_dispatcher_stops(void **state) {
   outbox_reset_allocation_failures();
   lc_outbox_test_before_next_wait_hook = outbox_next_wait_observed_hook;
   lc_outbox_test_before_next_wait_context = &race;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "next-long-max";
   assert_int_equal(
@@ -7513,6 +7683,8 @@ static void test_pouch_reconciliation_pages_large_outbox(void **state) {
   struct timespec started;
   struct timespec finished;
   long elapsed_ms;
+  unsigned char seen[OUTBOX_RECONCILIATION_RECORDS];
+  unsigned long delivered_index;
   size_t index;
   int rc;
 
@@ -7528,13 +7700,18 @@ static void test_pouch_reconciliation_pages_large_outbox(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
+  memset(seen, 0, sizeof(seen));
   for (index = 0U; index < OUTBOX_RECONCILIATION_RECORDS; ++index) {
     char key[128];
 
     assert_true(snprintf(key, sizeof(key), "__lockdc_io/v1/outbox/load-%03lu",
                          (unsigned long)index) > 0);
-    seed_recovery_outbox(client, "outbox-reconcile-large", key, &error);
+    /* Interleave abandoned claims with pending work across cursor pages. */
+    seed_outbox_with_counters(client, "outbox-reconcile-large", key,
+                              index % 16U == 0U ? "claimed" : "pending", "0",
+                              "0", &error);
   }
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-reconcile-large";
@@ -7548,6 +7725,13 @@ static void test_pouch_reconciliation_pages_large_outbox(void **state) {
     job = NULL;
     assert_int_equal(lc_outbox_next(outbox, 30000L, &job, &error), LC_OK);
     assert_non_null(job);
+    assert_non_null(job->outbox_key);
+    assert_int_equal(sscanf(job->outbox_key, "__lockdc_io/v1/outbox/load-%lu",
+                            &delivered_index),
+                     1);
+    assert_true(delivered_index < OUTBOX_RECONCILIATION_RECORDS);
+    assert_false(seen[delivered_index]);
+    seen[delivered_index] = 1;
     rc = lc_outbox_job_complete(job, NULL, &error);
     if (rc != LC_OK) {
       fail_msg("reconciled outbox completion failed: index=%lu key=%s rc=%d "
@@ -7606,7 +7790,8 @@ test_pouch_reconciled_terminal_transport_failure_is_retryable(void **state) {
   job = NULL;
   memset(&failure, 0, sizeof(failure));
   failure.failure_call = 0U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-reconcile-terminal-retry", outbox_key,
                        &error);
   lc_outbox_config_init(&outbox_config);
@@ -7679,7 +7864,8 @@ test_pouch_reconciled_terminal_release_failure_is_retryable(void **state) {
   /* The first append advances the lease's staged-version cursor; fail the
    * second append, which is the terminal release/commit batch. */
   failure.failure_call = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-reconcile-terminal-release-retry",
                        outbox_key, &error);
   lc_outbox_config_init(&outbox_config);
@@ -7756,7 +7942,8 @@ static void test_pouch_dispatcher_wait_includes_worker_release(void **state) {
   config.allocator.realloc_fn = outbox_tracking_realloc;
   config.allocator.free_fn = outbox_tracking_free;
   config.allocator.context = &allocator;
-  assert_int_equal(lc_client_open(&config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "worker-release";
   assert_int_equal(
@@ -7815,7 +8002,8 @@ test_pouch_reconciliation_preserves_allocator_domains(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < 3U; ++index) {
     char key[128];
 
@@ -7830,7 +8018,8 @@ test_pouch_reconciliation_preserves_allocator_domains(void **state) {
   client_config.allocator.free_fn = outbox_tracking_free;
   client_config.allocator.context = &allocator;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-reconcile-cursor";
   outbox_config.owner = "outbox-reconcile-cursor-test";
@@ -7886,7 +8075,8 @@ test_pouch_dispatcher_is_passive_until_consumer_demand(void **state) {
   outbox = NULL;
   dispatcher = NULL;
   job = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < OUTBOX_PREFETCH_RECORDS; ++index) {
     char key[128];
 
@@ -7993,7 +8183,8 @@ test_pouch_dispatcher_scan_recovery_when_indexing_is_disabled(void **state) {
   outbox = NULL;
   dispatcher = NULL;
   job = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-scan-recovery", outbox_key, &error);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-scan-recovery";
@@ -8120,7 +8311,8 @@ static void test_pouch_client_close_from_source_callback(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-client-close-callback";
   outbox_config.owner = "outbox-client-close-callback-owner";
@@ -8202,8 +8394,9 @@ static void outbox_callback_fixture_open(outbox_callback_fixture *fixture,
   lc_client_config_init(&client_config);
   client_config.endpoints = fixture->endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(
-      lc_client_open(&client_config, &fixture->client, &fixture->error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &fixture->client,
+                                               &fixture->error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = ns;
   outbox_config.owner = "outbox-callback-owner-test";
@@ -8482,7 +8675,8 @@ test_pouch_dispatcher_rejects_client_closed_replacement(void **state) {
   outbox = NULL;
   rejected_outbox = NULL;
   dispatcher = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-client-closed";
   assert_int_equal(client->new_outbox(client, &outbox_config, &outbox, &error),
@@ -8536,7 +8730,8 @@ test_pouch_dispatcher_stop_timeout_preserves_handed_out_job(void **state) {
   dispatcher = NULL;
   second_dispatcher = NULL;
   job = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-stop-timeout", outbox_key, &error);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-stop-timeout";
@@ -8616,7 +8811,8 @@ static void test_pouch_dispatcher_stop_retains_inflight_receiver(void **state) {
   assert_int_equal(pthread_mutex_init(&race.mutex, NULL), 0);
   assert_int_equal(pthread_cond_init(&race.condition, NULL), 0);
   outbox_reset_allocation_failures();
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "dispatcher-core-race";
   outbox_config.owner = "dispatcher-core-race-test";
@@ -8679,7 +8875,8 @@ static void test_pouch_shared_process_dispatches_once(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-shared-process",
                        "__lockdc_io/v1/outbox/shared-process", &error);
   lc_client_close(client);
@@ -8693,7 +8890,9 @@ static void test_pouch_shared_process_dispatches_once(void **state) {
     (void)close(result_pipe[0]);
     result = outbox_shared_process_claim(root, "outbox-shared-process",
                                          start_pipe[0]);
-    (void)write(result_pipe[1], &result, sizeof(result));
+    if (write(result_pipe[1], &result, sizeof(result)) !=
+        (ssize_t)sizeof(result))
+      _exit(1);
     (void)close(result_pipe[1]);
     _exit(result.rc == LC_OK ? 0 : 1);
   }
@@ -8703,7 +8902,8 @@ static void test_pouch_shared_process_dispatches_once(void **state) {
   outbox = NULL;
   job = NULL;
   parent_got_job = 0;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-shared-process";
   outbox_config.owner = "outbox-shared-parent";
@@ -8768,7 +8968,8 @@ test_pouch_shared_process_reconciles_each_outbox_once(void **state) {
   client_config.endpoint_count = 1U;
   client_config.default_namespace = "outbox-shared-reconcile";
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < OUTBOX_SHARED_PROCESS_RECORDS; ++index) {
     char key[160];
 
@@ -8796,7 +8997,9 @@ test_pouch_shared_process_reconciles_each_outbox_once(void **state) {
                            (unsigned long)index) > 0);
       child_result = outbox_shared_process_drain(
           root, client_config.default_namespace, owner, start_pipes[index][0]);
-      (void)write(result_pipes[index][1], &child_result, sizeof(child_result));
+      if (write(result_pipes[index][1], &child_result, sizeof(child_result)) !=
+          (ssize_t)sizeof(child_result))
+        _exit(1);
       (void)close(result_pipes[index][1]);
       _exit(child_result.rc == LC_OK ? 0 : 1);
     }
@@ -8835,7 +9038,8 @@ test_pouch_shared_process_reconciles_each_outbox_once(void **state) {
   }
   assert_int_equal(delivered, OUTBOX_SHARED_PROCESS_RECORDS);
 
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < OUTBOX_SHARED_PROCESS_RECORDS; ++index) {
     char key[160];
 
@@ -8885,7 +9089,8 @@ test_pouch_shared_renewal_publishes_recovery_deadline(void **state) {
   job = NULL;
   payload = NULL;
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&first_config);
   first_config.ns = "outbox-renewed-claim";
   first_config.owner = "outbox-renewed-claim-first";
@@ -9000,7 +9205,8 @@ static void test_pouch_failed_renew_does_not_publish_future_recovery_deadline(
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-failed-renew";
   outbox_config.owner = "outbox-failed-renew-test";
@@ -9085,7 +9291,8 @@ test_pouch_failed_renew_refreshes_recovery_from_server_expiry(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-failed-renew-recovery";
   outbox_config.owner = "outbox-failed-renew-recovery-test";
@@ -9162,7 +9369,8 @@ static void test_pouch_expired_claim_rejects_stale_terminal(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-stale-terminal",
                        "__lockdc_io/v1/outbox/stale-terminal", &error);
   lc_outbox_config_init(&config);
@@ -9230,7 +9438,8 @@ test_pouch_expired_claim_recovers_and_preserves_attempt_budget(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-expired-budget",
                        "__lockdc_io/v1/outbox/expired-budget", &error);
   lc_outbox_config_init(&config);
@@ -9323,7 +9532,8 @@ test_pouch_outbox_dead_letters_persisted_exhausted_attempts(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox_with_attempt_count(
       client, "outbox-persisted-budget",
       "__lockdc_io/v1/outbox/persisted-budget", "2", &error);
@@ -9395,7 +9605,8 @@ static void test_pouch_outbox_rejects_malformed_durable_outbox(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_malformed_recovery_outbox(client, "outbox-malformed-outbox",
                                  "__lockdc_io/v1/outbox/malformed-outbox",
                                  &error);
@@ -9461,7 +9672,8 @@ static void test_outbox_rejects_oversized_outbox_envelope(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-envelope-limit";
   outbox_config.owner = "outbox-envelope-limit-test";
@@ -9533,7 +9745,8 @@ static void test_outbox_rejects_oversized_receipt_metadata(void **state) {
   outbox = NULL;
   transaction = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-receipt-limit";
   outbox_config.owner = "outbox-receipt-limit-test";
@@ -9635,7 +9848,8 @@ test_outbox_rejects_oversized_terminal_receipt_metadata(void **state) {
   outbox = NULL;
   transaction = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-terminal-receipt-limit";
   outbox_config.owner = "outbox-terminal-receipt-limit-test";
@@ -9751,7 +9965,8 @@ static void test_pouch_participant_attach_refreshes_version(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "participant-attach";
   outbox_config.owner = "participant-attach-test";
@@ -9842,7 +10057,8 @@ test_pouch_outbox_rejects_out_of_range_durable_attempt_counts(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < sizeof(keys) / sizeof(keys[0]); ++index) {
     seed_recovery_outbox_with_attempt_count(client, "outbox-attempt-range",
                                             keys[index], attempt_counts[index],
@@ -9926,7 +10142,8 @@ test_pouch_outbox_rejects_out_of_range_durable_replay_counts(void **state) {
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   for (index = 0U; index < sizeof(keys) / sizeof(keys[0]); ++index) {
     seed_dead_letter_outbox_with_replay_count(client, "outbox-replay-range",
                                               keys[index], replay_counts[index],
@@ -10012,7 +10229,8 @@ static void test_pouch_outbox_validates_durable_input_contracts(void **state) {
   second_payload = NULL;
   oversized_diagnostic = NULL;
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "outbox-input-contracts";
   outbox_config.owner = "outbox-input-contracts-test";
@@ -10188,7 +10406,8 @@ static void test_pouch_outbox_close_serializes_ready_job_detach(void **state) {
   client_config.endpoint_count = 1U;
   client = NULL;
   outbox = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   seed_recovery_outbox(client, "outbox-shutdown-race",
                        "__lockdc_io/v1/outbox/shutdown-race", &error);
   lc_outbox_config_init(&outbox_config);
@@ -10317,7 +10536,8 @@ static void test_pouch_dispatcher_stop_retains_blocked_next(void **state) {
   lc_outbox_test_before_next_release_hook =
       outbox_blocked_next_close_before_release;
   lc_outbox_test_before_next_release_context = &race;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "blocked-next-close";
   assert_int_equal(client->new_outbox(client, &outbox_config, &outbox, &error),
@@ -10439,7 +10659,8 @@ test_pouch_command_receipt_rejects_malformed_terminal_records(void **state) {
   lease = NULL;
   source = NULL;
   lc_command_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "command-malformed";
   outbox_config.owner = "command-malformed-test";
@@ -10573,7 +10794,8 @@ static void test_pouch_outbox_completion_evidence_is_bounded(void **state) {
   job = NULL;
   payload = NULL;
   lc_outbox_receipt_init(&receipt);
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   lc_outbox_config_init(&outbox_config);
   outbox_config.ns = "completion-evidence";
   outbox_config.owner = "completion-evidence-test";
@@ -10649,7 +10871,8 @@ static void terminal_retention_open(terminal_retention_fixture *f) {
   lc_client_config_init(&config);
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&config, &f->client, &f->error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&config, &f->client, &f->error),
+                   LC_OK);
   lc_outbox_config_init(&f->config);
   f->config.ns = "terminal-retention";
   assert_int_equal(
@@ -11095,7 +11318,8 @@ test_pouch_terminal_retention_live_dispatcher_restart(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &f.client, &f.error), LC_OK);
+  assert_int_equal(
+      lc_pouch_legacy_client_open(&client_config, &f.client, &f.error), LC_OK);
   f.config.dead_letter_retention_seconds = -1L;
   assert_int_equal(outbox_public_new(f.client, &f.config, &f.outbox, &f.error),
                    LC_OK);
@@ -11555,7 +11779,8 @@ test_pouch_dead_letter_retention_is_bounded_and_generation_safe(void **state) {
   hold_lease = NULL;
   second_hold_lease = NULL;
   memset(&selected_marker, 0, sizeof(selected_marker));
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   /* A successful empty maintenance turn must schedule a bounded future
    * rediscovery. A shared writer can publish a marker after that first scan;
    * the dispatcher will observe it without ever adding retention work to
@@ -11728,8 +11953,12 @@ test_pouch_dead_letter_retention_is_bounded_and_generation_safe(void **state) {
   assert_true(snprintf(third_marker_path, sizeof(third_marker_path),
                        "%s/.lockd/outbox-dead-letter-reclaim/%s/%s", root,
                        config.ns, third_id) > 0);
-  assert_int_equal(access(third_marker_path, F_OK), -1);
-  assert_int_equal(errno, ENOENT);
+  outbox_assert_marker_presence(client, config.ns,
+                                LC_POUCH_RETENTION_DEAD_LETTER, third_id, 0);
+  if (!client_handle->pouch->storage.ops) {
+    assert_int_equal(access(third_marker_path, F_OK), -1);
+    assert_int_equal(errno, ENOENT);
+  }
   assert_int_equal(lc_lease_release(hold_lease, NULL, &error), LC_OK);
   hold_lease = NULL;
   assert_int_equal(lc_lease_release(second_hold_lease, NULL, &error), LC_OK);
@@ -11888,7 +12117,8 @@ test_pouch_dead_letter_retention_is_bounded_and_generation_safe(void **state) {
   outbox = NULL;
   lc_client_close(client);
   client = NULL;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   client_handle = (lc_client_handle *)client;
   assert_int_equal(outbox_public_new(client, &config, &outbox, &error), LC_OK);
   reclaimed = 0U;
@@ -12044,7 +12274,8 @@ static void test_outbox_public_rejections_clear_handle_outputs(void **state) {
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
   client_config.endpoint_count = 1U;
-  assert_int_equal(lc_client_open(&client_config, &client, &error), LC_OK);
+  assert_int_equal(lc_pouch_legacy_client_open(&client_config, &client, &error),
+                   LC_OK);
   outbox = (lc_outbox *)(uintptr_t)1U;
   assert_int_equal(client->new_outbox_with_dispatcher(client, &config, NULL,
                                                       &outbox, &error),
@@ -12155,6 +12386,7 @@ int main(int argc, char **argv) {
           outbox_pouch_test_clock_teardown),
       cmocka_unit_test(
           test_pouch_recovery_overflow_resumes_after_capacity_frees),
+      cmocka_unit_test(test_pouch_claim_recovery_overflow_resumes),
       cmocka_unit_test(
           test_pouch_delayed_wake_does_not_block_ready_reconciliation),
       cmocka_unit_test(test_pouch_evicted_claim_wake_recovers_at_expiry),

@@ -3,12 +3,16 @@
 #include <stdarg.h>
 #include <stddef.h>
 
+#include "../support/lc_test_cases.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
+#include "lc_pouch_namespace.h"
+#include "lc_pouch_storage.h"
 #include "lc_pouch_xa.h"
 #include "lc_xa_internal.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +39,33 @@ typedef struct fixture {
   lc_outbox_participant *participant;
   lc_outbox_commit_result receipts;
 } fixture;
+
+#ifdef LC_XA_NATIVE_SYNC_TEST
+static pthread_mutex_t sync_watch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  int active, fail;
+  dev_t device;
+  ino_t inode;
+  size_t calls;
+} sync_watch;
+int __real_fsync(int fd);
+int __wrap_fsync(int fd) {
+  struct stat st;
+  int fail = 0;
+  pthread_mutex_lock(&sync_watch_mutex);
+  if (sync_watch.active && !fstat(fd, &st) && st.st_dev == sync_watch.device &&
+      st.st_ino == sync_watch.inode) {
+    ++sync_watch.calls;
+    fail = sync_watch.fail;
+  }
+  pthread_mutex_unlock(&sync_watch_mutex);
+  if (fail) {
+    errno = EIO;
+    return -1;
+  }
+  return __real_fsync(fd);
+}
+#endif
 
 static void remove_tree(const char *path) {
   DIR *directory = opendir(path);
@@ -74,7 +105,7 @@ static void open_client(fixture *f) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.disable_mtls = 1;
-  rc = lc_client_open(&config, &f->client, &f->error);
+  rc = lc_pouch_legacy_client_open(&config, &f->client, &f->error);
   if (rc != LC_OK)
     print_error("XA fixture client open failed (%d): %s (%s)\n", rc,
                 f->error.message != NULL ? f->error.message : "no summary",
@@ -115,6 +146,11 @@ static int setup(void **state) {
 
 static int teardown(void **state) {
   fixture *f = (fixture *)*state;
+#ifdef LC_XA_NATIVE_SYNC_TEST
+  pthread_mutex_lock(&sync_watch_mutex);
+  sync_watch.active = 0;
+  pthread_mutex_unlock(&sync_watch_mutex);
+#endif
   lc_pouch_test_queue_clock_gettime = NULL;
   lc_pouch_test_queue_time_context = NULL;
   lc_pouch_test_before_txn_decision_hook = NULL;
@@ -612,10 +648,10 @@ test_public_store_pins_client_and_preserves_resource_identity(void **state) {
   lc_xa_branch_record loaded;
   lc_xa_branch_record wrong;
   int prepared = -1;
-  assert_int_equal(lc_xa_store_open(f->client, &journal, &f->error), LC_OK);
+  assert_int_equal(f->client->open_xa_store(f->client, &journal, &f->error),
+                   LC_OK);
   assert_int_equal(
-      lc_xa_store_register_blocking(journal, &f->branches[0], &f->error),
-      LC_OK);
+      journal->register_blocking(journal, &f->branches[0], &f->error), LC_OK);
   assert_int_equal(
       lc_xa_store_register_blocking(journal, &f->branches[0], &f->error),
       LC_OK);
@@ -903,7 +939,7 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
       LC_ERR_INVALID);
   table = fixture_driver;
   assert_int_equal(
-      lc_xa_resource_open(journal, &table, &d, &resource, &f->error), LC_OK);
+      journal->open_resource(journal, &table, &d, &resource, &f->error), LC_OK);
   memset(&table, 0, sizeof(table)); /* The resource copied its contract. */
   foreign.resource = resource;
   foreign.passed = 0;
@@ -930,11 +966,11 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
   lc_xa_store_close(journal);
   lc_client_close(f->client);
   f->client = NULL;
-  assert_int_equal(lc_xa_resource_register_start(resource, 0, &op, &f->error),
+  assert_int_equal(resource->register_start(resource, 0, &op, &f->error),
                    LC_OK);
-  assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_ERR_PENDING);
-  assert_null(lc_xa_operation_result(op));
-  assert_int_equal(lc_xa_operation_wait(op, &wait, &f->error), LC_OK);
+  assert_int_equal(op->advance(op, &f->error), LC_ERR_PENDING);
+  assert_null(op->result(op));
+  assert_int_equal(op->wait(op, &wait, &f->error), LC_OK);
   assert_int_equal(wait.fd, 7);
   assert_int_equal(wait.events, 1U);
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_OK);
@@ -955,17 +991,15 @@ test_driver_contract_pins_closed_owners_and_preallocates_branch(void **state) {
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_OK);
   assert_int_equal(lc_xa_operation_cancel(op, &f->error),
                    LC_OK); /* Completed no-op. */
-  assert_int_equal(lc_xa_operation_take_branch(op, &branch, &f->error), LC_OK);
+  assert_int_equal(op->take_branch(op, &branch, &f->error), LC_OK);
   assert_int_equal(lc_xa_operation_take_branch(op, &duplicate, &f->error),
                    LC_ERR_INVALID);
   assert_null(duplicate);
   assert_int_equal(lc_xa_operation_close_blocking(op, &f->error), LC_OK);
-  assert_string_equal(lc_xa_branch_record_get(branch)->txn_id,
-                      d.identity.txn_id);
-  assert_int_equal(lc_xa_branch_prepare_start(branch, 0, &op, &f->error),
-                   LC_OK);
-  assert_int_equal(lc_xa_branch_close(branch, &f->error), LC_OK);
-  assert_int_equal(lc_xa_resource_close_blocking(resource, &f->error), LC_OK);
+  assert_string_equal(branch->record(branch)->txn_id, d.identity.txn_id);
+  assert_int_equal(branch->prepare_start(branch, 0, &op, &f->error), LC_OK);
+  assert_int_equal(branch->close(branch, &f->error), LC_OK);
+  assert_int_equal(resource->close_blocking(resource, &f->error), LC_OK);
   assert_int_equal(d.branch_closes, 0);
   assert_int_equal(d.closes, 0);
   assert_int_equal(lc_xa_operation_advance(op, &f->error), LC_ERR_PENDING);
@@ -1467,20 +1501,18 @@ static int64_t coordinator_now(void) {
   return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 static int coordinator_await(fixture *f) {
+  lc_xa_coordinator_operation *op = f->operation;
   int64_t deadline = coordinator_now() + 10000;
   for (;;) {
     lc_xa_wait wait;
     struct pollfd fd;
     int rc;
     clear_error(f);
-    rc = lc_xa_coordinator_operation_advance(f->operation, &f->error);
-    if (rc != LC_ERR_PENDING ||
-        lc_xa_coordinator_operation_result(f->operation)->done)
+    rc = op->advance(op, &f->error);
+    if (rc != LC_ERR_PENDING || op->result(op)->done)
       return rc;
     assert_true(coordinator_now() < deadline);
-    assert_int_equal(
-        lc_xa_coordinator_operation_wait(f->operation, &wait, &f->error),
-        LC_OK);
+    assert_int_equal(op->wait(op, &wait, &f->error), LC_OK);
     fd.fd = wait.fd;
     fd.events =
         (wait.events & 1U ? POLLIN : 0) | (wait.events & 2U ? POLLOUT : 0);
@@ -1503,13 +1535,14 @@ static void coordinator_close_operation(fixture *f) {
   f->operation = NULL;
 }
 static void coordinator_begin(fixture *f) {
-  assert_int_equal(lc_xa_coordinator_begin_start(f->coordinators[0], 0,
-                                                 &f->operation, &f->error),
-                   LC_OK);
+  lc_xa_coordinator *coordinator = f->coordinators[0];
+  assert_int_equal(
+      coordinator->begin_start(coordinator, 0, &f->operation, &f->error),
+      LC_OK);
   assert_true(lc_xid_is_valid(
       lc_xa_coordinator_operation_result(f->operation)->txn_id));
   assert_int_equal(coordinator_await(f), LC_OK);
-  assert_int_equal(lc_xa_coordinator_operation_take_transaction(
+  assert_int_equal(f->operation->take_transaction(
                        f->operation, &f->transactions[0], &f->error),
                    LC_OK);
   coordinator_close_operation(f);
@@ -1518,18 +1551,20 @@ static void
 test_coordinator_state_only_commit_and_retained_receivers(void **state) {
   fixture *f = (fixture *)*state;
   lc_acquire_req acquire;
+  lc_lease *copy;
   lc_source *body;
   const lc_xa_coordinator_result *result;
-  assert_int_equal(
-      lc_xa_coordinator_open(f->client, NULL, &f->coordinators[0], &f->error),
-      LC_OK);
+  assert_int_equal(f->client->open_xa_coordinator(
+                       f->client, NULL, &f->coordinators[0], &f->error),
+                   LC_OK);
   coordinator_begin(f);
   lc_acquire_req_init(&acquire);
   acquire.key = "business";
   acquire.owner = "managed-state";
   acquire.ttl_seconds = 30L;
-  assert_int_equal(lc_xa_transaction_acquire_start(f->transactions[0], &acquire,
-                                                   0, &f->operation, &f->error),
+  assert_int_equal(f->transactions[0]->acquire_start(f->transactions[0],
+                                                     &acquire, 0, &f->operation,
+                                                     &f->error),
                    LC_OK);
   assert_int_equal(coordinator_await(f), LC_OK);
   assert_int_equal(lc_xa_coordinator_operation_take_lease(f->operation,
@@ -1538,9 +1573,15 @@ test_coordinator_state_only_commit_and_retained_receivers(void **state) {
   coordinator_close_operation(f);
   assert_string_equal(f->lease->txn_id,
                       lc_xa_transaction_id(f->transactions[0]));
+  copy = f->lease->clone(f->lease);
+  assert_non_null(copy);
+  assert_ptr_not_equal(copy, f->lease);
+  assert_string_equal(copy->lease_id, f->lease->lease_id);
+  f->lease->close(f->lease);
+  f->lease = copy;
   assert_int_equal(
       lc_source_from_memory("{\"value\":42}", 12U, &body, &f->error), LC_OK);
-  assert_int_equal(lc_lease_update(f->lease, body, NULL, &f->error), LC_OK);
+  assert_int_equal(f->lease->update(f->lease, body, NULL, &f->error), LC_OK);
   body->close(body);
   visible(f, 0);
   assert_int_equal(lc_xa_transaction_commit_start(f->transactions[0], 0,
@@ -2400,8 +2441,79 @@ test_history_interrupted_retirement_resumes_after_reopen(void **state) {
   }
 }
 
-int main(void) {
+#ifdef LC_XA_NATIVE_SYNC_TEST
+static void retry_syncs_decision(fixture *f, int rollback) {
+  lc_pouch_namespace_manifest manifest = {0};
+  struct stat st;
+  char path[1500], key[LC_POUCH_XA_KEY_SIZE];
+  int prepared;
+  size_t calls;
+  lc_client_close(f->client);
+  f->client = NULL;
+  assert_true(snprintf(f->endpoint, sizeof(f->endpoint),
+                       "pouch://%s?single_writer=true&durable_sync=false&"
+                       "background_compaction=false&query_indexing=false&"
+                       "queue_watch=false&query_engine=scan",
+                       f->root) > 0);
+  open_client(f);
+  enroll(f, 0U);
+  stage_native(f);
+  prepare_branch(f, 0U);
+  assert_int_equal(lc_pouch_namespace_manifest_open(NULL, f->root, ".txns",
+                                                    &manifest, NULL, NULL,
+                                                    &f->error),
+                   LC_OK);
+  assert_true(snprintf(path, sizeof(path), "%s/segments/%s",
+                       manifest.namespace_path, manifest.active_segment) > 0);
+  lc_pouch_namespace_manifest_cleanup(NULL, &manifest);
+  assert_int_equal(stat(path, &st), 0);
+  pthread_mutex_lock(&sync_watch_mutex);
+  sync_watch.device = st.st_dev;
+  sync_watch.inode = st.st_ino;
+  sync_watch.active = sync_watch.fail = 1;
+  sync_watch.calls = 0U;
+  pthread_mutex_unlock(&sync_watch_mutex);
+  decision(f, rollback, LC_ERR_TRANSPORT);
+  assert_int_equal(
+      lc_pouch_xa_branch_key(&f->branches[0], key, sizeof(key), &f->error),
+      LC_OK);
+  assert_int_equal(lc_pouch_client_xa_prepared(
+                       f->client, f->branches[0].txn_id, key,
+                       rollback ? LC_XA_ROLLBACK_SENT : LC_XA_COMMIT_SENT,
+                       &prepared, &f->error),
+                   LC_OK);
+  pthread_mutex_lock(&sync_watch_mutex);
+  calls = sync_watch.calls;
+  sync_watch.fail = 0;
+  sync_watch.calls = 0U;
+  pthread_mutex_unlock(&sync_watch_mutex);
+  assert_true(calls > 0U);
+  progress(f, 0U, rollback ? LC_XA_ROLLBACK_SENT : LC_XA_COMMIT_SENT);
+  pthread_mutex_lock(&sync_watch_mutex);
+  calls = sync_watch.calls;
+  sync_watch.active = 0;
+  pthread_mutex_unlock(&sync_watch_mutex);
+  assert_true(calls > 0U);
+  progress(f, 0U, rollback ? LC_XA_ABORTED : LC_XA_COMMITTED);
+  replay(f, rollback ? "rollback" : "commit", LC_OK);
+  visible(f, !rollback);
+}
+static void test_commit_retry_syncs_authoritative_decision(void **state) {
+  retry_syncs_decision((fixture *)*state, 0);
+}
+static void test_rollback_retry_syncs_authoritative_decision(void **state) {
+  retry_syncs_decision((fixture *)*state, 1);
+}
+#endif
+
+int main(int argc, char **argv) {
   const struct CMUnitTest tests[] = {
+#ifdef LC_XA_NATIVE_SYNC_TEST
+      cmocka_unit_test_setup_teardown(
+          test_commit_retry_syncs_authoritative_decision, setup, teardown),
+      cmocka_unit_test_setup_teardown(
+          test_rollback_retry_syncs_authoritative_decision, setup, teardown),
+#endif
       cmocka_unit_test_setup_teardown(
           test_history_default_age_and_idempotent_completion, setup, teardown),
       cmocka_unit_test_setup_teardown(
@@ -2512,5 +2624,6 @@ int main(void) {
       cmocka_unit_test_setup_teardown(
           test_native_lease_vote_waits_for_external_completion, setup,
           teardown)};
-  return cmocka_run_group_tests(tests, NULL, NULL);
+  return lc_test_run_cases(tests, sizeof(tests) / sizeof(tests[0]), argc, argv,
+                           NULL, NULL);
 }

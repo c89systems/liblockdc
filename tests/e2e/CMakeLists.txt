@@ -1,3 +1,5 @@
+option(LOCKDC_E2E_LUA_BUILD_TREE "Run the Lua E2E scenarios against native build-tree modules." OFF)
+
 add_test(NAME lc_e2e_scratch_setup
   COMMAND ${CMAKE_COMMAND}
     -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
@@ -47,7 +49,7 @@ function(lc_add_lua_e2e_test test_name script_path)
   if(NOT LUA_E2E_PACKAGE_ONLY AND NOT TARGET lockdc_lua_core)
     return()
   endif()
-  if(NOT LOCKDC_LUA_RUNNABLE OR NOT LOCKDC_LUAROCKS_BIN)
+  if(NOT lockdc_lua_e2e)
     return()
   endif()
 
@@ -88,6 +90,10 @@ function(lc_add_lua_e2e_test test_name script_path)
     TIMEOUT 300
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
   )
+  if(LUA_E2E_POUCH_ROOT)
+    # These scenarios only read the prepared modules and use private roots.
+    set_tests_properties(${test_name} PROPERTIES RUN_SERIAL FALSE)
+  endif()
 endfunction()
 
 lc_add_e2e_shard(lc_e2e_disk_direct LC_E2E_GROUP_DISK_DIRECT)
@@ -98,6 +104,14 @@ lc_add_e2e_shard(lc_e2e_mem_direct LC_E2E_GROUP_MEM_DIRECT)
 lc_add_e2e_shard(lc_e2e_disk_consumer LC_E2E_GROUP_DISK_CONSUMER)
 lc_add_e2e_shard(lc_e2e_s3_consumer LC_E2E_GROUP_S3_CONSUMER)
 lc_add_e2e_shard(lc_e2e_mem_consumer LC_E2E_GROUP_MEM_CONSUMER)
+# Each lockd backend has its own fixtures. Serialize scenarios that use the
+# same backend and let the local Pouch tests overlap their waits.
+foreach(backend disk s3 mem)
+  set_tests_properties(lc_e2e_${backend}_direct lc_e2e_${backend}_consumer
+    PROPERTIES RUN_SERIAL FALSE RESOURCE_LOCK lockdc_e2e_${backend})
+endforeach()
+set_tests_properties(lc_e2e_pouch_direct lc_e2e_pouch_shared_outbox
+  PROPERTIES RUN_SERIAL FALSE RESOURCE_LOCK lockdc_e2e_pouch_roots)
 
 if(TARGET lc_example_acquire_lease_lifecycle)
   add_test(NAME lc_example_smoke_acquire_lease_lifecycle
@@ -192,7 +206,15 @@ if(TARGET lc_example_startconsumer)
 endif()
 
 find_program(LOCKDC_LUAROCKS_BIN NAMES luarocks)
-if(TARGET lockdc_lua_core AND LOCKDC_LUA_RUNNABLE AND LOCKDC_LUAROCKS_BIN)
+set(lockdc_lua_e2e OFF)
+if(TARGET lockdc_lua_core AND LOCKDC_LUA_RUNNABLE AND
+   (LOCKDC_LUAROCKS_BIN OR LOCKDC_E2E_LUA_BUILD_TREE))
+  set(lockdc_lua_e2e ON)
+endif()
+if(LOCKDC_E2E_LUA_BUILD_TREE AND NOT lockdc_lua_e2e)
+  message(FATAL_ERROR "Lua E2E build-tree mode requires a native lockdc Lua runner and module")
+endif()
+if(lockdc_lua_e2e)
   add_test(NAME lc_e2e_lua_setup COMMAND ${CMAKE_COMMAND}
     -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR} -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
     -DLOCKDC_LUA_BIN=${LOCKDC_LUA_BIN}
@@ -291,8 +313,7 @@ lc_add_lua_e2e_test(
   POUCH_ROOT "${CMAKE_BINARY_DIR}/lua-pouch-e2e/lc_e2e_lua_terminal_retention"
 )
 
-if(TARGET lc_example_outbox_producer AND LOCKDC_LUA_RUNNABLE AND
-   LOCKDC_LUAROCKS_BIN)
+if(TARGET lc_example_outbox_producer AND lockdc_lua_e2e)
   add_test(NAME lc_e2e_outbox_examples
     COMMAND "${CMAKE_COMMAND}"
       -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
@@ -354,7 +375,7 @@ foreach(lifetime_target lc_library_unload_test lc_static_exit_test lc_tracking_g
     list(APPEND lockdc_e2e_example_targets ${lifetime_target})
   endif()
 endforeach()
-if(LOCKDC_LUA_RUNNABLE AND LOCKDC_LUAROCKS_BIN)
+if(lockdc_lua_e2e)
   list(APPEND lockdc_e2e_test_targets lockdc_lua_runner)
   list(APPEND lockdc_e2e_example_targets lockdc_lua_runner)
   if(TARGET lockdc_lua_core)
@@ -365,9 +386,35 @@ if(LOCKDC_LUA_RUNNABLE AND LOCKDC_LUAROCKS_BIN)
     list(APPEND lockdc_e2e_example_targets lc_shared)
   endif()
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET pouch_space_application_guard_test)
+  add_test(NAME lc_e2e_pouch_guards_nfs
+    COMMAND pouch_space_application_guard_test --nfs)
+  add_test(NAME lc_e2e_pouch_nfs_mounts
+    COMMAND pouch_space_application_guard_test --nfs-mounts)
+  set_tests_properties(lc_e2e_pouch_guards_nfs lc_e2e_pouch_nfs_mounts PROPERTIES
+    LABELS "e2e;nfs;pouch-space" TIMEOUT 60 SKIP_RETURN_CODE 77)
+  list(APPEND lockdc_e2e_test_targets pouch_space_application_guard_test)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET pouch_space_test_support)
+  add_executable(lc_pouch_nfs_staging_test test_lc_pouch_nfs_staging.c
+    ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
+  target_link_libraries(lc_pouch_nfs_staging_test PRIVATE pouch_space_test_support)
+  lc_configure_c_test_target(lc_pouch_nfs_staging_test)
+  foreach(operation create backup restore)
+    add_test(NAME lc_e2e_pouch_nfs_staging_${operation}
+      COMMAND lc_pouch_nfs_staging_test ${operation})
+    set_tests_properties(lc_e2e_pouch_nfs_staging_${operation} PROPERTIES
+      LABELS "e2e;nfs;pouch-space" TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endforeach()
+  list(APPEND lockdc_e2e_test_targets lc_pouch_nfs_staging_test)
+endif()
 add_custom_target(lockdc_e2e_tests DEPENDS ${lockdc_e2e_test_targets})
 add_custom_target(lockdc_e2e_example_tests DEPENDS ${lockdc_e2e_example_targets})
 get_property(e2e_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${e2e_tests} APPEND PROPERTY ENVIRONMENT
   "LOCKDC_TEST_ALLOCATOR_TRACKING=1")
+if(LOCKDC_E2E_LUA_BUILD_TREE)
+  set_property(TEST ${e2e_tests} APPEND PROPERTY ENVIRONMENT
+    "LOCKDC_E2E_LUA_BUILD_TREE=1")
+endif()
 lc_apply_test_defaults()

@@ -12,7 +12,7 @@ enum {
 };
 
 /* One coalesced namespace work reference. Outcomes live only in .txns.
- * Callers hold namespace mutation authority while changing this file. */
+ * Callers hold namespace mutation authority while changing its storage. */
 typedef struct lc_pouch_retention_work {
   int present;
   int phase;
@@ -62,8 +62,9 @@ void lc_pouch_retention_work_cleanup(lc_pouch *pouch,
                                      lc_pouch_retention_work *work);
 int lc_pouch_retention_hint_remove(lc_pouch *pouch, const char *ns,
                                    lc_error *error);
-/* Scans work hints only, selecting lexically after the advisory filename
- * cursor and wrapping fairly. The caller owns both returned strings. */
+/* Scans work hints only, selecting after an opaque advisory owner cursor and
+ * wrapping fairly. Native cursors retain escaped filename order; typed owners
+ * need no pathname encoding. The caller owns both returned strings. */
 int lc_pouch_retention_hint_next(lc_pouch *pouch, const char *after, char **ns,
                                  char **cursor, lc_error *error);
 
@@ -72,7 +73,8 @@ int lc_pouch_retention_hint_next(lc_pouch *pouch, const char *after, char **ns,
 int lc_pouch_retention_run(lc_pouch *pouch, const char *ns, size_t max_attempts,
                            lc_pouch_maintenance_result *out, lc_error *error);
 int lc_pouch_retention_check_reservation(lc_pouch *pouch, const char *ns,
-                                         const char *key, lc_error *error);
+                                         const char *key, int *reserved,
+                                         lc_error *error);
 int lc_pouch_retention_owns_journal(lc_pouch *pouch, const char *ns,
                                     const char *key, const char *txn_id,
                                     int *out, lc_error *error);
@@ -89,7 +91,9 @@ enum {
   LC_POUCH_RETENTION_WORK_FINISHED,
   LC_POUCH_RETENTION_JOURNAL_RETIRED,
   LC_POUCH_RETENTION_REF_CLEARED,
-  LC_POUCH_RETENTION_DISCOVERED
+  LC_POUCH_RETENTION_DISCOVERED,
+  LC_POUCH_RETENTION_ATTACHMENT_APPLIED,
+  LC_POUCH_RETENTION_PHASE_COUNT
 };
 #ifdef LOCKDC_TEST_BUILD
 typedef int (*lc_pouch_retention_test_hook)(int phase, void *context,

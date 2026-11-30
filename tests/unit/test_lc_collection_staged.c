@@ -21,6 +21,7 @@
 #include "lc_collection_chunks.h"
 #include "lc_collection_internal.h"
 #include "lc_pouch_recode.h"
+#include "lc_pouch_storage.h"
 
 #define PREFIX LC_COLLECTION_TMP_PARENT "/collection-staged-"
 #define BODY_BYTES (256U * 1024U)
@@ -105,7 +106,7 @@ static void open_owners(fixture *f, int mode, int create) {
   config.default_namespace = "journal";
   config.allocator = f->allocator;
   config.pouch_settings = &settings;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
   collection.name = "events";
   check(f, create ? lc_client_create_collection(f->client, &collection,
                                                 &f->collection, &f->error)
@@ -978,6 +979,26 @@ static void stream_verify_records(fixture *f, size_t records) {
   lc_collection_read_res_cleanup(&result);
 }
 static void stream_verify(fixture *f) { stream_verify_records(f, 1); }
+
+static uint64_t stream_materialized_bytes(int fd, off_t size) {
+  static const unsigned char zero[4096];
+  unsigned char page[sizeof(zero)];
+  uint64_t bytes = 0;
+  for (off_t at = 0; at < size;) {
+    size_t count =
+        (size - at < (off_t)sizeof(page)) ? (size_t)(size - at) : sizeof(page);
+    ssize_t got;
+    do {
+      got = pread(fd, page, count, at);
+    } while (got < 0 && errno == EINTR);
+    assert_int_equal(got, (ssize_t)count);
+    if (memcmp(page, zero, count))
+      bytes += count;
+    at += (off_t)count;
+  }
+  return bytes;
+}
+
 #ifdef __linux__
 static unsigned long long stream_io(const char *wanted) {
   FILE *fp = fopen("/proc/self/io", "r");
@@ -1054,6 +1075,8 @@ static void run_stream_allocation_guard(fixture *f, int conversion) {
     if (!conversion)
       assert_true(handle->head.active > 1);
     status_is(f, req.append_id, LC_COLLECTION_APPEND_ABSENT);
+    uint64_t before_bytes =
+        stream_materialized_bytes(handle->active_fd, before.st_size);
 #ifdef __linux__
     unsigned long long reads = stream_io("rchar:"),
                        writes = stream_io("wchar:");
@@ -1064,10 +1087,10 @@ static void run_stream_allocation_guard(fixture *f, int conversion) {
     assert_true(stream_io("wchar:") - writes < 131072);
 #endif
     assert_int_equal(fstat(handle->active_fd, &after), 0);
-    /* A final bounded codec fragment may reserve a sparse canonical range.
-     * Its address space is not a payload copy: guard allocated blocks as well
-     * as the actual process reads/writes above. */
-    assert_true((after.st_blocks - before.st_blocks) * 512 < 131072);
+    /* Count pages with actual encoded data. Block accounting can also
+     * include speculative or unwritten reservations on an open file. */
+    assert_true(stream_materialized_bytes(handle->active_fd, after.st_size) <
+                before_bytes + 131072);
     assert_int_equal(result.bytes, STREAM_BYTES + 8);
     lc_collection_writer_close(f->pending);
     f->pending = NULL;
@@ -1295,7 +1318,8 @@ test_direct_units_filter_metadata_corruption_and_rebuild(void **state) {
     lc_free_with_allocator(&c->allocator, path);
     assert_true(fd >= 0);
     lc_collection_unit original, altered;
-    check(f, lc_collection_unit_read(fd, row.unit_offset, row.stored_bytes,
+    check(f, lc_collection_unit_read(lc_collection_unit_file_io(fd),
+                                     row.unit_offset, row.stored_bytes,
                                      &original, &f->error));
     for (int corrupt = 0; corrupt < 5; ++corrupt) {
       altered = original;
@@ -1314,12 +1338,14 @@ test_direct_units_filter_metadata_corruption_and_rebuild(void **state) {
         assert_non_null(id);
         id[1] = 'e';
       }
-      check(f, lc_collection_unit_write_meta(fd, row.unit_offset, &altered,
+      check(f, lc_collection_unit_write_meta(lc_collection_unit_file_io(fd),
+                                             row.unit_offset, &altered,
                                              &f->error));
       direct_verify(f, corrupt & 1, LC_ERR_PROTOCOL);
     }
-    check(f, lc_collection_unit_write_meta(fd, row.unit_offset, &original,
-                                           &f->error));
+    check(f,
+          lc_collection_unit_write_meta(lc_collection_unit_file_io(fd),
+                                        row.unit_offset, &original, &f->error));
     assert_int_equal(close(fd), 0);
     metadata.has_retention_seconds = 1;
     metadata.retention_seconds = 3600;
@@ -1433,8 +1459,9 @@ test_stream_units_survive_rolling_snapshots_and_rebuild(void **state) {
           lc_pouch_collection_record record;
           int fd = open(path, O_RDONLY | O_CLOEXEC);
           assert_true(fd >= 0);
-          check(f, lc_pouch_collection_record_read(fd, 0, (lc_u64)st.st_size,
-                                                   leaf, &record, &f->error));
+          check(f, lc_pouch_collection_record_read(lc_pouch_record_file_io(fd),
+                                                   0, (lc_u64)st.st_size, leaf,
+                                                   &record, &f->error));
           assert_int_equal(record.kind, LC_POUCH_COLLECTION_CHUNK);
           assert_int_equal(record.next_offset, (lc_u64)st.st_size);
           assert_int_equal(close(fd), 0);

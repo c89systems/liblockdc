@@ -68,3 +68,6 @@ lc_configure_minimal_example_target(lc_example_outbox_producer)
 
 add_executable(lc_example_collection_journal collection_journal.c)
 lc_configure_minimal_example_target(lc_example_collection_journal)
+
+add_executable(lc_example_pouch_archive pouch_archive.c)
+lc_configure_minimal_example_target(lc_example_pouch_archive)

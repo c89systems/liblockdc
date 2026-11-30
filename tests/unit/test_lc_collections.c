@@ -1,8 +1,8 @@
+#include "../support/lc_test_barrier.h"
 #include <cmocka.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -26,6 +26,7 @@
 #include "lc_pouch_path.h"
 #include "lc_pouch_recode.h"
 #include "lc_pouch_record.h"
+#include "lc_pouch_storage.h"
 
 #define PREFIX LC_COLLECTION_TMP_PARENT "/collections-api-"
 
@@ -41,6 +42,7 @@ typedef struct fixture {
   lc_collection_index query_index;
   lc_error error;
   int owned_fd;
+  lc_collection_lock owned_pin;
   int index_queries;
   int single_writer;
   char *crypto_key;
@@ -79,10 +81,11 @@ static void open_client(fixture *f, const char *key, int compressed,
   config.endpoint_count = 1U;
   config.default_namespace = "journal";
   config.pouch_settings = &settings;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
 }
 
 static void close_handles(fixture *f) {
+  lc_collection_lock_leave(&f->owned_pin);
   lc_collection_close(f->a);
   f->a = NULL;
   lc_collection_close(f->b);
@@ -224,16 +227,18 @@ static int build_query(fixture *f, lc_u64 ordinal) {
 static int load_query(fixture *f, const char *query_id, int *found) {
   lc_collection_handle *handle = f->a->impl;
   lc_collection_order_row rows[LC_COLLECTION_ORDER_PAGE_ROWS];
+  unsigned char proof[LC_COLLECTION_PAGE_PROOF_BYTES];
   size_t count;
   lc_collection_index_cleanup(&f->query_index);
   check(f, lc_collection_prepare(handle, &f->error));
   check(f, lc_collection_order_rows(&handle->order, 0, rows,
                                     LC_COLLECTION_ORDER_PAGE_ROWS, &count,
-                                    &f->error));
-  return lc_collection_query_load(handle,
-                                  query_id ? query_id : handle->order.query_id,
-                                  0, lc_collection_query_row_hash(rows, count),
-                                  &f->query_index, found, &f->error);
+                                    proof, &f->error));
+  return lc_collection_query_load(
+      handle,
+      query_id ? query_id : lc_collection_query_epoch(handle, &handle->order),
+      0, lc_collection_query_row_hash(rows, count), proof, &f->query_index,
+      found, &f->error);
 }
 
 static void
@@ -711,15 +716,15 @@ static void first_body_byte(fixture *f, char byte) {
   lc_collection_handle *handle = f->a->impl;
   lc_collection_order_row row;
   lc_pouch_collection_record record;
-  lc_u64 segment = 0, end = 0;
   char *path = NULL, leaf[64];
-  int fd = -1, found;
+  int found;
   check(f,
         lc_collection_order_find(&handle->order, 1, &row, &found, &f->error));
   assert_true(found);
-  check(f, lc_collection_record_ref(handle, row.segment, row.record_offset, &fd,
-                                    &segment, &end, &record, &f->error));
-  close(fd);
+  lc_collection_input input = {0};
+  check(f, lc_collection_record_ref(handle, row.segment, row.record_offset,
+                                    &input, &record, &f->error));
+  lc_collection_input_close(&input);
   check(f,
         lc_collection_record_path(handle, row.segment, &path, leaf, &f->error));
   f->owned_fd = open(path, O_WRONLY);
@@ -1107,9 +1112,18 @@ typedef struct callback_reader {
   pthread_barrier_t *barrier;
   size_t bytes;
   unsigned int entries;
+  unsigned int id;
+  int trace;
   int failed;
   int rc;
 } callback_reader;
+
+static void trace_callback_reader(const callback_reader *reader,
+                                  const char *phase) {
+  if (reader->trace)
+    fprintf(stderr, "collection reader %u entry %u: %s\n", reader->id,
+            reader->entries, phase);
+}
 
 static int callback_reader_sink(lc_sink *sink, const void *bytes, size_t size,
                                 lc_error *error) {
@@ -1134,15 +1148,18 @@ static int callback_reader_metadata(void *context,
     reader->failed = 1;
   /* Both callers are inside a callback on the same receiver. The third
    * participant closes its public reference during the final callback. */
+  trace_callback_reader(reader, "entered");
   pthread_barrier_wait(reader->barrier);
   lc_error_init(&nested);
   if (lc_collection_describe(reader->owner, &info, &nested) != LC_ERR_INVALID)
     reader->failed = 1;
   lc_error_cleanup(&nested);
   lc_error_init(&nested);
+  trace_callback_reader(reader, "describing peer");
   if (lc_collection_describe(reader->peer, &info, &nested) != LC_OK)
     reader->failed = 1;
   lc_error_cleanup(&nested);
+  trace_callback_reader(reader, "described peer");
   pthread_barrier_wait(reader->barrier);
   return LC_OK;
 }
@@ -1161,7 +1178,13 @@ static void *read_with_concurrent_callbacks(void *context) {
   sink.impl = reader;
   opts.on_metadata = callback_reader_metadata;
   opts.metadata_context = reader;
+  trace_callback_reader(reader, "starting read");
   reader->rc = lc_collection_read(reader->owner, &opts, &sink, &result, &error);
+  if (reader->rc != LC_OK || !result.complete)
+    fprintf(stderr, "collection reader %u failed after entry %u: %d (%s)\n",
+            reader->id, reader->entries, reader->rc,
+            error.message ? error.message : "");
+  trace_callback_reader(reader, "read ended");
   if (!result.complete || result.completed_records != 3)
     reader->failed = 1;
   lc_collection_read_res_cleanup(&result);
@@ -1183,6 +1206,8 @@ static void test_concurrent_callback_reentry_and_owner_close(void **state) {
     readers[i].owner = f->a;
     readers[i].peer = f->b;
     readers[i].barrier = &barrier;
+    readers[i].id = i;
+    readers[i].trace = getenv("LOCKDC_TEST_COLLECTION_CALLBACK_TRACE") != NULL;
     assert_int_equal(pthread_create(&threads[i], NULL,
                                     read_with_concurrent_callbacks,
                                     &readers[i]),
@@ -1191,8 +1216,10 @@ static void test_concurrent_callback_reentry_and_owner_close(void **state) {
   for (entry = 0; entry < 3; ++entry) {
     pthread_barrier_wait(&barrier);
     if (entry == 2) {
+      trace_callback_reader(&readers[0], "closing owner");
       lc_collection_close(f->a);
       f->a = NULL;
+      trace_callback_reader(&readers[0], "owner closed");
     }
     pthread_barrier_wait(&barrier);
   }
@@ -1323,15 +1350,13 @@ static void test_projection_repair_and_body_corruption(void **state) {
   lc_collection_order_row row;
   lc_pouch_collection_record record;
   int found;
-  int record_fd = -1;
-  lc_u64 segment = 0, end = 0;
+  lc_collection_input input = {0};
   check(f,
         lc_collection_order_find(&handle->order, 2U, &row, &found, &f->error));
   assert_true(found);
   check(f, lc_collection_record_ref(handle, row.segment, row.record_offset,
-                                    &record_fd, &segment, &end, &record,
-                                    &f->error));
-  close(record_fd);
+                                    &input, &record, &f->error));
+  lc_collection_input_close(&input);
   assert_int_equal(
       pwrite(handle->active_fd, "9", 1U, (off_t)record.payload_offset + 5), 1);
   assert_int_equal(build_query(f, 0), LC_ERR_PROTOCOL);
@@ -1479,7 +1504,7 @@ static void test_remote_unsupported_without_network_requests(void **state) {
   config.endpoints = endpoints;
   config.endpoint_count = 1U;
   config.disable_mtls = 1;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
   check(f,
         lc_client_collection_capabilities(f->client, &capabilities, &f->error));
   assert_true(!capabilities.collections && !capabilities.lql_filter &&
@@ -1694,15 +1719,14 @@ test_compaction_pins_old_readers_without_pinning_new_readers(void **state) {
   assert_int_equal(stat(old_path, &st), 0);
   check(f, lc_collection_describe(f->a, &info, &f->error));
   check(f, lc_collection_metadata_enter(handle, 0, &f->error));
-  int rc = lc_collection_read_pin(handle, handle->head.snapshot, &f->owned_fd,
+  int rc = lc_collection_read_pin(handle, handle->head.snapshot, &f->owned_pin,
                                   &f->error);
   lc_collection_metadata_leave(handle);
   check(f, rc);
   check(f, maintain(f, 0, 1, &maintained));
   assert_int_equal(stat(old_path, &st), -1);
   assert_int_equal(errno, ENOENT);
-  close(f->owned_fd);
-  f->owned_fd = -1;
+  lc_collection_lock_leave(&f->owned_pin);
   assert_true(maintained.cleanup_deleted_count > 0U);
   lc_pouch_maintenance_result_cleanup(NULL, &maintained);
 }
@@ -1967,6 +1991,7 @@ typedef struct catalog_contention {
   pthread_mutex_t mutex;
   pthread_cond_t condition;
   int signalled;
+  int probed;
   int started;
   int sent;
   int result;
@@ -1980,6 +2005,15 @@ static void catalog_before_root(void *context, lc_pouch *pouch) {
   pthread_mutex_lock(&work->mutex);
   work->signalled = 1;
   pthread_cond_signal(&work->condition);
+  while (!work->probed)
+    pthread_cond_wait(&work->condition, &work->mutex);
+  pthread_mutex_unlock(&work->mutex);
+}
+
+static void catalog_finish_probe(catalog_contention *work) {
+  pthread_mutex_lock(&work->mutex);
+  work->probed = 1;
+  pthread_cond_broadcast(&work->condition);
   pthread_mutex_unlock(&work->mutex);
 }
 
@@ -2030,8 +2064,8 @@ static size_t catalog_source_read(lc_source *self, void *bytes, size_t capacity,
                  NULL);
     return 0U;
   }
-  /* If catalog were acquired before root, the contender would hold it while
-   * waiting for this callback's root mutation guard. Probe without blocking. */
+  /* The contender has reached the root hook and is paused there. A lock
+   * already held at this point would prove catalog precedes root. */
   path = lc_pouch_path_join(&handle->allocator, handle->catalog_base,
                             ".catalog.lock");
   if (path == NULL) {
@@ -2050,6 +2084,7 @@ static size_t catalog_source_read(lc_source *self, void *bytes, size_t capacity,
   if (rc == 0)
     (void)flock(fd, LOCK_UN);
   close(fd);
+  catalog_finish_probe(work);
   if (rc != 0) {
     lc_error_set(error, LC_ERR_TIMEOUT, 0,
                  "inverted collection catalog/root lock order", NULL, NULL,
@@ -2086,8 +2121,10 @@ test_source_callback_catalog_contention_preserves_lock_order(void **state) {
   lc_collection_root_test_hook = catalog_before_root;
   lc_collection_root_test_context = &work;
   int rc = lc_collection_append(f->a, &request, &work.pub, &out, &f->error);
-  if (work.started)
+  if (work.started) {
+    catalog_finish_probe(&work);
     assert_int_equal(pthread_join(work.contender, NULL), 0);
+  }
   lc_collection_root_test_hook = NULL;
   lc_collection_root_test_context = NULL;
   assert_int_equal(pthread_cond_destroy(&work.condition), 0);
@@ -2293,12 +2330,13 @@ static int push_at_publication(void *context, lc_collection *collection,
                       "injected append publication failure", NULL, NULL, NULL);
 }
 
-static void test_segment_seals_recover_lost_projections(void **state) {
+static void segment_seals_recover_lost_projections(void **state,
+                                                   int first_mode) {
   fixture *f = *state;
   enum { entries = 4 };
   char paths[2][768], expected[512];
   check(f, lc_pouch_crypto_generate_key_string(&f->crypto_key, &f->error));
-  for (int mode = 0; mode < 8; ++mode) {
+  for (int mode = first_mode; mode < first_mode + 2; ++mode) {
     for (int loss = 0; loss < 3; ++loss) {
       close_handles(f);
       snprintf(f->endpoint, sizeof(f->endpoint), "pouch://%s/lost-%d-%d",
@@ -2397,6 +2435,23 @@ static void test_segment_seals_recover_lost_projections(void **state) {
       assert_output(f, expected);
     }
   }
+}
+
+static void test_segment_seals_recover_lost_projections(void **state) {
+  segment_seals_recover_lost_projections(state, 0);
+}
+
+static void test_segment_seals_recover_compressed_projections(void **state) {
+  segment_seals_recover_lost_projections(state, 2);
+}
+
+static void test_segment_seals_recover_encrypted_projections(void **state) {
+  segment_seals_recover_lost_projections(state, 4);
+}
+
+static void
+test_segment_seals_recover_encrypted_compressed_projections(void **state) {
+  segment_seals_recover_lost_projections(state, 6);
 }
 
 typedef struct chunk_crash {
@@ -4018,10 +4073,10 @@ static void test_selection_does_not_open_excluded_payloads(void **state) {
   check(f,
         lc_collection_order_find(&handle->order, 2, &row, &found, &f->error));
   assert_true(found);
-  check(f, lc_pouch_collection_record_read(handle->active_fd, row.record_offset,
-                                           handle->order.replay_offset,
-                                           "seg-00000000000000000001.log",
-                                           &record, &f->error));
+  check(f, lc_pouch_collection_record_read(
+               lc_pouch_record_file_io(handle->active_fd), row.record_offset,
+               handle->order.replay_offset, "seg-00000000000000000001.log",
+               &record, &f->error));
   assert_int_equal(
       pwrite(handle->active_fd, "[", 1, (off_t)record.payload_offset), 1);
   opts.has_first_n = 1;
@@ -5102,7 +5157,7 @@ static void test_push_allocation_failure_and_bounded_heap(void **state) {
   config.allocator.realloc_fn = lease_reallocate;
   config.allocator.free_fn = lease_free;
   config.allocator.context = &stats;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
   bind_collection(f, "events", 1, &f->a);
   check(f, lc_collection_append_begin(f->a, &req, &writer, &f->error));
   stats.largest = 0;
@@ -5164,7 +5219,7 @@ test_collection_lease_allocation_failure_keeps_ownership_free(void **state) {
   config.allocator.realloc_fn = lease_reallocate;
   config.allocator.free_fn = lease_free;
   config.allocator.context = &stats;
-  check(f, lc_client_open(&config, &f->client, &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->client, &f->error));
   bind_collection(f, "events", 1, &f->a);
   stats.fail = 1;
   assert_int_equal(lc_collection_acquire(f->a, &req, &f->b, &f->error),
@@ -5319,7 +5374,7 @@ static int migration_open(fixture *f) {
   config.endpoint_count = 1;
   config.default_namespace = "journal";
   config.pouch_settings = &settings;
-  return lc_client_open(&config, &f->client, &f->error);
+  return lc_pouch_legacy_client_open(&config, &f->client, &f->error);
 }
 
 static int migration_count(void *context, const char *path, int published,
@@ -5856,6 +5911,13 @@ int main(int argc, char **argv) {
           test_push_writer_sync_failure_retains_retry_binding, setup, teardown),
       cmocka_unit_test_setup_teardown(
           test_segment_seals_recover_lost_projections, setup, teardown),
+      cmocka_unit_test_setup_teardown(
+          test_segment_seals_recover_compressed_projections, setup, teardown),
+      cmocka_unit_test_setup_teardown(
+          test_segment_seals_recover_encrypted_projections, setup, teardown),
+      cmocka_unit_test_setup_teardown(
+          test_segment_seals_recover_encrypted_compressed_projections, setup,
+          teardown),
       cmocka_unit_test_setup_teardown(
           test_push_writer_recovers_every_publication_boundary, setup,
           teardown),

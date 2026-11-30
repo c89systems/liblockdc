@@ -8,6 +8,7 @@
 #include "lc_pouch_query_index.h"
 #include "lc_pouch_query_plan.h"
 #include "lc_pouch_retention.h"
+#include "lc_pouch_txn_guard.h"
 #include "lc_pouch_xa.h"
 
 #include "lc_internal.h"
@@ -60,23 +61,11 @@
 #define LC_POUCH_CONTROL_STRING_MAX 65535U
 #define LC_POUCH_CONTROL_HEADER_MAX (64U * 1024U)
 #define LC_POUCH_ATTACHMENT_METADATA_BYTES 12U
-#define LC_POUCH_TXN_GUARD_STRIPES 256U
 
 static pthread_mutex_t lc_pouch_queue_message_id_mutex =
     PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t lc_pouch_lease_id_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t lc_pouch_lease_id_counter = 0U;
-static pthread_mutex_t lc_pouch_txn_guard_mutexes[LC_POUCH_TXN_GUARD_STRIPES];
-static pthread_once_t lc_pouch_txn_guard_once = PTHREAD_ONCE_INIT;
-
-static void lc_pouch_txn_guard_mutexes_init(void) {
-  size_t i;
-
-  for (i = 0U; i < LC_POUCH_TXN_GUARD_STRIPES; ++i) {
-    (void)pthread_mutex_init(&lc_pouch_txn_guard_mutexes[i], NULL);
-  }
-}
-
 #ifdef LOCKDC_TEST_BUILD
 int (*lc_pouch_test_queue_clock_gettime)(clockid_t clock_id,
                                          struct timespec *out,
@@ -261,6 +250,7 @@ typedef struct lc_pouch_acquire_context {
   int has_query_hidden;
   int query_hidden;
   int metadata_prepared;
+  int retention_pending;
   int acquired;
   int txn_explicit;
   char lease_id[128];
@@ -319,6 +309,7 @@ typedef struct lc_pouch_txn_queue_participant_context {
   const char *lease_key;
   const char *txn_id;
   const char *state;
+  char *notify_queue;
   int state_participant;
 } lc_pouch_txn_queue_participant_context;
 
@@ -419,6 +410,16 @@ typedef struct lc_pouch_txn_record {
   size_t participant_capacity;
 } lc_pouch_txn_record;
 
+typedef struct lc_pouch_txn_record_ref {
+  lc_pouch_generation version;
+  lc_pouch_generation index_seq;
+} lc_pouch_txn_record_ref;
+
+typedef struct lc_pouch_native_completion {
+  int retire;
+  lc_pouch_txn_record record;
+} lc_pouch_native_completion;
+
 typedef struct lc_pouch_txn_decision_context {
   lc_client_handle *client;
   const lc_txn_decision_req *request;
@@ -443,18 +444,11 @@ typedef struct lc_pouch_txn_vote_context {
   int preparing;
   const char *record_key;
   lc_pouch_txn_record record;
+  lc_pouch_txn_record_ref observed;
   lc_pouch_state_write_result write_result;
-  lc_pouch_generation response_index;
   int apply_decision;
   lc_pouch_unix_seconds commit_at_unix;
 } lc_pouch_txn_vote_context;
-
-typedef struct lc_pouch_txn_guard {
-  int fd;
-  pthread_mutex_t *mutex;
-  int mutex_locked;
-  lc_pouch_state_shared_mutation_guard *shared_mutation;
-} lc_pouch_txn_guard;
 
 typedef struct lc_pouch_implicit_txn_leader {
   char *ns;
@@ -472,7 +466,8 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
                                     const char *txn_id, const char *ns,
                                     const char *participant_key, int rollback,
                                     int preparing, int *decision_ready,
-                                    int *native_completion, lc_error *error);
+                                    lc_pouch_native_completion *completion,
+                                    lc_error *error);
 static int lc_pouch_client_txn_decision(
     lc_client *self, const lc_txn_decision_req *req, const char *state,
     int tolerate_queue_lease_mismatch, const char *owner_id, int takeover,
@@ -486,13 +481,19 @@ lc_pouch_xa_decision_authority(lc_pouch_txn_decision_context *context,
                                int *sealed, lc_error *error);
 static int lc_pouch_xa_read_txn(lc_pouch *pouch, const char *txn_id,
                                 lc_pouch_txn_record *record, lc_error *error);
+static int lc_pouch_txn_validate_target_backend(lc_pouch *pouch,
+                                                const char *target_hash,
+                                                lc_error *error);
+static int lc_pouch_read_txn_record(lc_pouch *pouch, const char *txn_id,
+                                    lc_pouch_txn_record *record,
+                                    lc_pouch_txn_record_ref *ref,
+                                    lc_error *error);
 static int
 lc_pouch_retention_stage_begin(lc_client_handle *client,
                                const lc_lease_ref *lease, const char *ns,
                                const char *key, const char *txn_id,
                                const lc_pouch_state_write_options *options,
                                lc_pouch_txn_guard *guard, lc_error *error);
-static void lc_pouch_txn_guard_release(lc_pouch_txn_guard *guard);
 
 typedef struct lc_pouch_query_source_reader {
   lc_source *source;
@@ -526,6 +527,8 @@ typedef struct lc_pouch_txn_stage_write_context {
   const char *txn_id;
   lc_pouch_generation projected_version;
   int *removed;
+  lc_pouch_state_stage_lease *lease_update;
+  lc_pouch_txn_buffer lease_metadata;
 } lc_pouch_txn_stage_write_context;
 
 typedef struct lc_pouch_counting_source {
@@ -647,6 +650,7 @@ typedef struct lc_pouch_query_scan_context {
   /* Request-owned scratch, reused across candidates and released on return. */
   unsigned char *stream_buffer;
   const char *start_after_key;
+  const char *key_prefix;
   const char *candidate_key;
   char *last_emitted_key;
   size_t seen;
@@ -4906,7 +4910,7 @@ static int lc_pouch_query_run_scan_predicate(lc_pouch_query_scan_context *scan,
        * key-index candidate shortcut below depends on indexing being enabled.
        */
       scan->scan_scalar_plan = &plan;
-      if (scan->client->pouch->query_indexing_enabled &&
+      if (!scan->key_prefix && scan->client->pouch->query_indexing_enabled &&
           !scan->emit_documents) {
         lc_pouch_generation flushed_seq;
 
@@ -4928,8 +4932,9 @@ static int lc_pouch_query_run_scan_predicate(lc_pouch_query_scan_context *scan,
   page_limit = lc_pouch_query_scan_summary_page_limit(scan->limit);
   while (rc == LC_OK && !scan->page_full) {
     memset(&page, 0, sizeof(page));
-    rc = lc_pouch_state_scan_summaries(
-        scan->client->pouch, scan->ns, start_after, page_limit,
+    rc = lc_pouch_state_scan_summaries_prefix(
+        scan->client->pouch, scan->ns, scan->key_prefix, start_after,
+        page_limit, !scan->selector && !scan->emit_documents,
         lc_pouch_query_scan_summary_visit, scan, &page, error);
     if (rc == LC_POUCH_STATE_READ_MANY_STOP) {
       rc = LC_OK;
@@ -6262,6 +6267,7 @@ static int lc_pouch_attachment_stage_delete(lc_client_handle *client,
     options.has_query_hidden = 1;
     options.query_hidden = 1;
     options.object_record = 1;
+    options.staged_delete_marker = 1;
     rc = lc_pouch_state_write(client->pouch, ns, staged_attachment_key, source,
                               &options, &result, error);
   }
@@ -8469,6 +8475,8 @@ static int lc_pouch_write_lease_record_with_visibility(
     options.has_metadata = 1;
     options.metadata = (const unsigned char *)buffer.bytes;
     options.metadata_length = buffer.length;
+    options.maintenance_completion =
+        client->pouch->storage.ops && lease_id && !lease_id[0];
     if (force_query_hidden) {
       options.has_query_hidden = 1;
       options.query_hidden = 1;
@@ -8707,6 +8715,8 @@ static int lc_pouch_replace_lease_prepare_metadata(
     options->has_metadata = 1;
     options->metadata = (const unsigned char *)ctx->lease_metadata.bytes;
     options->metadata_length = ctx->lease_metadata.length;
+    options->maintenance_completion =
+        ctx->client->pouch->storage.ops && ctx->clear_lease;
   }
   lc_pouch_lease_record_cleanup(&lease_record);
   return rc;
@@ -8838,8 +8848,8 @@ static int lc_pouch_client_prepare_txn_stage_write(
   *apply = 1;
   rc = lc_pouch_validate_lease_metadata_view(stage->client, stage->lease,
                                              stage->ns, stage->lease->key,
-                                             lease_state, NULL, error);
-  if (rc == LC_OK) {
+                                             lease_state, &lease_record, error);
+  if (rc == LC_OK && !lc_pouch_lease_ref_has_credentials(stage->lease)) {
     rc = lc_pouch_lease_record_parse(
         lease_state->metadata, lease_state->metadata_length,
         lease_state->version, &lease_record, error);
@@ -8932,6 +8942,19 @@ static int lc_pouch_client_prepare_txn_stage_write(
     options->has_expected_version = 0;
     options->expected_version = 0UL;
   }
+  if (rc == LC_OK && *apply && stage->lease_update) {
+    rc = lc_pouch_lease_record_build(
+        &stage->lease_metadata, stage->ns, stage->key, lease_record.owner,
+        lease_record.lease_id, lease_record.txn_id, lease_record.fencing_token,
+        lease_record.expires_at_unix, stage->projected_version,
+        lease_record.txn_explicit, error);
+    if (rc == LC_OK) {
+      stage->lease_update->metadata =
+          (const unsigned char *)stage->lease_metadata.bytes;
+      stage->lease_update->metadata_length = stage->lease_metadata.length;
+      stage->lease_update->expires_at = lease_record.expires_at_unix;
+    }
+  }
   lc_pouch_lease_record_cleanup(&lease_record);
   return rc;
 }
@@ -8943,6 +8966,7 @@ static int lc_pouch_client_stage_transaction_write(
     int *removed, lc_error *error) {
   lc_pouch_txn_stage_write_context context;
   lc_pouch_txn_guard guard;
+  lc_pouch_state_stage_lease lease_update = {0};
   lc_error discard_error;
   int discard_rc;
   int discarded;
@@ -8958,17 +8982,25 @@ static int lc_pouch_client_stage_transaction_write(
   context.key = key;
   context.txn_id = txn_id;
   context.removed = removed;
+  if (client && client->pouch->storage.ops &&
+      lc_pouch_lease_ref_has_credentials(lease) && lease->key &&
+      strcmp(key, lease->key) == 0 && !options->staged_delete_marker &&
+      !options->maintenance_completion && !options->maintenance_stream_bytes)
+    context.lease_update = &lease_update;
   rc = lc_pouch_retention_stage_begin(client, lease, ns, key, txn_id, options,
                                       &guard, error);
   if (rc == LC_OK)
     rc = lc_pouch_state_stage_write_prepared(
         client != NULL ? client->pouch : NULL, ns, key, txn_id,
         lease != NULL ? lease->key : NULL, source, options,
-        lc_pouch_client_prepare_txn_stage_write, &context, NULL, out, error);
+        lc_pouch_client_prepare_txn_stage_write, &context, NULL,
+        context.lease_update, out, error);
   if (rc == LC_OK) {
     out->version = context.projected_version;
-    if (context.projected_version != 0UL && lease != NULL &&
-        lease->key != NULL && strcmp(key, lease->key) == 0) {
+    if (context.lease_update) {
+      lc_pouch_compaction_note_mutation(client->pouch, ns, 0);
+    } else if (context.projected_version != 0UL && lease != NULL &&
+               lease->key != NULL && strcmp(key, lease->key) == 0) {
       lc_pouch_state_write_result lease_write_result;
 
       memset(&lease_write_result, 0, sizeof(lease_write_result));
@@ -9020,6 +9052,7 @@ static int lc_pouch_client_stage_transaction_write(
     }
   }
   lc_pouch_txn_guard_release(&guard);
+  lc_pouch_txn_buffer_cleanup(&context.lease_metadata);
   lc_error_cleanup(&discard_error);
   return rc;
 }
@@ -9106,7 +9139,7 @@ static int lc_pouch_client_stage_transaction_mutation(
         mutation->stage.ns, mutation->stage.key, mutation->stage.txn_id,
         mutation->stage.lease != NULL ? mutation->stage.lease->key : NULL, NULL,
         options, lc_pouch_client_prepare_txn_mutation_stage_write, mutation,
-        lc_pouch_client_prepare_txn_mutation_source, out, error);
+        lc_pouch_client_prepare_txn_mutation_source, NULL, out, error);
   lc_pouch_txn_guard_release(&guard);
   return rc;
 }
@@ -9836,17 +9869,6 @@ static void lc_pouch_queue_dequeue_poll_delay(void) {
 static void lc_pouch_queue_touch_notification(lc_client_handle *client,
                                               const char *ns,
                                               const char *queue) {
-  lc_error ignored;
-  char text[256];
-  char sequence_text[32];
-  char *namespace_path;
-  char *notify_dir;
-  char *escaped_queue;
-  char *notify_leaf;
-  char *notify_path;
-  size_t leaf_len;
-  uint64_t sequence;
-
   if (client == NULL || client->pouch == NULL || ns == NULL || ns[0] == '\0' ||
       queue == NULL || queue[0] == '\0') {
     return;
@@ -9854,53 +9876,15 @@ static void lc_pouch_queue_touch_notification(lc_client_handle *client,
   if (!client->pouch->queue_watch_enabled) {
     return;
   }
-  lc_error_init(&ignored);
-  namespace_path = NULL;
-  notify_dir = NULL;
-  escaped_queue = NULL;
-  notify_leaf = NULL;
-  notify_path = NULL;
-  if (lc_pouch_namespace_ensure(&client->allocator, client->pouch->root_path,
-                                ns, &ignored) != LC_OK) {
-    goto cleanup;
+  if (client->pouch->storage.ops) {
+    if (client->pouch->storage.ops->queue_notify)
+      client->pouch->storage.ops->queue_notify(client->pouch->storage.context,
+                                               ns, queue);
+    return;
   }
-  namespace_path =
-      lc_pouch_namespace_path(&client->allocator, client->pouch->root_path, ns);
-  notify_dir = namespace_path != NULL
-                   ? lc_pouch_path_join(&client->allocator, namespace_path,
-                                        "queue-notify")
-                   : NULL;
-  escaped_queue = lc_pouch_path_escape_name(&client->allocator, queue);
-  if (notify_dir == NULL || escaped_queue == NULL) {
-    goto cleanup;
-  }
-  leaf_len = strlen(escaped_queue) + strlen(".notify") + 1U;
-  notify_leaf = (char *)lc_alloc_with_allocator(&client->allocator, leaf_len);
-  if (notify_leaf == NULL) {
-    goto cleanup;
-  }
-  snprintf(notify_leaf, leaf_len, "%s.notify", escaped_queue);
-  notify_path = lc_pouch_path_join(&client->allocator, notify_dir, notify_leaf);
-  if (notify_path == NULL) {
-    goto cleanup;
-  }
-  sequence = ++client->pouch->marker_sequence;
-  if (lc_u64_format_base10_padded((lc_u64)sequence, 20U, sequence_text,
-                                  sizeof(sequence_text)) < 0) {
-    goto cleanup;
-  }
-  snprintf(text, sizeof(text), "queue=%s\nsequence=%s\n%s", escaped_queue,
-           sequence_text,
-           (sequence % (uint64_t)2U) == (uint64_t)0U ? "pad=x\n" : "");
-  (void)lc_pouch_path_write_text_file(notify_path, text, NULL);
-
-cleanup:
-  lc_free_with_allocator(&client->allocator, notify_path);
-  lc_free_with_allocator(&client->allocator, notify_leaf);
-  lc_free_with_allocator(&client->allocator, escaped_queue);
-  lc_free_with_allocator(&client->allocator, notify_dir);
-  lc_free_with_allocator(&client->allocator, namespace_path);
-  lc_error_cleanup(&ignored);
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+  lc_pouch_multifile_queue_notify(client, ns, queue);
+#endif
 }
 
 static int lc_pouch_queue_payload_source(lc_client_handle *client,
@@ -9956,7 +9940,7 @@ static int lc_pouch_queue_open_record_source(lc_client_handle *client,
 
 static int lc_pouch_queue_write_record(lc_client_handle *client,
                                        lc_pouch_queue_record *record,
-                                       lc_error *error) {
+                                       int notify, lc_error *error) {
   lc_source *source;
   lc_source *payload_source;
   lc_pouch_state_write_options options;
@@ -9985,7 +9969,7 @@ static int lc_pouch_queue_write_record(lc_client_handle *client,
   if (payload_source != NULL) {
     lc_source_close(payload_source);
   }
-  if (rc == LC_OK) {
+  if (rc == LC_OK && notify) {
     lc_pouch_queue_touch_notification(client, record->ns, record->queue);
   }
   if (rc == LC_OK) {
@@ -10360,6 +10344,9 @@ static int lc_pouch_queue_stage_record(lc_client_handle *client,
     options.has_query_hidden = 1;
     options.query_hidden = 1;
     options.object_record = 1;
+    options.maintenance_completion = client->pouch->storage.ops &&
+                                     record->payload == NULL &&
+                                     strcmp(record->status, "acked") == 0;
     rc = lc_pouch_state_stage_write(client->pouch, record->ns,
                                     record->storage_key, txn_id, source,
                                     &options, &result, error);
@@ -10381,7 +10368,7 @@ static int lc_pouch_queue_write_or_stage_record(lc_client_handle *client,
   if (lc_pouch_txn_id_present(txn_id)) {
     return lc_pouch_queue_stage_record(client, record, txn_id, error);
   }
-  return lc_pouch_queue_write_record(client, record, error);
+  return lc_pouch_queue_write_record(client, record, 1, error);
 }
 
 static int lc_pouch_queue_replace_string(char **field, const char *value,
@@ -10791,9 +10778,11 @@ static int lc_pouch_txn_parse_record(const char *bytes, size_t length,
     if (rc == LC_OK) {
       rc = lc_pouch_txn_record_add_participant(record, ns, key, backend_hash,
                                                error);
-      ns = NULL;
-      key = NULL;
-      backend_hash = NULL;
+      if (rc == LC_OK) {
+        ns = NULL;
+        key = NULL;
+        backend_hash = NULL;
+      }
     }
     if (rc == LC_OK) {
       /* External prepare intent seals enrollment but is not a YES vote. The
@@ -10870,149 +10859,6 @@ static char *lc_pouch_txn_key(const char *txn_id, lc_error *error) {
     }
     return key;
   }
-}
-
-/* The endpoint-minted XID is also the implicit transaction admission key.
- * In shared mode the root durable-mutation guard is acquired first, then this
- * root-local transaction lock coordinates joins and terminal releases. The
- * ordering prevents a transaction guard/root cycle across processes. */
-static size_t lc_pouch_txn_guard_stripe(const char *txn_id) {
-  uint64_t hash = ((uint64_t)0xcbf29ce4UL << 32U) | (uint64_t)0x84222325UL;
-  const unsigned char *cursor;
-  for (cursor = (const unsigned char *)txn_id; *cursor != '\0'; ++cursor) {
-    hash ^= (uint64_t)*cursor;
-    hash *= ((uint64_t)0x00000100UL << 32U) | (uint64_t)0x000001b3UL;
-  }
-  return (size_t)(hash % LC_POUCH_TXN_GUARD_STRIPES);
-}
-
-static int lc_pouch_txn_guard_lock(lc_pouch *pouch, const char *txn_id,
-                                   int wait, lc_pouch_txn_guard *guard,
-                                   lc_error *error) {
-  char leaf[sizeof("pouch.implicit-txn-00.lock")];
-  char *path;
-  struct flock lock;
-  size_t stripe;
-  int pthread_rc;
-  int rc;
-
-  if (pouch == NULL || txn_id == NULL || txn_id[0] == '\0' || guard == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch transaction guard requires pouch, xid, and "
-                        "output",
-                        NULL, NULL, "pouch");
-  }
-  guard->fd = -1;
-  guard->mutex = NULL;
-  guard->mutex_locked = 0;
-  guard->shared_mutation = NULL;
-  rc = lc_pouch_state_shared_mutation_enter(pouch, &guard->shared_mutation,
-                                            error);
-  if (rc != LC_OK) {
-    return rc;
-  }
-  stripe = lc_pouch_txn_guard_stripe(txn_id);
-  pthread_rc =
-      pthread_once(&lc_pouch_txn_guard_once, lc_pouch_txn_guard_mutexes_init);
-  if (pthread_rc != 0) {
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to initialize pouch transaction guard",
-                        strerror(pthread_rc), NULL, "pouch");
-  }
-  guard->mutex = &lc_pouch_txn_guard_mutexes[stripe];
-  pthread_rc = wait ? pthread_mutex_lock(guard->mutex)
-                    : pthread_mutex_trylock(guard->mutex);
-  if (pthread_rc != 0) {
-    guard->mutex = NULL;
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error,
-                        pthread_rc == EBUSY ? LC_ERR_PENDING : LC_ERR_TRANSPORT,
-                        0L, "failed to lock pouch transaction guard",
-                        strerror(pthread_rc), NULL, "pouch");
-  }
-  guard->mutex_locked = 1;
-  if (snprintf(leaf, sizeof(leaf), "pouch.implicit-txn-%02lx.lock",
-               (unsigned long)stripe) < 0) {
-    (void)pthread_mutex_unlock(guard->mutex);
-    guard->mutex = NULL;
-    guard->mutex_locked = 0;
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "failed to format pouch transaction guard", NULL, NULL,
-                        "pouch");
-  }
-  path = lc_pouch_path_join(&pouch->allocator, pouch->root_path, leaf);
-  if (path == NULL) {
-    (void)pthread_mutex_unlock(guard->mutex);
-    guard->mutex = NULL;
-    guard->mutex_locked = 0;
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch transaction guard path", NULL,
-                        NULL, "pouch");
-  }
-  guard->fd = open(path, O_CREAT | O_RDWR, 0666);
-  lc_free_with_allocator(&pouch->allocator, path);
-  if (guard->fd < 0) {
-    (void)pthread_mutex_unlock(guard->mutex);
-    guard->mutex = NULL;
-    guard->mutex_locked = 0;
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                        "failed to open pouch transaction guard",
-                        strerror(errno), NULL, "pouch");
-  }
-  memset(&lock, 0, sizeof(lock));
-  lock.l_type = F_WRLCK;
-  lock.l_whence = SEEK_SET;
-  while (fcntl(guard->fd, wait ? F_SETLKW : F_SETLK, &lock) != 0) {
-    int lock_error = errno;
-    if (errno == EINTR) {
-      continue;
-    }
-    (void)close(guard->fd);
-    guard->fd = -1;
-    (void)pthread_mutex_unlock(guard->mutex);
-    guard->mutex = NULL;
-    guard->mutex_locked = 0;
-    lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
-    return lc_error_set(error,
-                        !wait && (lock_error == EAGAIN || lock_error == EACCES)
-                            ? LC_ERR_PENDING
-                            : LC_ERR_TRANSPORT,
-                        0L, "failed to lock pouch transaction guard",
-                        strerror(lock_error), NULL, "pouch");
-  }
-  return LC_OK;
-}
-
-static int lc_pouch_txn_guard_acquire(lc_pouch *pouch, const char *txn_id,
-                                      lc_pouch_txn_guard *guard,
-                                      lc_error *error) {
-  return lc_pouch_txn_guard_lock(pouch, txn_id, 1, guard, error);
-}
-
-static void lc_pouch_txn_guard_release(lc_pouch_txn_guard *guard) {
-  struct flock lock;
-
-  if (guard == NULL) {
-    return;
-  }
-  if (guard->fd >= 0) {
-    memset(&lock, 0, sizeof(lock));
-    lock.l_type = F_UNLCK;
-    lock.l_whence = SEEK_SET;
-    (void)fcntl(guard->fd, F_SETLK, &lock);
-    (void)close(guard->fd);
-    guard->fd = -1;
-  }
-  if (guard->mutex_locked && guard->mutex != NULL) {
-    (void)pthread_mutex_unlock(guard->mutex);
-  }
-  guard->mutex = NULL;
-  guard->mutex_locked = 0;
-  lc_pouch_state_shared_mutation_leave(&guard->shared_mutation);
 }
 
 /* Selected private retention needs one immutable decision timestamp even for
@@ -11168,13 +11014,18 @@ lc_pouch_implicit_txn_leader_visit(const lc_pouch_state_visit_entry *entry,
   return rc;
 }
 
+static int lc_pouch_implicit_txn_namespace_visit(void *context, const char *ns,
+                                                 lc_error *error) {
+  lc_pouch_implicit_txn_leader *leader = context;
+  return lc_pouch_state_visit(leader->client->pouch, ns,
+                              lc_pouch_implicit_txn_leader_visit, leader,
+                              error);
+}
+
 static int
 lc_pouch_find_implicit_txn_leader(lc_client_handle *client, const char *txn_id,
                                   lc_pouch_implicit_txn_leader *leader,
                                   lc_error *error) {
-  char *namespaces_path;
-  DIR *dir;
-  struct dirent *entry;
   int rc;
 
   if (client == NULL || client->pouch == NULL || txn_id == NULL ||
@@ -11190,51 +11041,8 @@ lc_pouch_find_implicit_txn_leader(lc_client_handle *client, const char *txn_id,
   if (rc != LC_OK) {
     return rc;
   }
-  namespaces_path = lc_pouch_path_join(&client->pouch->allocator,
-                                       client->pouch->root_path, "namespaces");
-  if (namespaces_path == NULL) {
-    return lc_error_set(error, LC_ERR_NOMEM, 0L,
-                        "failed to allocate pouch namespaces path", NULL, NULL,
-                        "pouch");
-  }
-  dir = opendir(namespaces_path);
-  lc_free_with_allocator(&client->pouch->allocator, namespaces_path);
-  if (dir == NULL) {
-    return errno == ENOENT ? LC_OK
-                           : lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                                          "failed to scan pouch namespaces",
-                                          strerror(errno), NULL, "pouch");
-  }
-  rc = LC_OK;
-  while (rc == LC_OK) {
-    char *ns;
-
-    errno = 0;
-    entry = readdir(dir);
-    if (entry == NULL) {
-      if (errno != 0) {
-        rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                          "failed to scan pouch namespaces", strerror(errno),
-                          NULL, "pouch");
-      }
-      break;
-    }
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-      continue;
-    }
-    ns = lc_pouch_path_unescape_name(&client->pouch->allocator, entry->d_name);
-    if (ns == NULL) {
-      continue;
-    }
-    rc = lc_pouch_state_visit(
-        client->pouch, ns, lc_pouch_implicit_txn_leader_visit, leader, error);
-    lc_free_with_allocator(&client->pouch->allocator, ns);
-  }
-  if (closedir(dir) != 0 && rc == LC_OK) {
-    rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
-                      "failed to close pouch namespaces", strerror(errno), NULL,
-                      "pouch");
-  }
+  rc = lc_pouch_storage_namespaces_visit(
+      client->pouch, lc_pouch_implicit_txn_namespace_visit, leader, error);
   if (rc != LC_OK) {
     lc_pouch_implicit_txn_leader_cleanup(leader);
   }
@@ -11286,7 +11094,8 @@ static int lc_pouch_validate_implicit_txn_leader(
 static int lc_pouch_prepare_implicit_transaction(
     lc_client *self, lc_client_handle *client, const char *txn_id,
     const char *ns, const char *key,
-    lc_pouch_unix_seconds lease_expires_at_unix, lc_error *error) {
+    lc_pouch_unix_seconds lease_expires_at_unix, int discover_leader,
+    lc_error *error) {
   lc_pouch_implicit_txn_leader leader;
   lc_txn_participant participants[2];
   lc_txn_decision_req request;
@@ -11305,9 +11114,12 @@ static int lc_pouch_prepare_implicit_transaction(
   lc_txn_decision_req_init(&request);
   memset(&result, 0, sizeof(result));
   record_exists = 0;
-  rc = lc_pouch_txn_record_exists(client, txn_id, &record_exists, error);
-  if (rc == LC_OK && !record_exists) {
-    rc = lc_pouch_find_implicit_txn_leader(client, txn_id, &leader, error);
+  rc = LC_OK;
+  if (discover_leader) {
+    rc = lc_pouch_txn_record_exists(client, txn_id, &record_exists, error);
+    if (rc == LC_OK && !record_exists) {
+      rc = lc_pouch_find_implicit_txn_leader(client, txn_id, &leader, error);
+    }
   }
   if (rc == LC_OK && leader.count == 1U) {
     rc = lc_pouch_validate_implicit_txn_leader(client, &leader, error);
@@ -11597,7 +11409,7 @@ static int lc_pouch_txn_commit_attachment_stage(lc_pouch *pouch, const char *ns,
   if (staged_key == NULL) {
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
   }
-  rc = lc_pouch_state_read(pouch, ns, staged_key, &staged, error);
+  rc = lc_pouch_state_read_metadata(pouch, ns, staged_key, &staged, error);
   if (rc == LC_OK && staged.found &&
       lc_pouch_attachment_is_delete_marker(staged.content_type)) {
     options.object_record = 1;
@@ -11608,16 +11420,24 @@ static int lc_pouch_txn_commit_attachment_stage(lc_pouch *pouch, const char *ns,
                                  error);
       lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
     }
-  } else if (rc == LC_OK) {
-    options.content_type = staged.content_type;
-    options.metadata = staged.metadata;
-    options.metadata_length = staged.metadata_length;
-    options.has_metadata = staged.metadata_length > 0U;
-    options.has_query_hidden = 1;
-    options.query_hidden = 1;
-    options.object_record = 1;
-    rc = lc_pouch_state_write(pouch, ns, base_key, staged.body, &options,
-                              &result, error);
+  } else if (rc == LC_OK && staged.found) {
+    lc_pouch_state_read_result_cleanup(&pouch->allocator, &staged);
+    rc = lc_pouch_state_read(pouch, ns, staged_key, &staged, error);
+    if (rc == LC_OK && (!staged.found || !staged.body))
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0,
+                        "staged attachment has no committed payload", NULL,
+                        NULL, "pouch");
+    if (rc == LC_OK) {
+      options.content_type = staged.content_type;
+      options.metadata = staged.metadata;
+      options.metadata_length = staged.metadata_length;
+      options.has_metadata = staged.metadata_length > 0U;
+      options.has_query_hidden = 1;
+      options.query_hidden = 1;
+      options.object_record = 1;
+      rc = lc_pouch_state_write(pouch, ns, base_key, staged.body, &options,
+                                &result, error);
+    }
     if (rc == LC_OK) {
       lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
       rc = lc_pouch_state_delete(pouch, ns, staged_key, &options, &result,
@@ -11669,6 +11489,7 @@ lc_pouch_txn_apply_attachment_participant(lc_pouch *pouch, const char *ns,
 static int lc_pouch_txn_commit_queue_stage(lc_client_handle *client,
                                            const char *ns, const char *base_key,
                                            const char *txn_id,
+                                           char **notify_queue,
                                            lc_error *error) {
   lc_pouch_state_read_result staged;
   lc_pouch_state_write_options options;
@@ -11720,7 +11541,8 @@ static int lc_pouch_txn_commit_queue_stage(lc_client_handle *client,
         client->pouch, ns, base_key, txn_id, &result, error);
   }
   if (rc == LC_OK && staged.found) {
-    lc_pouch_queue_touch_notification(client, record.ns, record.queue);
+    *notify_queue = record.queue;
+    record.queue = NULL;
   }
   lc_free_with_allocator(NULL, payload_key);
   lc_free_with_allocator(NULL, staged_key);
@@ -11764,11 +11586,9 @@ static int lc_pouch_queue_clear_lease_key_locked(lc_client_handle *client,
   return rc;
 }
 
-static int lc_pouch_txn_rollback_queue_message(lc_client_handle *client,
-                                               const char *ns,
-                                               const char *metadata_key,
-                                               const char *txn_id,
-                                               lc_error *error) {
+static int lc_pouch_txn_rollback_queue_message(
+    lc_client_handle *client, const char *ns, const char *metadata_key,
+    const char *txn_id, char **notify_queue, lc_error *error) {
   lc_pouch_state_read_result read_result;
   lc_pouch_queue_record record;
   int discarded;
@@ -11795,10 +11615,11 @@ static int lc_pouch_txn_rollback_queue_message(lc_client_handle *client,
       rc = lc_pouch_queue_clear_lease(&record, error);
     }
     if (rc == LC_OK) {
-      rc = lc_pouch_queue_write_record(client, &record, error);
+      rc = lc_pouch_queue_write_record(client, &record, 0, error);
     }
     if (rc == LC_OK) {
-      lc_pouch_queue_touch_notification(client, record.ns, record.queue);
+      *notify_queue = record.queue;
+      record.queue = NULL;
     }
   }
   lc_pouch_queue_record_cleanup(&record);
@@ -11961,13 +11782,15 @@ static int lc_pouch_txn_apply_queue_participant_locked(void *context,
   }
   if (rc == LC_OK && !ctx->state_participant &&
       queue_record.storage_key != NULL && strcmp(ctx->state, "commit") == 0) {
-    rc = lc_pouch_txn_commit_queue_stage(ctx->client, ctx->ns, metadata_key,
-                                         ctx->txn_id, error);
+    rc =
+        lc_pouch_txn_commit_queue_stage(ctx->client, ctx->ns, metadata_key,
+                                        ctx->txn_id, &ctx->notify_queue, error);
   } else if (rc == LC_OK && !ctx->state_participant &&
              queue_record.storage_key != NULL &&
              strcmp(ctx->state, "rollback") == 0) {
     rc = lc_pouch_txn_rollback_queue_message(ctx->client, ctx->ns, metadata_key,
-                                             ctx->txn_id, error);
+                                             ctx->txn_id, &ctx->notify_queue,
+                                             error);
   } else if (rc == LC_OK && !ctx->state_participant &&
              queue_record.storage_key != NULL) {
     rc = lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -12011,48 +11834,31 @@ static int lc_pouch_txn_apply_queue_participant_locked(void *context,
   return rc;
 }
 
-static int lc_pouch_txn_apply_queue_message_participant(
-    lc_client_handle *client, const char *ns, const char *message_lease_key,
-    const char *txn_id, const char *state, lc_error *error) {
+static int
+lc_pouch_txn_apply_queue_participant(lc_client_handle *client, const char *ns,
+                                     const char *lease_key, const char *txn_id,
+                                     const char *state, int state_participant,
+                                     lc_error *error) {
   lc_pouch_txn_queue_participant_context context;
   int rc;
 
   memset(&context, 0, sizeof(context));
   context.client = client;
   context.ns = ns;
-  context.lease_key = message_lease_key;
+  context.lease_key = lease_key;
   context.txn_id = txn_id;
   context.state = state;
+  context.state_participant = state_participant;
 
-  rc = lc_pouch_state_with_namespace_lock(
+  rc = lc_pouch_state_with_namespace_durable_batch(
       client->pouch, ns, lc_pouch_txn_apply_queue_participant_locked, &context,
       error);
   if (rc == LC_OK) {
+    if (context.notify_queue != NULL)
+      lc_pouch_queue_touch_notification(client, ns, context.notify_queue);
     lc_pouch_compaction_note_mutation(client->pouch, ns, 1);
   }
-  return rc;
-}
-
-static int lc_pouch_txn_apply_queue_state_participant(
-    lc_client_handle *client, const char *ns, const char *state_lease_key,
-    const char *txn_id, const char *state, lc_error *error) {
-  lc_pouch_txn_queue_participant_context context;
-  int rc;
-
-  memset(&context, 0, sizeof(context));
-  context.client = client;
-  context.ns = ns;
-  context.lease_key = state_lease_key;
-  context.txn_id = txn_id;
-  context.state = state;
-  context.state_participant = 1;
-
-  rc = lc_pouch_state_with_namespace_lock(
-      client->pouch, ns, lc_pouch_txn_apply_queue_participant_locked, &context,
-      error);
-  if (rc == LC_OK) {
-    lc_pouch_compaction_note_mutation(client->pouch, ns, 1);
-  }
+  lc_free_with_allocator(NULL, context.notify_queue);
   return rc;
 }
 
@@ -12061,6 +11867,40 @@ static int lc_pouch_txn_metadata_has_lease_record(const unsigned char *bytes,
   return bytes != NULL && length >= strlen(LC_POUCH_LEASE_RECORD_MAGIC) &&
          memcmp(bytes, LC_POUCH_LEASE_RECORD_MAGIC,
                 strlen(LC_POUCH_LEASE_RECORD_MAGIC)) == 0;
+}
+
+int lc_pouch_restore_lease_metadata(const char *ns, const char *key,
+                                    const unsigned char *bytes, size_t length,
+                                    unsigned char **out, size_t *out_length,
+                                    lc_error *error) {
+  lc_pouch_lease_record lease;
+  lc_pouch_txn_buffer buffer = {0};
+  lc_error parse = {0};
+  int rc;
+  *out = NULL;
+  *out_length = 0;
+  if (!lc_pouch_txn_metadata_has_lease_record(bytes, length))
+    return LC_OK;
+  rc = lc_pouch_lease_record_parse(bytes, length, 0, &lease, &parse);
+  lc_error_cleanup(&parse);
+  if (rc == LC_ERR_NOMEM)
+    return lc_error_set(error, rc, 0, "cannot decode Pouch lease metadata",
+                        NULL, NULL, "pouch");
+  if (rc != LC_OK)
+    return LC_OK;
+  if (lease.expires_at_unix && !lease.txn_explicit && !strcmp(lease.ns, ns) &&
+      !strcmp(lease.key, key) && !strncmp(lease.lease_id, "pouch-lease-", 12))
+    rc = lc_pouch_lease_record_build(&buffer, lease.ns, lease.key, lease.owner,
+                                     "", "", lease.fencing_token, 0,
+                                     lease.state_version, 0, error);
+  if (rc == LC_OK) {
+    *out = (unsigned char *)buffer.bytes;
+    *out_length = buffer.length;
+    buffer.bytes = NULL;
+  }
+  lc_pouch_txn_buffer_cleanup(&buffer);
+  lc_pouch_lease_record_cleanup(&lease);
+  return rc;
 }
 
 static int lc_pouch_txn_clear_lease_locked(
@@ -12088,12 +11928,29 @@ static int lc_pouch_txn_clear_lease_locked(
     options.has_metadata = 1;
     options.metadata = (const unsigned char *)buffer.bytes;
     options.metadata_length = buffer.length;
+    options.maintenance_completion = 1;
     rc = lc_pouch_state_update_metadata_locked(pouch, ns, key, &options,
                                                &result, error);
   }
   lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
   lc_pouch_txn_buffer_cleanup(&buffer);
   return rc;
+}
+
+static int lc_pouch_retention_delete_attachments_locked(lc_pouch *,
+                                                        const char *,
+                                                        const char *,
+                                                        lc_error *);
+static int lc_pouch_retention_reclaim(lc_pouch *pouch, uint64_t bytes,
+                                      lc_error *error) {
+  if (!pouch->storage.ops)
+    return LC_OK;
+  if (!pouch->storage.ops->metadata || !pouch->storage.ops->metadata->reclaim)
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                        "typed metadata cannot reclaim completion space", NULL,
+                        NULL, "pouch");
+  return pouch->storage.ops->metadata->reclaim(pouch->storage.context, bytes,
+                                               error);
 }
 
 static int lc_pouch_txn_apply_state_participant_locked(void *context,
@@ -12186,6 +12043,15 @@ static int lc_pouch_txn_apply_state_participant_locked(void *context,
              ctx->txn_id) != 0) {
     goto cleanup;
   }
+  if (rc == LC_OK && ctx->retention_cleanup &&
+      strcmp(ctx->state, "commit") == 0) {
+    /* Probe enough space for the parent decision and both tombstones before
+     * applying them. Completed prepare/decision revisions can now be reclaimed.
+     * The actual atomic batch still performs authoritative complete admission.
+     */
+    rc = lc_pouch_retention_reclaim(
+        ctx->pouch, 3 * ((uint64_t)strlen(ctx->key) + 4096), error);
+  }
   if (rc == LC_OK && strcmp(ctx->state, "commit") == 0) {
     rc = lc_pouch_state_commit_staged_locked(ctx->pouch, ctx->ns, ctx->key,
                                              ctx->txn_id, &write_result, 1,
@@ -12201,7 +12067,11 @@ static int lc_pouch_txn_apply_state_participant_locked(void *context,
   if (rc == LC_OK && ctx->retention_cleanup)
     rc =
         lc_pouch_retention_note_phase(LC_POUCH_RETENTION_PARENT_APPLIED, error);
-  if (rc == LC_OK) {
+  if (rc == LC_OK && ctx->retention_cleanup) {
+    if (strcmp(ctx->state, "commit") == 0)
+      rc = lc_pouch_retention_delete_attachments_locked(ctx->pouch, ctx->ns,
+                                                        ctx->key, error);
+  } else if (rc == LC_OK) {
     rc = lc_pouch_txn_apply_attachment_participant(
         ctx->pouch, ctx->ns, ctx->key, ctx->txn_id, ctx->state, error);
   }
@@ -12241,7 +12111,7 @@ static int lc_pouch_txn_apply_state_participant(
   context.state = state;
   context.commit_at_unix = commit_at_unix;
 
-  rc = lc_pouch_state_with_namespace_lock(
+  rc = lc_pouch_state_with_namespace_durable_batch(
       client->pouch, ns, lc_pouch_txn_apply_state_participant_locked, &context,
       error);
   if (rc == LC_OK) {
@@ -12344,6 +12214,42 @@ static int lc_pouch_xa_completed_read(lc_client_handle *client,
   lc_pouch_state_read_result_cleanup(&client->allocator, &result);
   return rc;
 }
+static int lc_pouch_xa_sync_participants(lc_client_handle *client,
+                                         const lc_txn_participant *participants,
+                                         size_t count, lc_error *error) {
+  char local[LC_POUCH_BACKEND_HASH_HEX_BYTES + 1U];
+  size_t i, j;
+  int rc = lc_pouch_backend_hash(client->pouch, local, error);
+  for (i = 0U; rc == LC_OK && i < count; ++i) {
+    const char *backend, *ns = participants[i].ns;
+    size_t length;
+    lc_pouch_txn_trim_bounds(participants[i].backend_hash, &backend, &length);
+    if (length != 0U &&
+        (length != strlen(local) || strncmp(backend, local, length) != 0))
+      continue;
+    if (!lc_pouch_xa_participant(&participants[i]))
+      rc = lc_pouch_client_public_namespace(client, ns, &ns, error);
+    for (j = 0U; rc == LC_OK && j < i; ++j) {
+      const char *prior = participants[j].ns;
+      const char *prior_backend;
+      size_t prior_length;
+      lc_pouch_txn_trim_bounds(participants[j].backend_hash, &prior_backend,
+                               &prior_length);
+      if (prior_length != 0U &&
+          (prior_length != strlen(local) ||
+           strncmp(prior_backend, local, prior_length) != 0))
+        continue;
+      if (!lc_pouch_xa_participant(&participants[j]))
+        rc = lc_pouch_client_public_namespace(client, prior, &prior, error);
+      if (rc == LC_OK && strcmp(ns, prior) == 0)
+        break;
+    }
+    if (rc == LC_OK && j == i)
+      rc = lc_pouch_state_sync_namespace(client->pouch, ns, error);
+  }
+  return rc;
+}
+
 static int lc_pouch_xa_completed_write(lc_client_handle *client,
                                        const char *txn_id, lc_error *error) {
   char key[sizeof("completed/") + LC_XID_STRING_SIZE];
@@ -12381,6 +12287,9 @@ static int lc_pouch_xa_completed_write(lc_client_handle *client,
     lc_source_close(source);
   lc_pouch_txn_buffer_cleanup(&buffer);
   lc_pouch_state_write_result_cleanup(&client->allocator, &result);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_XA_NAMESPACE,
+                                       error);
   return rc;
 }
 
@@ -12485,25 +12394,11 @@ static int lc_pouch_txn_apply_participants(lc_client_handle *client,
           client, req, local_backend_hash, requires_backend_hash, i);
       return rc;
     }
-    if (lc_pouch_queue_is_message_lease_key(req->participants[i].key)) {
-      rc = lc_pouch_txn_apply_queue_message_participant(
-          client, ns, req->participants[i].key, req->txn_id, state, error);
-      if (rc != LC_OK) {
-        if (tolerate_queue_lease_mismatch &&
-            lc_pouch_txn_is_queue_lease_mismatch(error)) {
-          lc_error_cleanup(error);
-          lc_error_init(error);
-          continue;
-        }
-        lc_pouch_txn_cancel_applied_operation_guards(
-            client, req, local_backend_hash, requires_backend_hash, i + 1U);
-        return rc;
-      }
-      continue;
-    }
-    if (lc_pouch_queue_is_state_lease_key(req->participants[i].key)) {
-      rc = lc_pouch_txn_apply_queue_state_participant(
-          client, ns, req->participants[i].key, req->txn_id, state, error);
+    if (lc_pouch_queue_is_message_lease_key(req->participants[i].key) ||
+        lc_pouch_queue_is_state_lease_key(req->participants[i].key)) {
+      rc = lc_pouch_txn_apply_queue_participant(
+          client, ns, req->participants[i].key, req->txn_id, state,
+          lc_pouch_queue_is_state_lease_key(req->participants[i].key), error);
       if (rc != LC_OK) {
         if (tolerate_queue_lease_mismatch &&
             lc_pouch_txn_is_queue_lease_mismatch(error)) {
@@ -12574,6 +12469,12 @@ static int lc_pouch_txn_apply_participants(lc_client_handle *client,
     if (strcmp(state, "commit") == 0)
       lc_outbox_pouch_notify(&client->pub, ns, req->participants[i].key);
   }
+  if (req->tc_term != 0U || lc_pouch_xa_has_participants(req)) {
+    rc = lc_pouch_xa_sync_participants(client, req->participants,
+                                       req->participant_count, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   return req->tc_term != 0U
              ? lc_pouch_xa_completed_write(client, req->txn_id, error)
              : LC_OK;
@@ -12640,6 +12541,51 @@ static int lc_pouch_native_retirement_sync(void *context, lc_error *error) {
       retirement->pouch, retirement->ns, error);
 }
 
+static int lc_pouch_txn_before_replay(lc_error *error) {
+#ifdef LOCKDC_TEST_BUILD
+  if (lc_pouch_test_before_txn_replay_hook != NULL)
+    return lc_pouch_test_before_txn_replay_hook(
+        lc_pouch_test_before_txn_replay_context, error);
+#else
+  (void)error;
+#endif
+  return LC_OK;
+}
+
+static void lc_pouch_txn_decision_request(lc_txn_decision_req *request,
+                                          const char *txn_id,
+                                          const lc_pouch_txn_record *record) {
+  lc_txn_decision_req_init(request);
+  request->txn_id = txn_id;
+  request->participants = record->participants;
+  request->participant_count = record->participant_count;
+  request->expires_at_unix = record->expires_at_unix;
+  request->tc_term = record->tc_term;
+  request->target_backend_hash = record->target_backend_hash;
+}
+
+/* Xid authority still protects the outcome just selected by the vote. */
+static int lc_pouch_apply_native_completion(lc_client_handle *client,
+                                            const char *txn_id,
+                                            const lc_pouch_txn_record *record,
+                                            lc_error *error) {
+  lc_txn_decision_req request;
+  int rc;
+  if (!lc_xid_is_valid(txn_id))
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch txn_id must be a valid xid", NULL, NULL, NULL);
+  rc = lc_pouch_txn_before_replay(error);
+  if (rc != LC_OK)
+    return rc;
+  lc_pouch_txn_decision_request(&request, txn_id, record);
+  rc = lc_pouch_txn_validate_target_backend(client->pouch,
+                                            request.target_backend_hash, error);
+  return rc == LC_OK
+             ? lc_pouch_txn_apply_participants(client, &request, record->state,
+                                               1, record->commit_at_unix, error)
+             : rc;
+}
+
 /* The caller holds xid authority and has just applied an automatically chosen
  * single-key decision. Explicit/native XA outcomes remain replayable. A
  * NoSync decision must not disappear durably ahead of its applied participant.
@@ -12653,7 +12599,12 @@ static int lc_pouch_retire_native_completion(lc_client_handle *client,
   int rc = lc_pouch_xa_managed(client, txn_id, &managed, error);
   if (rc != LC_OK || managed)
     return rc;
-  if (!client->pouch->durable_sync) {
+  if (!client->pouch->durable_sync && client->pouch->storage.ops) {
+    /* Participant publication already finished. The single-file barrier
+     * covers its published prefix without capturing namespace file handles. */
+    rc = client->pouch->storage.ops->flush(client->pouch->storage.context,
+                                           error);
+  } else if (!client->pouch->durable_sync) {
     retirement.pouch = client->pouch;
     retirement.ns = ns;
     rc = lc_pouch_state_durable_scope_begin(client->pouch, &scope, error);
@@ -12827,6 +12778,7 @@ static void lc_pouch_acquire_context_cleanup(lc_pouch_acquire_context *ctx) {
   ctx->has_query_hidden = 0;
   ctx->query_hidden = 0;
   ctx->metadata_prepared = 0;
+  ctx->retention_pending = 0;
   ctx->acquired = 0;
   ctx->lease_id[0] = '\0';
 }
@@ -12913,7 +12865,8 @@ static int lc_pouch_acquire_prepare_metadata(
   *apply = 1;
   if (!state_view->has_body || state_view->retention > 0) {
     rc = lc_pouch_retention_check_reservation(ctx->client->pouch, ctx->ns,
-                                              ctx->req->key, error);
+                                              ctx->req->key,
+                                              &ctx->retention_pending, error);
     if (rc != LC_OK)
       return rc;
   }
@@ -13009,8 +12962,9 @@ static int lc_pouch_acquire_locked(void *context, lc_error *error) {
   return rc;
 }
 
-int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
-                                   lc_lease **out, lc_error *error) {
+static int lc_pouch_client_acquire(lc_client *self, const lc_acquire_req *req,
+                                   int discover_leader, lc_lease **out,
+                                   lc_error *error) {
   lc_client_handle *client;
   lc_pouch_acquire_context acquire_context;
   lc_acquire_req effective_request;
@@ -13086,6 +13040,7 @@ int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
     }
   }
   for (;;) {
+    int wait_retention, clock_rc;
     lc_pouch_acquire_context_cleanup(&acquire_context);
     if (txn_explicit) {
       rc = lc_pouch_txn_guard_acquire(client->pouch, effective_request.txn_id,
@@ -13104,7 +13059,11 @@ int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
       (void)lc_pouch_rollback_acquire_claim(&acquire_context, &rollback_error);
       lc_error_cleanup(&rollback_error);
     }
-    if (rc != LC_OK || acquire_context.acquired) {
+    wait_retention = rc == LC_ERR_PENDING &&
+                     acquire_context.retention_pending &&
+                     req->block_seconds > 0L &&
+                     client->pouch->storage.coordinated_namespaces;
+    if ((rc != LC_OK && !wait_retention) || acquire_context.acquired) {
       break;
     }
     lc_pouch_txn_guard_release(&txn_guard);
@@ -13113,15 +13072,19 @@ int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
                         NULL, NULL, NULL);
       break;
     }
-    rc = lc_pouch_now_unix(&now_seconds, error);
-    if (rc != LC_OK) {
+    clock_rc = lc_pouch_now_unix(&now_seconds, error);
+    if (clock_rc != LC_OK) {
+      rc = clock_rc;
       break;
     }
     if (now_seconds >= block_deadline_unix) {
-      rc = lc_error_set(error, LC_ERR_INVALID, 0L, "pouch lease already held",
-                        NULL, NULL, NULL);
+      if (!wait_retention)
+        rc = lc_error_set(error, LC_ERR_INVALID, 0L, "pouch lease already held",
+                          NULL, NULL, NULL);
       break;
     }
+    if (wait_retention)
+      lc_error_cleanup(error);
     lc_pouch_acquire_poll_delay();
   }
   if (rc != LC_OK) {
@@ -13150,7 +13113,7 @@ int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
   if (txn_explicit) {
     rc = lc_pouch_prepare_implicit_transaction(
         self, client, effective_request.txn_id, ns, effective_request.key,
-        acquire_context.lease_expires_at_unix, error);
+        acquire_context.lease_expires_at_unix, discover_leader, error);
     if (rc != LC_OK) {
       int rollback_rc;
 
@@ -13200,6 +13163,21 @@ int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
   lc_pouch_patch_lease_methods(lease);
   *out = lease;
   return LC_OK;
+}
+
+int lc_pouch_client_acquire_method(lc_client *self, const lc_acquire_req *req,
+                                   lc_lease **out, lc_error *error) {
+  return lc_pouch_client_acquire(self, req, 1, out, error);
+}
+
+/* The outbox generates this XID for a transaction before acquiring any
+ * participant. Its leases enroll directly in the transaction record under
+ * the XID guard. No implicit leader can own that generated identity. */
+int lc_pouch_client_acquire_generated_transaction(lc_client *self,
+                                                  const lc_acquire_req *req,
+                                                  lc_lease **out,
+                                                  lc_error *error) {
+  return lc_pouch_client_acquire(self, req, 0, out, error);
 }
 
 int lc_pouch_client_acquire_for_update_method(
@@ -14166,8 +14144,8 @@ int lc_pouch_client_keepalive_method(lc_client *self,
     }
   }
   if (rc == LC_OK && staged_key != NULL) {
-    rc = lc_pouch_state_read(client->pouch, ns, staged_key, &staged_state,
-                             error);
+    rc = lc_pouch_state_read_metadata(client->pouch, ns, staged_key,
+                                      &staged_state, error);
   }
   if (rc == LC_OK && staged_state.found) {
     if (lc_pouch_state_result_is_delete_marker(&staged_state)) {
@@ -14177,7 +14155,7 @@ int lc_pouch_client_keepalive_method(lc_client *self,
       lc_free_local(state_etag);
       state_etag = NULL;
       out->version = 0L;
-    } else {
+    } else if (staged_state.has_body) {
       rc = lc_pouch_generation_to_version(staged_state.version, &out->version,
                                           error);
       if (rc == LC_OK && staged_state.etag != NULL) {
@@ -14333,6 +14311,7 @@ int lc_pouch_client_release_method(lc_client *self, const lc_release_op *req,
   lc_pouch_txn_guard txn_guard;
   lc_txn_replay_req replay_request;
   lc_txn_replay_res replay_result;
+  lc_pouch_native_completion completion = {0};
   const char *ns = NULL;
   lc_pouch_unix_seconds now_seconds;
   int txn_expired;
@@ -14340,7 +14319,6 @@ int lc_pouch_client_release_method(lc_client *self, const lc_release_op *req,
   int lease_matches;
   int decision_ready;
   int implicit;
-  int native_completion;
   int rc;
 
   if (self == NULL || req == NULL || out == NULL) {
@@ -14368,7 +14346,7 @@ int lc_pouch_client_release_method(lc_client *self, const lc_release_op *req,
   txn_record_exists = 0;
   lease_matches = 0;
   decision_ready = 0;
-  implicit = native_completion = 0;
+  implicit = 0;
   rc = lc_pouch_client_public_namespace(client, req->lease.ns, &ns, error);
   if (rc != LC_OK) {
     return rc;
@@ -14400,15 +14378,20 @@ int lc_pouch_client_release_method(lc_client *self, const lc_release_op *req,
       rc = lc_pouch_txn_record_vote(
           client, req->lease.txn_id, ns, req->lease.key,
           req->rollback || txn_expired, 0, &decision_ready,
-          implicit ? &native_completion : NULL, error);
+          implicit ? &completion : NULL, error);
     }
     if (rc == LC_OK && txn_record_exists && decision_ready) {
-      replay_request.txn_id = req->lease.txn_id;
-      rc = lc_pouch_client_txn_replay_impl(self, &replay_request,
-                                           &replay_result, error);
-      lc_txn_replay_res_cleanup(&replay_result);
+      if (completion.record.state) {
+        rc = lc_pouch_apply_native_completion(client, req->lease.txn_id,
+                                              &completion.record, error);
+      } else {
+        replay_request.txn_id = req->lease.txn_id;
+        rc = lc_pouch_client_txn_replay_impl(self, &replay_request,
+                                             &replay_result, error);
+        lc_txn_replay_res_cleanup(&replay_result);
+      }
     }
-    if (rc == LC_OK && native_completion)
+    if (rc == LC_OK && completion.retire)
       rc = lc_pouch_retire_native_completion(client, req->lease.txn_id, ns,
                                              error);
     if (rc == LC_OK && !txn_record_exists) {
@@ -14416,6 +14399,7 @@ int lc_pouch_client_release_method(lc_client *self, const lc_release_op *req,
           client, &req->lease, ns, req->lease.key, req->lease.txn_id,
           req->rollback ? "rollback" : "commit", 0, error);
     }
+    lc_pouch_txn_record_cleanup(&completion.record);
     lc_pouch_txn_guard_release(&txn_guard);
     if (rc != LC_OK) {
       return rc;
@@ -15233,8 +15217,78 @@ int lc_pouch_client_queue_stats_method(lc_client *self,
   return rc;
 }
 
-int lc_pouch_client_queue_ack_method(lc_client *self, const lc_ack_op *req,
-                                     lc_ack_res *out, lc_error *error) {
+static int lc_pouch_queue_scoped(lc_client_handle *client, const char *txn_id) {
+  lc_pouch *pouch = client->pouch;
+  return pouch->storage.coordinated_namespaces ||
+         (pouch->storage.ops && pouch->durable_sync &&
+          !lc_pouch_txn_id_present(txn_id));
+}
+
+/* A terminal decision and a new transactional queue change must share the
+ * same XID authority. The namespace scope then covers validation, publication
+ * and cleanup of every record touched by a delivery or its completion. */
+static int lc_pouch_queue_shared_scope(lc_client_handle *client, const char *ns,
+                                       const char *txn_id,
+                                       lc_pouch_state_precondition_fn operation,
+                                       void *context, lc_error *error) {
+  lc_pouch_txn_guard guard = {0};
+  lc_pouch_txn_record record = {0};
+  int transactional = lc_pouch_txn_id_present(txn_id);
+  int rc = LC_OK;
+  guard.fd = -1;
+  if (transactional) {
+    rc = lc_pouch_client_validate_optional_txn_id(txn_id, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_txn_guard_lock(client->pouch, txn_id, 0, &guard, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_xa_read_txn(client->pouch, txn_id, &record, error);
+    if (rc == LC_OK && record.state && strcmp(record.state, "prepare") != 0)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch queue transaction already decided", NULL, NULL,
+                        "pouch");
+    lc_pouch_txn_record_cleanup(&record);
+  }
+  if (rc == LC_OK) {
+    /* A standalone delivery or completion keeps namespace authority through
+     * its one durable prefix. Transaction participants retain their own
+     * decision and completion barriers. */
+    rc = transactional ? lc_pouch_state_with_namespace_lock(
+                             client->pouch, ns, operation, context, error)
+                       : lc_pouch_state_with_namespace_durable_batch(
+                             client->pouch, ns, operation, context, error);
+  }
+  lc_pouch_txn_guard_release(&guard);
+  return rc;
+}
+
+typedef struct lc_pouch_queue_operation {
+  lc_client *self;
+  const void *request;
+  void *result;
+} lc_pouch_queue_operation;
+
+static int lc_pouch_queue_complete(lc_client *self,
+                                   const lc_message_ref *message,
+                                   const void *request, void *result,
+                                   lc_pouch_state_precondition_fn operation,
+                                   lc_error *error) {
+  lc_pouch_queue_operation context;
+  lc_client_handle *client = (lc_client_handle *)self;
+  context.self = self;
+  context.request = request;
+  context.result = result;
+  if (client && result && message && message->ns && message->ns[0] &&
+      lc_pouch_queue_scoped(client, message->txn_id))
+    return lc_pouch_queue_shared_scope(client, message->ns, message->txn_id,
+                                       operation, &context, error);
+  return operation(&context, error);
+}
+
+static int lc_pouch_queue_ack(void *context, lc_error *error) {
+  lc_pouch_queue_operation *op = context;
+  lc_client *self = op->self;
+  const lc_ack_op *req = op->request;
+  lc_ack_res *out = op->result;
   lc_client_handle *client;
   lc_pouch_queue_record record;
   int rc;
@@ -15297,8 +15351,23 @@ int lc_pouch_client_queue_ack_method(lc_client *self, const lc_ack_op *req,
   return rc;
 }
 
-int lc_pouch_client_queue_nack_method(lc_client *self, const lc_nack_op *req,
-                                      lc_nack_res *out, lc_error *error) {
+int lc_pouch_client_queue_ack_method(lc_client *self, const lc_ack_op *req,
+                                     lc_ack_res *out, lc_error *error) {
+  int rc;
+  if (out)
+    memset(out, 0, sizeof(*out));
+  rc = lc_pouch_queue_complete(self, req ? &req->message : NULL, req, out,
+                               lc_pouch_queue_ack, error);
+  if (rc != LC_OK)
+    lc_ack_res_cleanup(out);
+  return rc;
+}
+
+static int lc_pouch_queue_nack(void *context, lc_error *error) {
+  lc_pouch_queue_operation *op = context;
+  lc_client *self = op->self;
+  const lc_nack_op *req = op->request;
+  lc_nack_res *out = op->result;
   lc_client_handle *client;
   lc_pouch_queue_record record;
   lc_pouch_unix_seconds now;
@@ -15398,9 +15467,23 @@ int lc_pouch_client_queue_nack_method(lc_client *self, const lc_nack_op *req,
   return rc;
 }
 
-int lc_pouch_client_queue_extend_method(lc_client *self,
-                                        const lc_extend_op *req,
-                                        lc_extend_res *out, lc_error *error) {
+int lc_pouch_client_queue_nack_method(lc_client *self, const lc_nack_op *req,
+                                      lc_nack_res *out, lc_error *error) {
+  int rc;
+  if (out)
+    memset(out, 0, sizeof(*out));
+  rc = lc_pouch_queue_complete(self, req ? &req->message : NULL, req, out,
+                               lc_pouch_queue_nack, error);
+  if (rc != LC_OK)
+    lc_nack_res_cleanup(out);
+  return rc;
+}
+
+static int lc_pouch_queue_extend(void *context, lc_error *error) {
+  lc_pouch_queue_operation *op = context;
+  lc_client *self = op->self;
+  const lc_extend_op *req = op->request;
+  lc_extend_res *out = op->result;
   lc_client_handle *client;
   lc_pouch_queue_record record;
   lc_pouch_unix_seconds now;
@@ -15463,6 +15546,19 @@ int lc_pouch_client_queue_extend_method(lc_client *self,
   if (rc != LC_OK) {
     lc_extend_res_cleanup(out);
   }
+  return rc;
+}
+
+int lc_pouch_client_queue_extend_method(lc_client *self,
+                                        const lc_extend_op *req,
+                                        lc_extend_res *out, lc_error *error) {
+  int rc;
+  if (out)
+    memset(out, 0, sizeof(*out));
+  rc = lc_pouch_queue_complete(self, req ? &req->message : NULL, req, out,
+                               lc_pouch_queue_extend, error);
+  if (rc != LC_OK)
+    lc_extend_res_cleanup(out);
   return rc;
 }
 
@@ -15641,9 +15737,6 @@ static int lc_pouch_client_enqueue_locked(lc_client_handle *client,
                       NULL, "pouch");
   }
   if (rc == LC_OK) {
-    lc_pouch_queue_touch_notification(client, ns, req->queue);
-  }
-  if (rc == LC_OK) {
     out->ns = lc_strdup_local(ns);
     out->queue = lc_strdup_local(req->queue);
     out->message_id = lc_strdup_local(record.message_id);
@@ -15736,9 +15829,17 @@ static int lc_pouch_client_enqueue_method_impl(lc_client *self,
   context.req = req;
   context.src = src;
   context.out = out;
-  return lc_pouch_state_with_namespace_lock(
+  memset(out, 0, sizeof(*out));
+  /* The payload precedes its delivery record in the canonical namespace
+   * prefix. Complete both under the same container durability barrier. */
+  rc = lc_pouch_state_with_namespace_durable_batch(
       client->pouch, ns, lc_pouch_client_enqueue_locked_callback, &context,
       error);
+  if (rc == LC_OK)
+    lc_pouch_queue_touch_notification(client, ns, req->queue);
+  else
+    lc_enqueue_res_cleanup(out);
+  return rc;
 }
 
 static int lc_pouch_queue_rollback_published_delivery(
@@ -15928,7 +16029,7 @@ static int lc_pouch_client_dequeue_once(lc_client_handle *client,
       lc_free_with_allocator(NULL, message_lease_key);
       break;
     }
-    rc = lc_pouch_queue_write_record(client, record, error);
+    rc = lc_pouch_queue_write_record(client, record, 1, error);
     if (rc != LC_OK) {
       rc = lc_pouch_queue_rollback_delivery_after_failure(
           client, &rollback_message, record->version != record_version_before,
@@ -15962,9 +16063,40 @@ static int lc_pouch_client_dequeue_once(lc_client_handle *client,
   return rc;
 }
 
-int lc_pouch_client_dequeue_method(lc_client *self, const lc_dequeue_req *req,
-                                   lc_message **out, lc_error *error) {
+static int lc_pouch_queue_attach_state(lc_client_handle *,
+                                       const lc_dequeue_req *, lc_message *,
+                                       lc_message **, lc_error *);
+
+typedef struct lc_pouch_queue_delivery {
   lc_client_handle *client;
+  const char *ns;
+  const lc_dequeue_req *request;
+  long visibility_timeout;
+  lc_message **out;
+  int with_state;
+} lc_pouch_queue_delivery;
+
+static int lc_pouch_queue_deliver(void *context, lc_error *error) {
+  lc_pouch_queue_delivery *delivery = context;
+  lc_message *message = NULL;
+  int rc = lc_pouch_client_dequeue_once(
+      delivery->client, delivery->ns, delivery->request,
+      delivery->visibility_timeout, &message, error);
+  if (rc == LC_OK && message) {
+    if (delivery->with_state)
+      rc = lc_pouch_queue_attach_state(delivery->client, delivery->request,
+                                       message, delivery->out, error);
+    else
+      *delivery->out = message;
+  }
+  return rc;
+}
+
+static int lc_pouch_client_dequeue(lc_client *self, const lc_dequeue_req *req,
+                                   int with_state, lc_message **out,
+                                   lc_error *error) {
+  lc_client_handle *client;
+  lc_pouch_queue_delivery delivery;
   const char *ns = NULL;
   struct timespec deadline;
   long visibility_timeout;
@@ -15998,16 +16130,39 @@ int lc_pouch_client_dequeue_method(lc_client *self, const lc_dequeue_req *req,
   visibility_timeout = req->visibility_timeout_seconds > 0L
                            ? req->visibility_timeout_seconds
                            : 30L;
+  delivery.client = client;
+  delivery.ns = ns;
+  delivery.request = req;
+  delivery.visibility_timeout = visibility_timeout;
+  delivery.out = out;
+  delivery.with_state = with_state;
   do {
-    rc = lc_pouch_client_dequeue_once(client, ns, req, visibility_timeout, out,
-                                      error);
-    if (rc != LC_OK || *out != NULL || !has_deadline ||
+    if (lc_pouch_queue_scoped(client, req->txn_id))
+      rc = lc_pouch_queue_shared_scope(
+          client, ns, req->txn_id, lc_pouch_queue_deliver, &delivery, error);
+    else
+      rc = lc_pouch_queue_deliver(&delivery, error);
+    if (rc != LC_OK && *out != NULL) {
+      lc_message_close(*out);
+      *out = NULL;
+      break;
+    }
+    if ((rc != LC_OK && !(rc == LC_ERR_PENDING &&
+                          client->pouch->storage.coordinated_namespaces)) ||
+        *out != NULL || !has_deadline ||
         lc_pouch_queue_wait_deadline_reached(&deadline)) {
       break;
     }
+    if (rc == LC_ERR_PENDING)
+      lc_error_cleanup(error);
     lc_pouch_queue_dequeue_poll_delay();
   } while (1);
   return rc;
+}
+
+int lc_pouch_client_dequeue_method(lc_client *self, const lc_dequeue_req *req,
+                                   lc_message **out, lc_error *error) {
+  return lc_pouch_client_dequeue(self, req, 0, out, error);
 }
 
 /* A local dequeue failure must not leave an inaccessible delivery leased. This
@@ -16046,7 +16201,7 @@ static int lc_pouch_queue_rollback_published_delivery(
     record.not_visible_until_unix = 0L;
     record_version_before = record.version;
     rollback_record_write_attempted = 1;
-    rc = lc_pouch_queue_write_record(client, &record, error);
+    rc = lc_pouch_queue_write_record(client, &record, 1, error);
   }
   if (rollback_record_write_attempted && rc != LC_OK &&
       record.version != record_version_before) {
@@ -16066,12 +16221,10 @@ static int lc_pouch_queue_rollback_published_delivery(
   return rc;
 }
 
-int lc_pouch_client_dequeue_with_state_method(lc_client *self,
-                                              const lc_dequeue_req *req,
-                                              lc_message **out,
-                                              lc_error *error) {
-  lc_client_handle *client;
-  lc_message *message;
+static int lc_pouch_queue_attach_state(lc_client_handle *client,
+                                       const lc_dequeue_req *req,
+                                       lc_message *message, lc_message **out,
+                                       lc_error *error) {
   lc_message_handle *handle;
   lc_pouch_state_read_result read_result;
   lc_pouch_state_write_result lease_write_result;
@@ -16085,14 +16238,6 @@ int lc_pouch_client_dequeue_with_state_method(lc_client *self,
   int state_lease_acquired;
   int rc;
 
-  if (self == NULL || req == NULL || out == NULL) {
-    return lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "pouch dequeue_with_state requires self, req, and out",
-                        NULL, NULL, NULL);
-  }
-  *out = NULL;
-  client = (lc_client_handle *)self;
-  message = NULL;
   state_key = NULL;
   state_object_key = NULL;
   state_lease_id[0] = '\0';
@@ -16100,10 +16245,6 @@ int lc_pouch_client_dequeue_with_state_method(lc_client *self,
   memset(&read_result, 0, sizeof(read_result));
   memset(&lease_write_result, 0, sizeof(lease_write_result));
   memset(&lease_record, 0, sizeof(lease_record));
-  rc = lc_pouch_client_dequeue_method(self, req, &message, error);
-  if (rc != LC_OK || message == NULL) {
-    return rc;
-  }
   handle = (lc_message_handle *)message;
   state_key =
       lc_pouch_queue_state_lease_key(handle->queue, handle->message_id, error);
@@ -16237,7 +16378,14 @@ cleanup:
   return rc;
 }
 
-int lc_pouch_client_dequeue_batch_method(lc_client *self,
+int lc_pouch_client_dequeue_with_state_method(lc_client *self,
+                                              const lc_dequeue_req *req,
+                                              lc_message **out,
+                                              lc_error *error) {
+  return lc_pouch_client_dequeue(self, req, 1, out, error);
+}
+
+static int lc_pouch_client_dequeue_batch(lc_client *self,
                                          const lc_dequeue_req *req,
                                          lc_dequeue_batch_res *out,
                                          lc_error *error) {
@@ -16381,7 +16529,7 @@ int lc_pouch_client_dequeue_batch_method(lc_client *self,
         break;
       }
       if (rc == LC_OK) {
-        rc = lc_pouch_queue_write_record(client, record, error);
+        rc = lc_pouch_queue_write_record(client, record, 1, error);
       }
       if (rc != LC_OK) {
         rc = lc_pouch_queue_rollback_delivery_after_failure(
@@ -16518,6 +16666,56 @@ int lc_pouch_client_dequeue_batch_method(lc_client *self,
   return rc;
 }
 
+static int lc_pouch_queue_deliver_batch(void *context, lc_error *error) {
+  lc_pouch_queue_operation *delivery = context;
+  return lc_pouch_client_dequeue_batch(delivery->self, delivery->request,
+                                       delivery->result, error);
+}
+
+int lc_pouch_client_dequeue_batch_method(lc_client *self,
+                                         const lc_dequeue_req *req,
+                                         lc_dequeue_batch_res *out,
+                                         lc_error *error) {
+  lc_client_handle *client = (lc_client_handle *)self;
+  lc_dequeue_req attempt;
+  lc_pouch_queue_operation delivery;
+  const char *ns = NULL;
+  struct timespec deadline;
+  int has_deadline, rc;
+  if (!client || !req || !out || !lc_pouch_queue_scoped(client, req->txn_id))
+    return lc_pouch_client_dequeue_batch(self, req, out, error);
+  memset(out, 0, sizeof(*out));
+  rc = lc_pouch_client_public_namespace(client, req->ns, &ns, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_queue_wait_deadline(req->wait_seconds, &deadline,
+                                      &has_deadline, error);
+  if (rc != LC_OK)
+    return rc;
+  /* A shared batch waits for a deliverable page, then drains that page
+   * under one scope. No wait or consumer callback owns the namespace. */
+  attempt = *req;
+  attempt.wait_seconds = 0;
+  delivery.self = self;
+  delivery.request = &attempt;
+  delivery.result = out;
+  do {
+    rc = lc_pouch_queue_shared_scope(client, ns, req->txn_id,
+                                     lc_pouch_queue_deliver_batch, &delivery,
+                                     error);
+    if (rc != LC_OK && out->count) {
+      lc_dequeue_batch_cleanup(out);
+      break;
+    }
+    if ((rc != LC_OK && rc != LC_ERR_PENDING) || out->count || !has_deadline ||
+        lc_pouch_queue_wait_deadline_reached(&deadline))
+      break;
+    if (rc == LC_ERR_PENDING)
+      lc_error_cleanup(error);
+    lc_pouch_queue_dequeue_poll_delay();
+  } while (1);
+  return rc;
+}
+
 static int lc_pouch_client_subscribe_common(lc_client *self,
                                             const lc_dequeue_req *req,
                                             const lc_consumer *consumer,
@@ -16551,15 +16749,24 @@ static int lc_pouch_client_subscribe_common(lc_client *self,
     lc_message_handle *handle;
     lc_nack_req nack_req;
     lc_error nack_error;
+    lc_error detail = {0};
+    lc_error *pull_error = error ? error : &detail;
     int terminal;
     int handler_rc;
 
     message = NULL;
     terminal = 0;
-    rc = with_state
-             ? lc_pouch_client_dequeue_with_state_method(self, &page_req,
-                                                         &message, error)
-             : lc_pouch_client_dequeue_method(self, &page_req, &message, error);
+    for (;;) {
+      rc = with_state
+               ? self->dequeue_with_state(self, &page_req, &message, pull_error)
+               : self->dequeue(self, &page_req, &message, pull_error);
+      if (rc == LC_OK || !((lc_client_handle *)self)->pouch_follow ||
+          !pull_error->server_code ||
+          strcmp(pull_error->server_code, "pouch_root_replaced") != 0)
+        break;
+      lc_error_cleanup(pull_error);
+    }
+    lc_error_cleanup(&detail);
     if (rc != LC_OK || message == NULL) {
       break;
     }
@@ -16636,12 +16843,12 @@ int lc_pouch_client_subscribe_with_state_method(lc_client *self,
 }
 
 static void lc_pouch_queue_watch_poll_delay(lc_client_handle *client,
-                                            const lc_watch_queue_req *req) {
+                                            const char *ns, const char *queue,
+                                            uint32_t observed) {
   struct timespec delay;
 
-  if (client != NULL && client->pouch != NULL && req != NULL &&
-      lc_pouch_queue_watch_wait(client->pouch, req->ns, req->queue, 100U) >=
-          0) {
+  if (lc_pouch_queue_watch_wait(client->pouch, ns, queue, observed, 100U) >=
+      0) {
     return;
   }
 
@@ -16713,9 +16920,25 @@ static int lc_pouch_client_watch_queue_method_impl(
   rc = LC_OK;
   while (rc == LC_OK) {
     int changed;
+    int closing;
+    lc_client_handle *client = (lc_client_handle *)self;
+    uint32_t observed;
 
+    pthread_mutex_lock(&client->lifecycle_mutex);
+    closing = client->close_requested;
+    pthread_mutex_unlock(&client->lifecycle_mutex);
+    if (closing)
+      break;
+    observed = lc_pouch_queue_watch_observe(client->pouch);
     memset(&stats, 0, sizeof(stats));
     rc = lc_pouch_client_queue_stats_method(self, &stats_req, &stats, error);
+    if (rc == LC_ERR_PENDING &&
+        ((lc_client_handle *)self)->pouch->storage.coordinated_namespaces) {
+      lc_error_cleanup(error);
+      lc_pouch_queue_dequeue_poll_delay();
+      rc = LC_OK;
+      continue;
+    }
     if (rc != LC_OK) {
       break;
     }
@@ -16742,10 +16965,10 @@ static int lc_pouch_client_watch_queue_method_impl(
       last_available = stats.available;
       have_signature = 1;
     }
-    lc_queue_stats_res_cleanup(&stats);
     if (rc == LC_OK) {
-      lc_pouch_queue_watch_poll_delay((lc_client_handle *)self, req);
+      lc_pouch_queue_watch_poll_delay(client, stats.ns, req->queue, observed);
     }
+    lc_queue_stats_res_cleanup(&stats);
   }
   lc_free_local(last_head_message_id);
   return rc;
@@ -16926,11 +17149,10 @@ int lc_pouch_client_query_method(lc_client *self, const lc_query_req *req,
   return rc;
 }
 
-static int
-lc_pouch_client_query_keys_method_impl(lc_client *self, const lc_query_req *req,
-                                       const lc_query_key_handler *handler,
-                                       void *context, lc_query_res *out,
-                                       lc_error *error) {
+static int lc_pouch_client_query_keys_method_impl(
+    lc_client *self, const lc_query_req *req,
+    const lc_query_key_handler *handler, void *context, lc_query_res *out,
+    const char *canonical_prefix, lc_error *error) {
   lc_client_handle *client;
   lc_pouch_query_scan_context scan;
   lql *runtime;
@@ -16976,8 +17198,11 @@ lc_pouch_client_query_keys_method_impl(lc_client *self, const lc_query_req *req,
     return rc;
   }
   owned_engine = NULL;
-  rc = lc_pouch_client_query_engine(client, ns, req->engine, &effective_engine,
-                                    &owned_engine, error);
+  if (canonical_prefix)
+    effective_engine = "scan";
+  else
+    rc = lc_pouch_client_query_engine(client, ns, req->engine,
+                                      &effective_engine, &owned_engine, error);
   if (rc != LC_OK) {
     return rc;
   }
@@ -17008,6 +17233,7 @@ lc_pouch_client_query_keys_method_impl(lc_client *self, const lc_query_req *req,
   scan.limit = lc_pouch_query_effective_limit(req->limit);
   scan.handler = handler;
   scan.handler_context = context;
+  scan.key_prefix = canonical_prefix;
   scan.track_index_seq = use_index_summary || use_index_predicate;
   rc = lc_pouch_query_parse_cursor(req->cursor, &scan.start_after_key, error);
   if (rc != LC_OK) {
@@ -17134,25 +17360,44 @@ lc_pouch_client_query_keys_method_impl(lc_client *self, const lc_query_req *req,
   return rc;
 }
 
-int lc_pouch_client_query_keys_method(lc_client *self, const lc_query_req *req,
+static int lc_pouch_client_query_keys(lc_client *self, const lc_query_req *req,
                                       const lc_query_key_handler *handler,
                                       void *context, lc_query_res *out,
+                                      const char *canonical_prefix,
                                       lc_error *error) {
   lc_client_handle *client;
   int rc;
 
   if (self == NULL || req == NULL || handler == NULL || out == NULL) {
     return lc_pouch_client_query_keys_method_impl(self, req, handler, context,
-                                                  out, error);
+                                                  out, canonical_prefix, error);
   }
   /* Key handlers can close Pouch clients. Pin the concrete owner before any
    * scan can invoke one and release it after all scan state has unwound. */
   client = (lc_client_handle *)self;
   lc_client_handle_retain(client);
   rc = lc_pouch_client_query_keys_method_impl(self, req, handler, context, out,
-                                              error);
+                                              canonical_prefix, error);
   lc_client_handle_release(client);
   return rc;
+}
+
+int lc_pouch_client_query_keys_method(lc_client *self, const lc_query_req *req,
+                                      const lc_query_key_handler *handler,
+                                      void *context, lc_query_res *out,
+                                      lc_error *error) {
+  return lc_pouch_client_query_keys(self, req, handler, context, out, NULL,
+                                    error);
+}
+
+int lc_pouch_client_query_keys_canonical(lc_client_handle *client,
+                                         const lc_query_req *req,
+                                         const char *prefix,
+                                         const lc_query_key_handler *handler,
+                                         void *context, lc_query_res *out,
+                                         lc_error *error) {
+  return lc_pouch_client_query_keys(&client->pub, req, handler, context, out,
+                                    prefix, error);
 }
 
 int lc_pouch_client_get_namespace_config_method(
@@ -17405,10 +17650,9 @@ lc_pouch_txn_validate_retention(lc_client_handle *client, const char *txn_id,
                                 size_t count, lc_pouch_unix_seconds commit_at,
                                 lc_error *error) {
   size_t i;
-  int rc = LC_OK;
+  int rc = LC_OK, have_local_hash = 0;
   char local_hash[LC_POUCH_BACKEND_HASH_HEX_BYTES + 1U];
 
-  rc = lc_pouch_backend_hash(client->pouch, local_hash, error);
   for (i = 0; rc == LC_OK && i < count; ++i) {
     lc_pouch_state_read_result staged = {0};
     lc_pouch_unix_seconds deadline;
@@ -17419,6 +17663,12 @@ lc_pouch_txn_validate_retention(lc_client_handle *client, const char *txn_id,
 
     lc_pouch_txn_trim_bounds(participants[i].backend_hash, &backend,
                              &backend_length);
+    if (backend_length && !have_local_hash) {
+      rc = lc_pouch_backend_hash(client->pouch, local_hash, error);
+      if (rc != LC_OK)
+        break;
+      have_local_hash = 1;
+    }
     if ((backend_length != 0 &&
          (backend_length != strlen(local_hash) ||
           strncmp(backend, local_hash, backend_length) != 0)) ||
@@ -17559,6 +17809,8 @@ static int lc_pouch_txn_decision_record_locked(void *context, lc_error *error) {
     options.content_type = "application/x-lockdc-pouch-txn";
     options.object_record = 1;
     if (read_result.found) {
+      options.maintenance_completion =
+          ctx->client->pouch->storage.ops && ctx->apply_decision;
       options.has_expected_version = 1;
       options.expected_version = read_result.version;
     }
@@ -17649,6 +17901,18 @@ static int lc_pouch_txn_vote_record_locked(void *context, lc_error *error) {
   write_record = 0;
   requested_vote = ctx->preparing ? 3U : ctx->rollback ? 2U : 1U;
   now = 0L;
+  if (ctx->observed.index_seq) {
+    rc = lc_pouch_state_read_metadata_locked(
+        ctx->client->pouch, LC_POUCH_TXN_NAMESPACE, ctx->record_key,
+        &read_result, error);
+    if (rc == LC_OK &&
+        (!read_result.found || read_result.version != ctx->observed.version ||
+         read_result.index_seq != ctx->observed.index_seq))
+      rc = lc_error_set(error, LC_ERR_PENDING, 0L,
+                        "pouch transaction changed before its release vote",
+                        NULL, NULL, "pouch");
+    goto decoded;
+  }
   rc = lc_pouch_state_read_locked(ctx->client->pouch, LC_POUCH_TXN_NAMESPACE,
                                   ctx->record_key, &read_result, error);
   if (rc == LC_OK && !read_result.found) {
@@ -17657,7 +17921,6 @@ static int lc_pouch_txn_vote_record_locked(void *context, lc_error *error) {
                       NULL, NULL, NULL);
   }
   if (rc == LC_OK) {
-    ctx->response_index = read_result.index_seq;
     rc = lc_sink_to_memory(&sink, error);
   }
   if (rc == LC_OK) {
@@ -17679,6 +17942,7 @@ static int lc_pouch_txn_vote_record_locked(void *context, lc_error *error) {
     record_bytes[length] = '\0';
     rc = lc_pouch_txn_parse_record(record_bytes, length, &ctx->record, error);
   }
+decoded:
   if (rc == LC_OK) {
     rc = lc_pouch_txn_validate_target_backend(
         ctx->client->pouch, ctx->record.target_backend_hash, error);
@@ -17767,9 +18031,6 @@ static int lc_pouch_txn_vote_record_locked(void *context, lc_error *error) {
     rc = lc_pouch_state_write_locked(ctx->client->pouch, LC_POUCH_TXN_NAMESPACE,
                                      ctx->record_key, source, &options,
                                      &ctx->write_result, error);
-    if (rc == LC_OK) {
-      ctx->response_index = ctx->write_result.index_seq;
-    }
   }
   if (source != NULL) {
     lc_source_close(source);
@@ -17787,11 +18048,13 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
                                     const char *txn_id, const char *ns,
                                     const char *participant_key, int rollback,
                                     int preparing, int *decision_ready,
-                                    int *native_completion, lc_error *error) {
+                                    lc_pouch_native_completion *completion,
+                                    lc_error *error) {
   lc_pouch_txn_vote_context context;
   lc_pouch_txn_record preview;
+  lc_pouch_txn_record_ref observed = {0};
   char *record_key;
-  int rc, retire = 0;
+  int rc, retire = 0, xa_durable = 0;
 
   if (decision_ready == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -17799,8 +18062,6 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
                         NULL, NULL);
   }
   *decision_ready = 0;
-  if (native_completion != NULL)
-    *native_completion = 0;
 #ifdef LOCKDC_TEST_BUILD
   if (lc_pouch_test_before_txn_decision_hook != NULL) {
     rc = lc_pouch_test_before_txn_decision_hook(
@@ -17824,7 +18085,8 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
   context.record_key = record_key;
   /* Every caller holds the xid guard. Shared roots have one non-recursive
    * projection mutex: validate/seal .xa authority before entering .txns. */
-  rc = lc_pouch_xa_read_txn(client->pouch, txn_id, &preview, error);
+  rc = lc_pouch_read_txn_record(client->pouch, txn_id, &preview, &observed,
+                                error);
   if (rc == LC_OK && preview.state != NULL &&
       strcmp(preview.state, "prepare") == 0)
     rc = lc_pouch_xa_owner_check(client, txn_id, preview.tc_term, NULL, 0, NULL,
@@ -17851,21 +18113,45 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
             context.commit_at_unix, error);
     }
   }
-  if (rc == LC_OK && native_completion != NULL && !preparing &&
+  if (rc == LC_OK && completion != NULL && !preparing &&
       preview.state != NULL && strcmp(preview.state, "prepare") == 0 &&
       preview.tc_term == 0 && preview.participant_count == 1 &&
       strcmp(preview.participants[0].ns, ns) == 0 &&
       strcmp(preview.participants[0].key, participant_key) == 0)
     retire = 1;
+  if (rc == LC_OK) {
+    xa_durable = lc_pouch_txn_record_has_xa(&preview) || preview.tc_term != 0U;
+    /* The vote append itself can survive a failed acknowledgement. Native
+     * staged values must therefore precede it in the durable prefix. */
+    if (xa_durable)
+      rc = lc_pouch_xa_sync_participants(client, preview.participants,
+                                         preview.participant_count, error);
+  }
+  if (rc == LC_OK && retire && client->pouch->storage.ops &&
+      observed.index_seq) {
+    /* The record was read under xid authority. Confirm its selected identity
+     * under the mutation lock before consuming the decoded body. */
+    context.record = preview;
+    context.observed = observed;
+    memset(&preview, 0, sizeof(preview));
+  }
   lc_pouch_txn_record_cleanup(&preview);
   if (rc == LC_OK)
     rc = lc_pouch_state_with_key_lock(
         client->pouch, LC_POUCH_TXN_NAMESPACE, record_key,
         lc_pouch_txn_vote_record_locked, &context, error);
+  if (rc == LC_OK && xa_durable)
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_TXN_NAMESPACE,
+                                       error);
   if (rc == LC_OK) {
     *decision_ready = context.apply_decision;
-    if (native_completion != NULL)
-      *native_completion = retire && context.apply_decision;
+    if (completion != NULL) {
+      completion->retire = retire && context.apply_decision;
+      if (completion->retire && context.observed.index_seq) {
+        completion->record = context.record;
+        memset(&context.record, 0, sizeof(context.record));
+      }
+    }
   }
   lc_pouch_state_write_result_cleanup(&client->allocator,
                                       &context.write_result);
@@ -17877,8 +18163,10 @@ static int lc_pouch_txn_record_vote(lc_client_handle *client,
 /* Read the same authoritative record used by native implicit-XA releases.
  * No external participant owns a separate commit/rollback journal.
  */
-static int lc_pouch_xa_read_txn(lc_pouch *pouch, const char *txn_id,
-                                lc_pouch_txn_record *record, lc_error *error) {
+static int lc_pouch_read_txn_record(lc_pouch *pouch, const char *txn_id,
+                                    lc_pouch_txn_record *record,
+                                    lc_pouch_txn_record_ref *ref,
+                                    lc_error *error) {
   lc_pouch_state_read_result result;
   lc_sink *sink = NULL;
   const void *bytes = NULL;
@@ -17896,10 +18184,19 @@ static int lc_pouch_xa_read_txn(lc_pouch *pouch, const char *txn_id,
     rc = lc_sink_memory_bytes(sink, &bytes, &length, error);
   if (rc == LC_OK && result.found)
     rc = lc_pouch_txn_parse_record((const char *)bytes, length, record, error);
+  if (rc == LC_OK && result.found && ref != NULL) {
+    ref->version = result.version;
+    ref->index_seq = result.index_seq;
+  }
   if (sink != NULL)
     sink->close(sink);
   lc_pouch_state_read_result_cleanup(&pouch->allocator, &result);
   return rc;
+}
+
+static int lc_pouch_xa_read_txn(lc_pouch *pouch, const char *txn_id,
+                                lc_pouch_txn_record *record, lc_error *error) {
+  return lc_pouch_read_txn_record(pouch, txn_id, record, NULL, error);
 }
 
 typedef struct lc_pouch_retention_cleanup {
@@ -18058,6 +18355,7 @@ static int lc_pouch_retention_journal_locked(void *context, lc_error *error) {
   if (rc == LC_OK && !ctx->retire_journal) {
     options.content_type = "application/x-lockdc-pouch-txn";
     options.create_if_absent = ctx->prepare_journal;
+    options.maintenance_completion = 1;
     rc = lc_pouch_state_write_locked(ctx->pouch, LC_POUCH_TXN_NAMESPACE,
                                      ctx->work.txn_id, source, &options,
                                      &written, error);
@@ -18079,52 +18377,52 @@ static int lc_pouch_retention_write_journal(lc_pouch_retention_cleanup *ctx,
                                             ctx, error);
 }
 
-static int
-lc_pouch_retention_collect_attachment(const lc_pouch_state_visit_entry *entry,
-                                      void *context, lc_error *error) {
-  lc_pouch_txn_key_list *keys = context;
-  if (!entry->has_payload ||
-      lc_pouch_storage_key_has_staging_suffix(entry->key))
-    return LC_OK;
-  return lc_pouch_txn_key_list_append(keys, entry->key, error);
-}
-
-static int lc_pouch_retention_stage_attachments(lc_pouch_retention_cleanup *ctx,
-                                                lc_error *error) {
-  lc_pouch_txn_key_list keys = {0};
+/* The ACTIVE work reference fences this parent's namespace prefix throughout
+ * commit/recovery. Its journal and single parent intent therefore identify the
+ * child deletion set without creating a second intent for every attachment.
+ * Keep only one bounded key window, and rediscover remaining live children
+ * after a crash. Never retain cache record pointers across a mutation. */
+static int lc_pouch_retention_delete_attachments_locked(lc_pouch *pouch,
+                                                        const char *ns,
+                                                        const char *parent,
+                                                        lc_error *error) {
   lc_pouch_state_write_options options = {0};
   lc_pouch_state_write_result written = {0};
-  lc_source *empty = NULL;
-  char *prefix = lc_pouch_attachment_prefix(ctx->ns, ctx->work.key, error);
-  size_t i;
-  int rc;
+  char *keys[LC_POUCH_STATE_KEY_WINDOW];
+  char *cursor = NULL;
+  char *prefix = lc_pouch_attachment_prefix(ns, parent, error);
+  size_t count = 0, i;
+  int rc = LC_OK;
   if (prefix == NULL)
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
-  rc = lc_pouch_state_visit_prefix(ctx->pouch, ctx->ns, prefix,
-                                   lc_pouch_retention_collect_attachment, &keys,
-                                   error);
-  options.content_type = LC_POUCH_ATTACHMENT_DELETE_CONTENT_TYPE;
   options.object_record = 1;
-  options.has_query_hidden = 1;
-  options.query_hidden = 1;
-  for (i = 0; rc == LC_OK && i < keys.count; ++i) {
-    char *key = lc_pouch_staged_attachment_key_from_committed(
-        keys.keys[i], ctx->work.txn_id, error);
-    if (key == NULL) {
-      rc = error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  while (rc == LC_OK) {
+    rc = lc_pouch_state_payload_keys_locked(pouch, ns, prefix, cursor, keys,
+                                            LC_POUCH_STATE_KEY_WINDOW, &count,
+                                            error);
+    if (rc != LC_OK || !count)
       break;
+    for (i = 0; rc == LC_OK && i < count; ++i) {
+      if (lc_pouch_storage_key_has_staging_suffix(keys[i]))
+        continue;
+      rc = lc_pouch_retention_reclaim(pouch, (uint64_t)strlen(keys[i]) + 1024,
+                                      error);
+      if (rc == LC_OK)
+        rc = lc_pouch_state_delete(pouch, ns, keys[i], &options, &written,
+                                   error);
+      lc_pouch_state_write_result_cleanup(&pouch->allocator, &written);
+      if (rc == LC_OK)
+        rc = lc_pouch_retention_note_phase(
+            LC_POUCH_RETENTION_ATTACHMENT_APPLIED, error);
     }
-    rc = lc_source_from_memory("", 0, &empty, error);
-    if (rc == LC_OK)
-      rc = lc_pouch_state_write(ctx->pouch, ctx->ns, key, empty, &options,
-                                &written, error);
-    lc_source_close(empty);
-    empty = NULL;
-    lc_pouch_state_write_result_cleanup(&ctx->pouch->allocator, &written);
-    lc_free_with_allocator(NULL, key);
+    lc_free_with_allocator(&pouch->allocator, cursor);
+    cursor = keys[count - 1];
+    keys[count - 1] = NULL;
+    for (i = 0; i < count; ++i)
+      lc_free_with_allocator(&pouch->allocator, keys[i]);
   }
+  lc_free_with_allocator(&pouch->allocator, cursor);
   lc_free_with_allocator(NULL, prefix);
-  lc_pouch_txn_key_list_cleanup(&keys);
   return rc;
 }
 
@@ -18192,17 +18490,17 @@ static int lc_pouch_retention_claim_and_stage_locked(void *context,
     options.metadata_length = metadata.length;
     options.has_expected_version = 1;
     options.expected_version = current.version;
+    options.maintenance_completion = 1;
     rc = lc_pouch_state_update_metadata_locked(
         ctx->pouch, ctx->ns, ctx->work.key, &options, &written, error);
     lc_pouch_state_write_result_cleanup(&ctx->pouch->allocator, &written);
   }
   if (rc == LC_OK && !ctx->skip)
     rc = lc_pouch_retention_note_phase(LC_POUCH_RETENTION_CLAIMED, error);
-  if (rc == LC_OK && !ctx->skip)
-    rc = lc_pouch_retention_stage_attachments(ctx, error);
   if (rc == LC_OK && !ctx->skip) {
     memset(&options, 0, sizeof(options));
     options.staged_delete_marker = 1;
+    options.maintenance_completion = 1;
     options.has_query_hidden = 1;
     options.query_hidden = 1;
     options.has_logical_version = 1;
@@ -18227,7 +18525,6 @@ static int lc_pouch_retention_no_owned_work_locked(void *context,
   lc_pouch_state_read_result parent = {0};
   lc_pouch_state_read_result staged = {0};
   lc_pouch_lease_record lease = {0};
-  lc_pouch_txn_key_list attachments = {0};
   char *key =
       lc_pouch_staged_storage_key(ctx->work.key, ctx->work.txn_id, error);
   int owned = 0;
@@ -18242,13 +18539,9 @@ static int lc_pouch_retention_no_owned_work_locked(void *context,
   if (rc == LC_OK)
     rc = lc_pouch_state_read_metadata_locked(ctx->pouch, ctx->ns, key, &staged,
                                              error);
-  if (rc == LC_OK)
-    rc = lc_pouch_collect_staged_attachment_bases(
-        ctx->pouch, ctx->ns, ctx->work.key, ctx->work.txn_id, &attachments,
-        error);
   if (rc == LC_OK) {
     owned = (ctx->journal.state == NULL && ctx->work.fencing_token != 0) ||
-            staged.found || attachments.count != 0 ||
+            staged.found ||
             (lease.found && strcmp(lease.txn_id, ctx->work.txn_id) == 0);
     if (owned)
       rc = lc_error_set(
@@ -18256,7 +18549,6 @@ static int lc_pouch_retention_no_owned_work_locked(void *context,
           "state cleanup has owned work but no transaction journal",
           ctx->work.txn_id, NULL, "pouch");
   }
-  lc_pouch_txn_key_list_cleanup(&attachments);
   lc_free_with_allocator(NULL, key);
   lc_pouch_lease_record_cleanup(&lease);
   lc_pouch_state_read_result_cleanup(&ctx->pouch->allocator, &parent);
@@ -18306,6 +18598,7 @@ static int lc_pouch_retention_apply_locked(void *context, lc_error *error) {
         options.has_metadata = 1;
         options.metadata = (const unsigned char *)metadata.bytes;
         options.metadata_length = metadata.length;
+        options.maintenance_completion = 1;
         rc = lc_pouch_state_update_metadata_locked(
             ctx->pouch, ctx->ns, ctx->work.key, &options, &written, error);
       }
@@ -18486,6 +18779,11 @@ static int lc_pouch_retention_start(lc_pouch_retention_cleanup *ctx,
         error);
   if (rc == LC_OK)
     rc = lc_pouch_retention_note_phase(LC_POUCH_RETENTION_STAGED, error);
+  /* A decision append can survive a failed write or barrier. Its participant
+   * stages must already be durable before any decision bytes reach storage,
+   * including on NoSync roots; a later barrier cannot establish that order. */
+  if (rc == LC_OK)
+    rc = lc_pouch_state_durable_scope_barrier(scope, error);
   if (rc == LC_OK)
     rc = lc_pouch_now_unix(&decided_at, error);
   if (rc == LC_OK) {
@@ -18616,13 +18914,8 @@ int lc_pouch_retention_run(lc_pouch *pouch, const char *ns, size_t max_attempts,
       rc = lc_xid_new(ctx.new_xid, &cause);
     if (rc == LC_OK) {
       const char *txn_id = fresh ? ctx.new_xid : ctx.work.txn_id;
-      /* An abandoned implicit xid can share this root's guard stripe with
-       * the new cleanup xid. Its already-owned mutex and file lock protect
-       * both; trying to reacquire that non-recursive stripe would skip itself.
-       */
-      if (!foreign_guard.mutex_locked ||
-          foreign_guard.mutex !=
-              &lc_pouch_txn_guard_mutexes[lc_pouch_txn_guard_stripe(txn_id)])
+      /* A held foreign guard also covers a cleanup xid on its stripe. */
+      if (!lc_pouch_txn_guard_covers(&foreign_guard, txn_id))
         rc = lc_pouch_txn_guard_lock(pouch, txn_id, 0, &guard, &cause);
     }
     if (rc == LC_OK)
@@ -18635,7 +18928,8 @@ int lc_pouch_retention_run(lc_pouch *pouch, const char *ns, size_t max_attempts,
     lc_pouch_txn_guard_release(&foreign_guard);
     lc_pouch_txn_record_cleanup(&foreign);
     if (rc == LC_ERR_PENDING) {
-      stop = !fresh || ctx.work.phase != LC_POUCH_RETENTION_IDLE;
+      stop = !fresh || ctx.work.phase != LC_POUCH_RETENTION_IDLE ||
+             ctx.candidate.key == NULL;
     } else if (rc != LC_OK) {
       pslog_field fields[4];
       fields[0] = lc_log_str_field("ns", ns);
@@ -18838,6 +19132,11 @@ int lc_pouch_client_xa_progress(lc_client *self,
                         "XA transaction expired before prepare", NULL, NULL,
                         "pouch-xa");
   }
+  /* A failed prior decision sync can leave visible but unacknowledged bytes.
+   * Resolve intent must stabilize that authority before an external handoff. */
+  if (rc == LC_OK && branch->phase >= LC_XA_COMMIT_SENT)
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_TXN_NAMESPACE,
+                                       error);
   if (rc == LC_OK)
     rc = lc_pouch_xa_branch_write(client->pouch, branch, error);
   if (rc == LC_OK && branch->phase == LC_XA_PREPARED)
@@ -18878,15 +19177,9 @@ static int lc_pouch_client_txn_replay_impl(lc_client *self,
   }
   memset(out, 0, sizeof(*out));
   client = (lc_client_handle *)self;
-#ifdef LOCKDC_TEST_BUILD
-  if (lc_pouch_test_before_txn_replay_hook != NULL) {
-    rc = lc_pouch_test_before_txn_replay_hook(
-        lc_pouch_test_before_txn_replay_context, error);
-    if (rc != LC_OK) {
-      return rc;
-    }
-  }
-#endif
+  rc = lc_pouch_txn_before_replay(error);
+  if (rc != LC_OK)
+    return rc;
   memset(&read_result, 0, sizeof(read_result));
   memset(&txn_record, 0, sizeof(txn_record));
   lc_txn_decision_req_init(&decision_req);
@@ -18930,12 +19223,7 @@ static int lc_pouch_client_txn_replay_impl(lc_client *self,
     rc = lc_pouch_txn_parse_record(record, length, &txn_record, error);
   }
   if (rc == LC_OK) {
-    decision_req.txn_id = req->txn_id;
-    decision_req.participants = txn_record.participants;
-    decision_req.participant_count = txn_record.participant_count;
-    decision_req.expires_at_unix = txn_record.expires_at_unix;
-    decision_req.tc_term = txn_record.tc_term;
-    decision_req.target_backend_hash = txn_record.target_backend_hash;
+    lc_pouch_txn_decision_request(&decision_req, req->txn_id, &txn_record);
     response_state = txn_record.state;
     response_index = read_result.index_seq;
     rc = lc_pouch_txn_validate_participants(&decision_req, error);
@@ -19011,7 +19299,7 @@ static int lc_pouch_client_txn_decision(
   lc_txn_decision_req decision_req;
   lc_txn_decision_req replay_req;
   char *key;
-  int rc;
+  int rc, xa_durable = 0;
 
   if (self == NULL || req == NULL || state == NULL || out == NULL) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -19081,11 +19369,31 @@ static int lc_pouch_client_txn_decision(
     context.request = &replay_req;
   }
   if (rc == LC_OK) {
+    xa_durable = owner_id != NULL || context.owner_sealed ||
+                 lc_pouch_xa_has_participants(req) ||
+                 lc_pouch_txn_record_has_xa(&context.record);
+    if (xa_durable && strcmp(state, "prepare") != 0) {
+      rc = lc_pouch_xa_sync_participants(client, context.record.participants,
+                                         context.record.participant_count,
+                                         error);
+      if (rc == LC_OK)
+        rc = lc_pouch_xa_sync_participants(client, req->participants,
+                                           req->participant_count, error);
+    }
+  }
+  if (rc == LC_OK) {
     lc_pouch_txn_record_cleanup(&context.record);
     rc = lc_pouch_state_with_key_lock(client->pouch, LC_POUCH_TXN_NAMESPACE,
                                       key, lc_pouch_txn_decision_record_locked,
                                       &context, error);
   }
+  /* Shared application can stop at a busy participant. Make the selected
+   * decision and the preceding staged records durable before reporting it. */
+  if (rc == LC_OK &&
+      (xa_durable || (context.apply_decision &&
+                      client->pouch->storage.coordinated_namespaces)))
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_TXN_NAMESPACE,
+                                       error);
 #ifdef LOCKDC_TEST_BUILD
   if (rc == LC_OK && context.apply_decision &&
       lc_pouch_test_after_txn_decision_hook != NULL)
@@ -19172,150 +19480,229 @@ int lc_pouch_client_txn_rollback_method(lc_client *self,
                                               error);
 }
 
+enum { LC_POUCH_RECOVERY_RETIRE_LIMIT = 16 };
+
+typedef struct lc_pouch_recovered_decision {
+  lc_pouch_state_object_ref object;
+  const char *participant_ns;
+  const char *participant_key;
+} lc_pouch_recovered_decision;
+
+static int lc_pouch_recovery_managed(lc_client_handle *client,
+                                     const char *txn_id, int *managed,
+                                     lc_error *error) {
+  int rc = lc_pouch_xa_managed(client, txn_id, managed, error);
+  if (rc == LC_OK && !*managed) {
+    lc_pouch_unix_seconds completed = 0;
+    rc = lc_pouch_xa_completed_read(client, txn_id, &completed, error);
+    *managed = completed != 0;
+  }
+  return rc;
+}
+
+static int
+lc_pouch_retire_recovered_batch(lc_client_handle *client,
+                                const lc_pouch_recovered_decision *retirements,
+                                size_t count, lc_error *error) {
+  lc_pouch_txn_guard guards[LC_POUCH_RECOVERY_RETIRE_LIMIT];
+  lc_pouch_state_object_ref ready[LC_POUCH_RECOVERY_RETIRE_LIMIT];
+  size_t next = 0;
+  int rc = LC_OK;
+  while (rc == LC_OK && next < count) {
+    size_t held = 0, ready_count = 0;
+    while (rc == LC_OK && next < count) {
+      const lc_pouch_recovered_decision *decision = &retirements[next];
+      const char *txn_id = decision->object.key;
+      int managed, retention_owned = 0;
+      size_t i;
+      for (i = 0; i < held; ++i)
+        if (lc_pouch_txn_guard_covers(&guards[i], txn_id))
+          break;
+      if (i == held) {
+        rc = lc_pouch_txn_guard_lock(client->pouch, txn_id, !held,
+                                     &guards[held], error);
+        if (rc == LC_ERR_PENDING && held) {
+          /* Finish the accepted prefix before waiting on another XID. */
+          lc_error_cleanup(error);
+          rc = LC_OK;
+          break;
+        }
+        if (rc != LC_OK)
+          break;
+        ++held;
+      }
+      /* A peer can claim the record between recovery and retirement. Check
+       * ownership before taking .txns mutation authority, then check the
+       * exact record identity when publishing each tombstone. */
+      rc = lc_pouch_recovery_managed(client, txn_id, &managed, error);
+      if (rc == LC_OK && !managed && decision->participant_ns != NULL)
+        rc = lc_pouch_retention_owns_journal(
+            client->pouch, decision->participant_ns, decision->participant_key,
+            txn_id, &retention_owned, error);
+      if (rc == LC_OK && !managed && !retention_owned)
+        ready[ready_count++] = decision->object;
+      ++next;
+    }
+    if (rc == LC_OK && ready_count)
+      rc = lc_pouch_state_retire_objects(client->pouch, LC_POUCH_TXN_NAMESPACE,
+                                         ready, ready_count, error);
+    while (held)
+      lc_pouch_txn_guard_release(&guards[--held]);
+  }
+  return rc;
+}
+
+static int
+lc_pouch_finish_recovered_batch(lc_client_handle *client,
+                                lc_pouch_recovered_decision *retirements,
+                                size_t *count, int rc, lc_error *error) {
+  size_t i;
+  if (rc == LC_OK && *count)
+    rc = lc_pouch_retire_recovered_batch(client, retirements, *count, error);
+  for (i = 0; i < *count; ++i) {
+    lc_free_with_allocator(NULL, (void *)retirements[i].participant_ns);
+    lc_free_with_allocator(NULL, (void *)retirements[i].participant_key);
+    memset(&retirements[i], 0, sizeof(retirements[i]));
+  }
+  *count = 0;
+  return rc;
+}
+
+static int lc_pouch_recover_transaction(lc_client_handle *client,
+                                        const char *txn_id,
+                                        lc_pouch_unix_seconds now,
+                                        lc_pouch_recovered_decision *retire,
+                                        lc_error *error) {
+  lc_pouch_txn_record record = {0};
+  lc_pouch_txn_record_ref ref = {0};
+  lc_txn_decision_req req;
+  lc_pouch_txn_guard guard;
+  int managed = 0, retention_owned = 0, completed = 0, terminal = 0;
+  int rc = lc_pouch_txn_guard_acquire(client->pouch, txn_id, &guard, error);
+  if (rc != LC_OK)
+    return rc;
+  lc_txn_decision_req_init(&req);
+  rc = lc_pouch_recovery_managed(client, txn_id, &managed, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_read_txn_record(client->pouch, txn_id, &record, &ref, error);
+  if (rc == LC_OK && record.state != NULL) {
+    lc_pouch_txn_decision_request(&req, txn_id, &record);
+    rc = lc_pouch_txn_validate_participants(&req, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_txn_validate_target_backend(client->pouch,
+                                                req.target_backend_hash, error);
+    if (rc == LC_OK && record.participant_count == 1)
+      rc = lc_pouch_retention_owns_journal(
+          client->pouch, record.participants[0].ns, record.participants[0].key,
+          txn_id, &retention_owned, error);
+    if (rc == LC_OK && !retention_owned &&
+        (strcmp(record.state, "commit") == 0 ||
+         strcmp(record.state, "rollback") == 0)) {
+      terminal = 1;
+      rc = lc_pouch_txn_apply_participants(client, &req, record.state, 1,
+                                           record.commit_at_unix, error);
+      completed = rc == LC_OK;
+    } else if (rc == LC_OK && !retention_owned &&
+               strcmp(record.state, "prepare") == 0 &&
+               record.expires_at_unix > 0L && record.expires_at_unix <= now) {
+      lc_txn_decision_res rollback_res = {0};
+      rc = managed
+               ? LC_ERR_PENDING
+               : lc_pouch_client_txn_decision(&client->pub, &req, "rollback", 1,
+                                              NULL, 0, &rollback_res, error);
+      completed = rc == LC_OK;
+      lc_txn_decision_res_cleanup(&rollback_res);
+    }
+  }
+  /* XA keeps durable outcomes for external recovery and idempotent lookup. */
+  if (managed || lc_pouch_xa_has_participants(&req)) {
+    completed = 0;
+    if (rc == LC_ERR_PENDING) {
+      lc_error_cleanup(error);
+      rc = LC_OK;
+    }
+  }
+  if (rc == LC_OK && completed) {
+    if (retire != NULL && terminal && ref.index_seq) {
+      retire->object.key = txn_id;
+      retire->object.version = ref.version;
+      retire->object.index_seq = ref.index_seq;
+      if (record.participant_count == 1) {
+        retire->participant_ns = record.participants[0].ns;
+        retire->participant_key = record.participants[0].key;
+        record.participants[0].ns = NULL;
+        record.participants[0].key = NULL;
+      }
+    } else
+      rc = lc_pouch_txn_delete_recovered_record(client, txn_id, error);
+  }
+  lc_pouch_txn_record_cleanup(&record);
+  lc_pouch_txn_guard_release(&guard);
+  return rc;
+}
+
 int lc_pouch_client_recover_transactions(lc_client *self, lc_error *error) {
   lc_client_handle *client;
-  lc_pouch_txn_key_list keys;
-  lc_pouch_unix_seconds now;
-  size_t i;
-  int rc;
-
-  now = 0L;
-  if (self == NULL) {
+  lc_pouch_txn_key_list keys = {0};
+  lc_pouch_recovered_decision retirements[LC_POUCH_RECOVERY_RETIRE_LIMIT];
+  lc_pouch_unix_seconds now = 0;
+  size_t i, count = 0;
+  int group_retirements, rc;
+  memset(retirements, 0, sizeof(retirements));
+  if (self == NULL)
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch transaction recovery requires self", NULL, NULL,
                         NULL);
-  }
   client = (lc_client_handle *)self;
-  memset(&keys, 0, sizeof(keys));
+  if (client->pouch->storage.ops &&
+      !client->pouch->storage.coordinated_namespaces &&
+      !client->pouch->durable_sync) {
+    lc_pouch_storage *storage = &client->pouch->storage;
+    void *namespace_handle = NULL;
+    lc_error lookup;
+    lc_error_init(&lookup);
+    /* Startup only inspects transaction history. Creating an empty name
+     * here leaves journal work on an otherwise quiescent NoSync root. */
+    rc = storage->ops->namespace_open(storage->context, LC_POUCH_TXN_NAMESPACE,
+                                      0, &namespace_handle, &lookup);
+    if (rc == LC_ERR_INVALID && lookup.server_code &&
+        !strcmp(lookup.server_code, "pouch_namespace_not_found")) {
+      lc_error_cleanup(&lookup);
+      return LC_OK;
+    }
+    if (rc != LC_OK)
+      lc_error_set(error, lookup.code, lookup.http_status, lookup.message,
+                   lookup.detail, lookup.server_code, lookup.correlation_id);
+    lc_error_cleanup(&lookup);
+    if (rc != LC_OK)
+      return rc;
+    storage->ops->namespace_close(storage->context, namespace_handle);
+  }
+  group_retirements = client->pouch->storage.ops && client->pouch->durable_sync;
   rc = lc_pouch_state_visit(client->pouch, LC_POUCH_TXN_NAMESPACE,
                             lc_pouch_txn_collect_key, &keys, error);
-  if (rc != LC_OK) {
-    lc_pouch_txn_key_list_cleanup(&keys);
-    return rc;
-  }
-  rc = lc_pouch_now_unix(&now, error);
-  for (i = 0U; rc == LC_OK && i < keys.count; ++i) {
-    lc_pouch_state_read_result read_result;
-    lc_pouch_txn_record record;
-    lc_txn_decision_req req;
-    lc_sink *sink;
-    const void *bytes;
-    size_t length;
-    char *body;
-    int cleanup_decision;
-    int managed;
-    int retention_owned;
-    lc_pouch_txn_guard guard;
-
-    memset(&read_result, 0, sizeof(read_result));
-    memset(&record, 0, sizeof(record));
-    lc_txn_decision_req_init(&req);
-    sink = NULL;
-    body = NULL;
-    cleanup_decision = 0;
-    managed = 0;
-    retention_owned = 0;
-    rc = lc_pouch_txn_guard_acquire(client->pouch, keys.keys[i], &guard, error);
-    if (rc != LC_OK)
-      break;
-    rc = lc_pouch_xa_managed(client, keys.keys[i], &managed, error);
-    if (rc == LC_OK && !managed) {
-      lc_pouch_unix_seconds completed = 0;
-      rc = lc_pouch_xa_completed_read(client, keys.keys[i], &completed, error);
-      managed = completed != 0;
-    }
-    if (rc == LC_OK)
-      rc = lc_pouch_state_read(client->pouch, LC_POUCH_TXN_NAMESPACE,
-                               keys.keys[i], &read_result, error);
-    if (rc == LC_OK && read_result.found) {
-      rc = lc_sink_to_memory(&sink, error);
-    }
-    if (rc == LC_OK && read_result.found) {
-      rc = lc_copy(read_result.body, sink, NULL, error);
-    }
-    if (rc == LC_OK && read_result.found) {
-      rc = lc_sink_memory_bytes(sink, &bytes, &length, error);
-    }
-    if (rc == LC_OK && read_result.found) {
-      body = (char *)lc_alloc_with_allocator(NULL, length + 1U);
-      if (body == NULL) {
-        rc = lc_error_set(error, LC_ERR_NOMEM, 0L,
-                          "failed to allocate pouch transaction recovery "
-                          "record",
-                          NULL, NULL, NULL);
-      }
-    }
-    if (rc == LC_OK && read_result.found) {
-      memcpy(body, bytes, length);
-      body[length] = '\0';
-      rc = lc_pouch_txn_parse_record(body, length, &record, error);
-    }
-    if (rc == LC_OK && read_result.found) {
-      req.txn_id = keys.keys[i];
-      req.participants = record.participants;
-      req.participant_count = record.participant_count;
-      req.expires_at_unix = record.expires_at_unix;
-      req.tc_term = record.tc_term;
-      req.target_backend_hash = record.target_backend_hash;
-      rc = lc_pouch_txn_validate_participants(&req, error);
-      if (rc == LC_OK) {
-        rc = lc_pouch_txn_validate_target_backend(
-            client->pouch, req.target_backend_hash, error);
-      }
-      if (rc == LC_OK && record.participant_count == 1)
-        rc = lc_pouch_retention_owns_journal(
-            client->pouch, record.participants[0].ns,
-            record.participants[0].key, keys.keys[i], &retention_owned, error);
-      if (rc == LC_OK && !retention_owned &&
-          (strcmp(record.state, "commit") == 0 ||
-           strcmp(record.state, "rollback") == 0)) {
-        rc = lc_pouch_txn_apply_participants(client, &req, record.state, 1,
-                                             record.commit_at_unix, error);
-        if (rc == LC_OK) {
-          cleanup_decision = 1;
-        }
-      } else if (rc == LC_OK && !retention_owned &&
-                 strcmp(record.state, "prepare") == 0 &&
-                 record.expires_at_unix > 0L && record.expires_at_unix <= now) {
-        lc_txn_decision_res rollback_res;
-
-        memset(&rollback_res, 0, sizeof(rollback_res));
-        if (managed)
-          rc = LC_ERR_PENDING;
-        else
-          rc = lc_pouch_client_txn_decision(self, &req, "rollback", 1, NULL, 0,
-                                            &rollback_res, error);
-        if (rc == LC_OK) {
-          cleanup_decision = 1;
-        }
-        lc_txn_decision_res_cleanup(&rollback_res);
-      }
-    }
-    /* An external resource may be unavailable when a client opens. Preserve its
-     * immutable decision and staging; registration/recovery can complete later.
-     * Completed XA decisions also remain for idempotent outcome lookup rather
-     * than using native-only recovery's immediate deletion policy.
-     */
-    if (rc == LC_ERR_PENDING &&
-        (managed || lc_pouch_xa_has_participants(&req))) {
+  if (rc == LC_OK)
+    rc = lc_pouch_now_unix(&now, error);
+  for (i = 0; rc == LC_OK && i < keys.count; ++i) {
+    rc = lc_pouch_recover_transaction(
+        client, keys.keys[i], now,
+        group_retirements ? &retirements[count] : NULL, error);
+    if (rc == LC_ERR_INVALID && count) {
+      /* A tight root may need the settled decisions' capacity before it
+       * can replay the next transaction. Retire them and retry once. */
       lc_error_cleanup(error);
-      lc_error_init(error);
-      rc = LC_OK;
-      cleanup_decision = 0;
+      rc = lc_pouch_finish_recovered_batch(client, retirements, &count, LC_OK,
+                                           error);
+      if (rc == LC_OK)
+        rc = lc_pouch_recover_transaction(client, keys.keys[i], now,
+                                          &retirements[0], error);
     }
-    if (managed || lc_pouch_xa_has_participants(&req))
-      cleanup_decision = 0;
-    if (rc == LC_OK && cleanup_decision) {
-      rc = lc_pouch_txn_delete_recovered_record(client, keys.keys[i], error);
-    }
-    if (sink != NULL) {
-      lc_sink_close(sink);
-    }
-    lc_free_with_allocator(NULL, body);
-    lc_pouch_txn_record_cleanup(&record);
-    lc_pouch_state_read_result_cleanup(&client->allocator, &read_result);
-    lc_pouch_txn_guard_release(&guard);
+    if (rc == LC_OK && retirements[count].object.key != NULL &&
+        ++count == LC_POUCH_RECOVERY_RETIRE_LIMIT)
+      rc = lc_pouch_finish_recovered_batch(client, retirements, &count, LC_OK,
+                                           error);
   }
+  rc = lc_pouch_finish_recovered_batch(client, retirements, &count, rc, error);
   lc_pouch_txn_key_list_cleanup(&keys);
   return rc;
 }
@@ -19567,6 +19954,7 @@ static int lc_pouch_xa_owner_write(lc_client_handle *client, const char *txn_id,
                                    lc_pouch_generation version,
                                    lc_error *error) {
   char key[sizeof("owner/") + LC_XID_STRING_SIZE];
+  int rc;
 #ifdef LOCKDC_TEST_BUILD
   if (lc_pouch_test_before_xa_owner_write_hook != NULL) {
     int rc = lc_pouch_test_before_xa_owner_write_hook(
@@ -19576,9 +19964,13 @@ static int lc_pouch_xa_owner_write(lc_client_handle *client, const char *txn_id,
   }
 #endif
   (void)snprintf(key, sizeof(key), "owner/%s", txn_id);
-  return lc_pouch_tc_write_lease_at(client, LC_POUCH_XA_NAMESPACE, key,
-                                    owner_id, sealed ? "sealed" : "open", term,
-                                    expires, version, error);
+  rc = lc_pouch_tc_write_lease_at(client, LC_POUCH_XA_NAMESPACE, key, owner_id,
+                                  sealed ? "sealed" : "open", term, expires,
+                                  version, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_XA_NAMESPACE,
+                                       error);
+  return rc;
 }
 static int lc_pouch_xa_managed(lc_client_handle *client, const char *txn_id,
                                int *managed, lc_error *error) {
@@ -19753,6 +20145,14 @@ static int lc_pouch_xa_snapshot_locked(lc_client_handle *client,
           ++out->branch_count;
       }
   }
+  /* A retry may observe an unacknowledged in-memory phase. Do not hand that
+   * phase to an external driver before its decision/descriptor are durable. */
+  if (rc == LC_OK && (owner.found || lc_pouch_txn_record_has_xa(&record)))
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_XA_NAMESPACE,
+                                       error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_sync_namespace(client->pouch, LC_POUCH_TXN_NAMESPACE,
+                                       error);
   lc_pouch_tc_lease_record_cleanup(&owner);
   lc_pouch_txn_record_cleanup(&record);
   if (rc != LC_OK)
@@ -20090,6 +20490,200 @@ static int lc_pouch_xa_completed_compare(const void *a, const void *b) {
     return left->completed < right->completed ? -1 : 1;
   return strcmp(left->txn_id, right->txn_id);
 }
+
+enum { LC_POUCH_XA_RETIRE_LIMIT = 8 };
+
+typedef struct lc_pouch_xa_retirement {
+  const char *txn_id;
+  lc_pouch_txn_record record;
+  int owner_found;
+} lc_pouch_xa_retirement;
+
+static int lc_pouch_xa_prepare_retirement(
+    lc_client_handle *client, const char *txn_id, lc_pouch_unix_seconds now,
+    long retention_seconds, size_t max_records, size_t *remaining,
+    lc_pouch_xa_retirement *work, lc_error *error) {
+  lc_pouch_tc_lease_record owner = {0};
+  lc_pouch_unix_seconds completed = 0;
+  int rc = lc_pouch_xa_completed_read(client, txn_id, &completed, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_xa_owner_read(client, txn_id, &owner, error);
+  if (rc == LC_OK && completed &&
+      (!owner.found || owner.expires_at_unix <= now) &&
+      (!owner.found ||
+       (retention_seconds >= 0L && now >= completed &&
+        now - completed >= retention_seconds) ||
+       (max_records && *remaining > max_records))) {
+    rc = lc_pouch_xa_read_txn(client->pouch, txn_id, &work->record, error);
+    if (rc == LC_OK && owner.found && work->record.state == NULL)
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "XA completion lost its authoritative decision", NULL,
+                        NULL, "pouch-xa");
+    if (rc == LC_OK && work->record.state != NULL &&
+        strcmp(work->record.state, "commit") != 0 &&
+        strcmp(work->record.state, "rollback") != 0)
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "unfinished XA history cannot retire", NULL, NULL,
+                        "pouch-xa");
+    if (rc == LC_OK && owner.found) {
+      lc_txn_decision_req request;
+      lc_txn_decision_req_init(&request);
+      request.txn_id = txn_id;
+      request.participants = work->record.participants;
+      request.participant_count = work->record.participant_count;
+      rc = lc_pouch_xa_application_gate(client->pouch, &request,
+                                        work->record.state, error);
+    }
+    if (rc == LC_OK) {
+      work->txn_id = txn_id;
+      work->owner_found = owner.found;
+      --*remaining;
+    } else
+      lc_pouch_txn_record_cleanup(&work->record);
+  } else if (rc == LC_OK && !completed && *remaining)
+    --*remaining;
+  lc_pouch_tc_lease_record_cleanup(&owner);
+  return rc;
+}
+
+static int lc_pouch_xa_retirement_barrier(lc_pouch *pouch, const char *ns,
+                                          lc_pouch_state_commit_group *scope,
+                                          lc_error *error) {
+  return scope ? lc_pouch_state_durable_scope_barrier(scope, error)
+               : lc_pouch_state_sync_namespace(pouch, ns, error);
+}
+
+/* Complete each recovery phase for the bounded prefix before starting the
+ * next phase. Once the owner is gone, lookups must report expired. The
+ * decision still identifies any branches that need cleanup. The completion
+ * record keeps the XID unavailable for replacement until both are gone. */
+static int lc_pouch_xa_retire_batch(lc_client_handle *client,
+                                    const lc_pouch_xa_retirement *work,
+                                    size_t count, size_t *retired_count,
+                                    lc_error *error) {
+  lc_pouch *pouch = client->pouch;
+  lc_pouch_state_commit_group *scope = NULL;
+  char key[sizeof("completed/") + LC_XID_STRING_SIZE];
+  size_t i, j, published = 0;
+  int rc = pouch->storage.ops
+               ? lc_pouch_state_durable_scope_begin(pouch, &scope, error)
+               : LC_OK;
+  for (i = 0; rc == LC_OK && i < count; ++i) {
+    (void)snprintf(key, sizeof(key), "owner/%s", work[i].txn_id);
+    rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE, key, 0, 0U,
+                                error);
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_xa_retirement_barrier(pouch, LC_POUCH_XA_NAMESPACE, scope,
+                                        error);
+#ifdef LOCKDC_TEST_BUILD
+  for (i = 0; rc == LC_OK && i < count; ++i)
+    if (work[i].owner_found && lc_pouch_test_after_xa_retire_owner_hook != NULL)
+      rc = lc_pouch_test_after_xa_retire_owner_hook(
+          lc_pouch_test_after_xa_retire_owner_context, error);
+#endif
+  for (i = 0; rc == LC_OK && i < count; ++i)
+    for (j = 0; rc == LC_OK && j < work[i].record.participant_count; ++j) {
+      const lc_txn_participant *branch = &work[i].record.participants[j];
+      if (lc_pouch_xa_participant(branch))
+        rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE, branch->key,
+                                    0, 0U, error);
+    }
+  if (rc == LC_OK)
+    rc = lc_pouch_xa_retirement_barrier(pouch, LC_POUCH_XA_NAMESPACE, scope,
+                                        error);
+  for (i = 0; rc == LC_OK && i < count; ++i)
+    rc = lc_pouch_tc_delete_key(client, LC_POUCH_TXN_NAMESPACE, work[i].txn_id,
+                                0, 0U, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_xa_retirement_barrier(pouch, LC_POUCH_TXN_NAMESPACE, scope,
+                                        error);
+  for (i = 0; rc == LC_OK && i < count; ++i) {
+    (void)snprintf(key, sizeof(key), "completed/%s", work[i].txn_id);
+    rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE, key, 0, 0U,
+                                error);
+    if (rc == LC_OK)
+      ++published;
+  }
+  if (scope) {
+    int barrier_rc = lc_pouch_state_durable_scope_end(
+        scope, LC_OK, rc == LC_OK ? error : NULL);
+    if (barrier_rc == LC_OK)
+      *retired_count += published;
+    if (rc == LC_OK)
+      rc = barrier_rc;
+  } else if (rc == LC_OK) {
+    rc = lc_pouch_state_sync_namespace(pouch, LC_POUCH_XA_NAMESPACE, error);
+    if (rc == LC_OK)
+      *retired_count += published;
+  }
+  return rc;
+}
+
+static int lc_pouch_xa_retire_history(
+    lc_client_handle *client, const lc_pouch_xa_completed_entry *entries,
+    size_t count, lc_pouch_unix_seconds now, long retention_seconds,
+    size_t max_records, size_t *retired_count, lc_error *error) {
+  size_t next = 0, remaining = count;
+  size_t limit = client->pouch->storage.ops ? LC_POUCH_XA_RETIRE_LIMIT : 1;
+  int rc = LC_OK;
+  while (rc == LC_OK && next < count) {
+    lc_pouch_xa_retirement work[LC_POUCH_XA_RETIRE_LIMIT] = {{0}};
+    lc_pouch_txn_guard guards[LC_POUCH_XA_RETIRE_LIMIT];
+    size_t held = 0, prepared = 0, i;
+    for (; rc == LC_OK && next < count && prepared < limit; ++next) {
+      const char *txn_id = entries[next].txn_id;
+      size_t before = held;
+      for (i = 0; i < held; ++i)
+        if (lc_pouch_txn_guard_covers(&guards[i], txn_id))
+          break;
+      if (i == held) {
+        rc = lc_pouch_txn_guard_lock(client->pouch, txn_id, !held,
+                                     &guards[held], error);
+        if (rc == LC_ERR_PENDING && held) {
+          /* Finish the guarded prefix before waiting on another XID. */
+          lc_error_cleanup(error);
+          rc = LC_OK;
+          break;
+        }
+        if (rc != LC_OK)
+          break;
+        ++held;
+      }
+      rc = lc_pouch_xa_prepare_retirement(client, txn_id, now,
+                                          retention_seconds, max_records,
+                                          &remaining, &work[prepared], error);
+      if (work[prepared].txn_id)
+        ++prepared;
+      else if (held > before)
+        lc_pouch_txn_guard_release(&guards[--held]);
+    }
+    if (prepared) {
+      /* A later candidate error still allows the earlier accepted prefix
+       * to complete, as in a sweep that retires each XID individually. */
+      lc_error prior = {0};
+      int prior_rc = rc;
+      if (rc != LC_OK && error) {
+        prior = *error;
+        lc_error_init(error);
+      }
+      rc = lc_pouch_xa_retire_batch(client, work, prepared, retired_count,
+                                    error);
+      if (rc == LC_OK) {
+        rc = prior_rc;
+        if (rc != LC_OK && error)
+          *error = prior;
+      } else
+        lc_error_cleanup(&prior);
+    }
+    for (i = 0; i < prepared; ++i)
+      lc_pouch_txn_record_cleanup(&work[i].record);
+    while (held)
+      lc_pouch_txn_guard_release(&guards[--held]);
+  }
+  return rc;
+}
+
 int lc_pouch_client_xa_retire(lc_client *self, long retention_seconds,
                               size_t max_records, size_t *retired_count,
                               lc_error *error) {
@@ -20097,7 +20691,7 @@ int lc_pouch_client_xa_retire(lc_client *self, long retention_seconds,
   lc_pouch_txn_key_list keys;
   lc_pouch_xa_completed_entry *entries = NULL;
   lc_pouch_unix_seconds now = 0;
-  size_t i, count = 0, remaining;
+  size_t i, count = 0;
   int rc;
   if (retired_count != NULL)
     *retired_count = 0U;
@@ -20128,87 +20722,10 @@ int lc_pouch_client_xa_retire(lc_client *self, long retention_seconds,
   }
   if (rc == LC_OK && count > 1U)
     qsort(entries, count, sizeof(*entries), lc_pouch_xa_completed_compare);
-  remaining = count;
-  for (i = 0U; rc == LC_OK && i < count; ++i) {
-    lc_pouch_txn_guard guard;
-    lc_pouch_tc_lease_record owner;
-    lc_pouch_txn_record record;
-    lc_pouch_unix_seconds completed = 0;
-    char key[sizeof("completed/") + LC_XID_STRING_SIZE];
-    size_t j;
-    int eligible;
-    rc = lc_pouch_txn_guard_acquire(client->pouch, entries[i].txn_id, &guard,
-                                    error);
-    if (rc != LC_OK)
-      break;
-    memset(&owner, 0, sizeof(owner));
-    memset(&record, 0, sizeof(record));
-    rc = lc_pouch_xa_completed_read(client, entries[i].txn_id, &completed,
-                                    error);
-    if (rc == LC_OK)
-      rc = lc_pouch_xa_owner_read(client, entries[i].txn_id, &owner, error);
-    eligible = rc == LC_OK && completed != 0 &&
-               (!owner.found || owner.expires_at_unix <= now) &&
-               (!owner.found ||
-                (retention_seconds >= 0L && now >= completed &&
-                 now - completed >= retention_seconds) ||
-                (max_records != 0U && remaining > max_records));
-    if (eligible) {
-      rc = lc_pouch_xa_read_txn(client->pouch, entries[i].txn_id, &record,
-                                error);
-      if (rc == LC_OK && owner.found && record.state == NULL)
-        rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "XA completion lost its authoritative decision", NULL,
-                          NULL, "pouch-xa");
-      if (rc == LC_OK && record.state != NULL &&
-          strcmp(record.state, "commit") != 0 &&
-          strcmp(record.state, "rollback") != 0)
-        rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
-                          "unfinished XA history cannot retire", NULL, NULL,
-                          "pouch-xa");
-      if (rc == LC_OK && owner.found) {
-        lc_txn_decision_req request;
-        lc_txn_decision_req_init(&request);
-        request.txn_id = entries[i].txn_id;
-        request.participants = record.participants;
-        request.participant_count = record.participant_count;
-        rc = lc_pouch_xa_application_gate(client->pouch, &request, record.state,
-                                          error);
-      }
-      /* Owner deletion is the durable recovery barrier. A crash after it must
-       * report expired, never reconstruct ABORT from an absent .txns record.
-       * Keep the completion marker until every dependent record is removed. */
-      (void)snprintf(key, sizeof(key), "owner/%s", entries[i].txn_id);
-      if (rc == LC_OK)
-        rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE, key, 0, 0U,
-                                    error);
-#ifdef LOCKDC_TEST_BUILD
-      if (rc == LC_OK && owner.found &&
-          lc_pouch_test_after_xa_retire_owner_hook != NULL)
-        rc = lc_pouch_test_after_xa_retire_owner_hook(
-            lc_pouch_test_after_xa_retire_owner_context, error);
-#endif
-      for (j = 0U; rc == LC_OK && j < record.participant_count; ++j)
-        if (lc_pouch_xa_participant(&record.participants[j]))
-          rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE,
-                                      record.participants[j].key, 0, 0U, error);
-      if (rc == LC_OK)
-        rc = lc_pouch_tc_delete_key(client, LC_POUCH_TXN_NAMESPACE,
-                                    entries[i].txn_id, 0, 0U, error);
-      (void)snprintf(key, sizeof(key), "completed/%s", entries[i].txn_id);
-      if (rc == LC_OK)
-        rc = lc_pouch_tc_delete_key(client, LC_POUCH_XA_NAMESPACE, key, 0, 0U,
-                                    error);
-      if (rc == LC_OK) {
-        ++*retired_count;
-        --remaining;
-      }
-    } else if (rc == LC_OK && completed == 0 && remaining != 0U)
-      --remaining;
-    lc_pouch_tc_lease_record_cleanup(&owner);
-    lc_pouch_txn_record_cleanup(&record);
-    lc_pouch_txn_guard_release(&guard);
-  }
+  if (rc == LC_OK)
+    rc = lc_pouch_xa_retire_history(client, entries, count, now,
+                                    retention_seconds, max_records,
+                                    retired_count, error);
   lc_free_with_allocator(NULL, entries);
   lc_pouch_txn_key_list_cleanup(&keys);
   return rc;
@@ -21741,8 +22258,8 @@ static int lc_pouch_lease_read_private_state(lc_lease_handle *lease,
     if (staged_key == NULL) {
       return error != NULL ? error->code : LC_ERR_NOMEM;
     }
-    rc = lc_pouch_state_read(lease->client->pouch, lease->ns, staged_key, out,
-                             error);
+    rc = lc_pouch_state_read_staged(lease->client->pouch, lease->ns, staged_key,
+                                    out, error);
     lc_free_with_allocator(NULL, staged_key);
     if (rc != LC_OK) {
       return rc;
@@ -21955,12 +22472,17 @@ static int lc_pouch_lease_load_method(lc_lease *self, const lonejson_map *map,
   return rc;
 }
 
+static int lc_pouch_lease_update_reserved(lc_lease *, lc_source *,
+                                          const lc_update_opts *, uint64_t,
+                                          lc_error *);
 static int lc_pouch_lease_save_method(lc_lease *self, const lonejson_map *map,
                                       const void *src,
                                       const lc_update_opts *opts,
                                       lc_error *error) {
+  lc_lease_handle *lease = (lc_lease_handle *)self;
   lc_source *source;
   lc_update_opts update;
+  size_t measured = 0;
   int rc;
 
   if (self == NULL || map == NULL || src == NULL) {
@@ -21973,12 +22495,27 @@ static int lc_pouch_lease_save_method(lc_lease *self, const lonejson_map *map,
   if (rc != LC_OK) {
     return rc;
   }
+  if (lease->pouch_maintenance_completion &&
+      lease->client->pouch->storage.ops) {
+    lc_sink *discard = NULL;
+    /* The terminal envelope is a repeatable internal generator. Size it
+     * without keeping JSON bytes, then stream a fresh cursor into storage. */
+    rc = lc_sink_to_discard(&discard, error);
+    if (rc == LC_OK)
+      rc = lc_copy(source, discard, &measured, error);
+    lc_sink_close(discard);
+    lc_source_close(source);
+    if (rc == LC_OK)
+      rc = lc_pouch_lonejson_source_open(map, src, &source, error);
+    if (rc != LC_OK)
+      return rc;
+  }
   memset(&update, 0, sizeof(update));
   if (opts != NULL)
     update = *opts;
   if (update.content_type == NULL)
     update.content_type = "application/json";
-  rc = lc_pouch_lease_update_method(self, source, &update, error);
+  rc = lc_pouch_lease_update_reserved(self, source, &update, measured, error);
   lc_source_close(source);
   return rc;
 }
@@ -22091,8 +22628,9 @@ static int lc_pouch_lease_staged_update_method(lc_lease *self, lc_source *src,
   return rc;
 }
 
-int lc_pouch_lease_update_method(lc_lease *self, lc_source *src,
-                                 const lc_update_opts *opts, lc_error *error) {
+static int lc_pouch_lease_update_reserved(lc_lease *self, lc_source *src,
+                                          const lc_update_opts *opts,
+                                          uint64_t measured, lc_error *error) {
   lc_lease_handle *lease;
   lc_lease_ref lease_ref;
   lc_pouch_lease_precondition lease_precondition;
@@ -22131,6 +22669,7 @@ int lc_pouch_lease_update_method(lc_lease *self, lc_source *src,
     options.content_type = opts != NULL && opts->content_type != NULL
                                ? opts->content_type
                                : "application/json";
+    options.maintenance_stream_bytes = measured;
     if (lease->pouch_state_key != NULL ||
         lease->pouch_commit_immediately == LC_POUCH_COMMIT_STATE_IMMEDIATELY) {
       options.has_query_hidden = 1;
@@ -22233,6 +22772,11 @@ int lc_pouch_lease_update_method(lc_lease *self, lc_source *src,
   }
   lc_update_res_cleanup(&res);
   return rc;
+}
+
+int lc_pouch_lease_update_method(lc_lease *self, lc_source *src,
+                                 const lc_update_opts *opts, lc_error *error) {
+  return lc_pouch_lease_update_reserved(self, src, opts, 0, error);
 }
 
 static int lc_pouch_lease_mutate_method(lc_lease *self,

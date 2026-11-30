@@ -109,6 +109,17 @@
       }
     },
     {
+      "name": "aarch64-linux-gnu-native",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/gcc-15",
+        "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/aarch64-linux-gnu-native",
+        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/aarch64-linux-gnu-native",
+        "LOCKDC_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
       "name": "aarch64-linux-musl-release",
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-musl.cmake",
@@ -161,6 +172,21 @@
         "LOCKDC_BUILD_TESTS": "OFF",
         "LOCKDC_BUILD_BENCHMARKS": "OFF",
         "LOCKDC_BUILD_LUA_BINDINGS": "OFF"
+      }
+    },
+    {
+      "name": "arm64-apple-darwin-native",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
+        "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/arm64-apple-darwin-native",
+        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/arm64-apple-darwin-native",
+        "LOCKDC_BUILD_SHARED": "OFF",
+        "LOCKDC_BUILD_BENCHMARKS": "OFF",
+        "LOCKDC_BUILD_LUA_BINDINGS": "OFF",
+        "LOCKDC_INSTALL": "OFF"
       }
     },
     {
@@ -240,6 +266,10 @@
       "configurePreset": "aarch64-linux-gnu-release"
     },
     {
+      "name": "aarch64-linux-gnu-native",
+      "configurePreset": "aarch64-linux-gnu-native"
+    },
+    {
       "name": "aarch64-linux-musl-release",
       "configurePreset": "aarch64-linux-musl-release"
     },
@@ -254,6 +284,10 @@
     {
       "name": "arm64-apple-darwin-release",
       "configurePreset": "arm64-apple-darwin-release"
+    },
+    {
+      "name": "arm64-apple-darwin-native",
+      "configurePreset": "arm64-apple-darwin-native"
     },
     {
       "name": "asan",

@@ -112,8 +112,9 @@ builds only its selected test targets and their prerequisites. It runs the full
 Pouch suite and five focused outbox shutdown/allocator cases; the complete
 outbox inventory and timing assertions run under native sanitizers.
 `CMOCKA_TEST_FILTER` can select another case for Valgrind diagnosis.
-`make test-all` reuses the Debug sanitizer build for E2E; standalone
-`make test-e2e` retains its own preset. Static and shared core libraries share
+`make test-all` reuses the Debug sanitizer build and runs E2E with the pinned
+native lockd and MinIO fixtures. Standalone `make test-e2e` uses the Podman
+development services and its own preset. Static and shared core libraries share
 compiled implementation objects. SDK configuration permutations run once per
 distinct extracted package configuration within the packaging invocation; every
 target still builds its own consumers against its final archives.
@@ -166,6 +167,8 @@ Add their prefixes to `CMAKE_PREFIX_PATH` or their pkg-config directories to
 `PKG_CONFIG_PATH` as required by the consumer. The core archive includes no
 third-party headers, static archives or shared libraries, and no PostgreSQL or
 Lua module payload. cmocka is used only for tests; cpktmisc is not required.
+See the [C SDK quickstart](../README.md#install-and-link-the-c-sdk) for a
+complete CMake consumer and a client example.
 
 PostgreSQL applications also install the matching optional provider archive and
 the compatible cpktdb SDK. The provider archive supplies its own public header,

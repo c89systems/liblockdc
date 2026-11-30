@@ -54,6 +54,7 @@ option(LOCKDC_BUILD_DEPENDENCIES "Provision vendored dependency artifacts needed
 option(LOCKDC_BUILD_EXAMPLES "Build example programs." ON)
 option(LOCKDC_BUILD_TESTS "Build unit tests." ON)
 option(LOCKDC_BUILD_LUA_BINDINGS "Build the optional Lua extension when Lua headers are available." ON)
+option(LOCKDC_ENABLE_POUCH_MULTIFILE "Enable writable pouch+multifile:// receivers." OFF)
 set(LOCKDC_POSTGRES_DEFAULT OFF)
 if(NOT DEFINED LOCKDC_BUILD_POSTGRES AND DEFINED ENV{LOCKDC_BUILD_POSTGRES}
    AND NOT "$ENV{LOCKDC_BUILD_POSTGRES}" STREQUAL "")
@@ -92,7 +93,7 @@ set(LOCKDC_CMOCKA_VERSION "2.0.2" CACHE STRING "Pinned cmocka release used for u
 set(LOCKDC_PSLOG_VERSION "0.13.0" CACHE STRING "Pinned libpslog release used for SDK logging." FORCE)
 set(LOCKDC_CPKT_VERSION "0.7.0" CACHE STRING "Pinned cpkt dependency bundle version." FORCE)
 set(LOCKDC_CPKTDB_VERSION "0.4.0" CACHE STRING "Pinned cpktdb database bundle version." FORCE)
-set(LOCKDC_MIN_ABI_VERSION "9")
+set(LOCKDC_MIN_ABI_VERSION "10")
 set(LOCKDC_ABI_VERSION "${LOCKDC_MIN_ABI_VERSION}" CACHE STRING "Shared-library ABI/SOVERSION for liblockdc.")
 if(LOCKDC_ABI_VERSION MATCHES "^[0-9]+$" AND LOCKDC_ABI_VERSION LESS LOCKDC_MIN_ABI_VERSION)
     set(LOCKDC_ABI_VERSION "${LOCKDC_MIN_ABI_VERSION}" CACHE STRING "Shared-library ABI/SOVERSION for liblockdc." FORCE)
@@ -467,6 +468,20 @@ function(lc_configure_c_test_target target)
     lc_configure_development_runtime(${target})
 endfunction()
 
+function(lc_wrap_unit_symbols target)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        set(launcher "${CMAKE_SOURCE_DIR}/tests/support/darwin-test-link.sh")
+        set_property(TARGET ${target} PROPERTY C_LINKER_LAUNCHER bash "${launcher}")
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${launcher}")
+        set(wrap_flag "-Wl,--wrap=")
+    else()
+        set(wrap_flag "LINKER:--wrap=")
+    endif()
+    foreach(symbol IN LISTS ARGN)
+        target_link_options(${target} PRIVATE "${wrap_flag}${symbol}")
+    endforeach()
+endfunction()
+
 function(lc_enable_coverage_if_requested target)
     get_target_property(target_type ${target} TYPE)
     if(LOCKDC_ENABLE_COVERAGE AND CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
@@ -549,7 +564,10 @@ set(lc_sources
     src/lc_attachment_api.c
     src/lc_client_api.c
     src/lc_client_management_api.c
+    src/lc_pouch_follow.c
+    src/lc_pouch_guard.c
     src/lc_collection_order.c
+    src/lc_collection_scratch.c
     src/lc_collection_json.c
     src/lc_collection_ids.c
     src/lc_collection_index.c
@@ -564,6 +582,8 @@ set(lc_sources
     src/lc_collection_lease.c
     src/lc_collection_migration.c
     src/lc_collection_catalog.c
+    src/lc_collection_catalog_record.c
+    src/lc_collection_head.c
     src/lc_collection_read.c
     src/lc_collection_compact.c
     src/lc_collection_cleanup.c
@@ -573,6 +593,10 @@ set(lc_sources
     src/lc_collection_writer.c
     src/lc_collection_chunks.c
     src/lc_collection_unit.c
+    src/lc_collection_unit_recode.c
+    src/lc_collection_stream_recode.c
+    src/lc_collection_storage.c
+    src/lc_collection_file_projections.c
     src/lc_collection_recode.c
     src/lc_consumer_service.c
     src/lc_core.c
@@ -593,8 +617,11 @@ set(lc_sources
     src/lc_xa_coordinator.c
     src/lc_pouch_history.c
     src/lc_pouch.c
+    src/lc_pouch_outbox_store.c
+    src/lc_pouch_outbox_markers.c
     src/lc_pouch_crypto.c
     src/lc_pouch_index.c
+    src/lc_pouch_index_artifact.c
     src/lc_pouch_index_doc.c
     src/lc_pouch_index_posting.c
     src/lc_pouch_index_result.c
@@ -603,8 +630,11 @@ set(lc_sources
     src/lc_pouch_namespace.c
     src/lc_pouch_path.c
     src/lc_pouch_record.c
+    src/lc_pouch_record_io.c
     src/lc_pouch_state.c
     src/lc_pouch_retention.c
+    src/lc_pouch_retention_record.c
+    src/lc_pouch_txn_guard.c
     src/lc_queue_api.c
     src/lc_queue_stream_api.c
     src/lc_outbox.c
@@ -615,6 +645,27 @@ set(lc_sources
     src/lc_utf8.c
     src/lc_xid.c
 )
+
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+    LOCKDC_TARGET_ARCH MATCHES "^(x86_64|aarch64|armhf)$") OR
+   (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND LOCKDC_TARGET_ARCH STREQUAL "arm64"))
+    set(lc_pouch_container_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/pouch_space")
+    set(lc_pouch_container_sources
+        space.c budget.c directory.c stream.c catalog.c record_io.c frame.c control.c
+        collection_segment.c collection_reclaim.c collection_conversion.c
+        collection_walk.c collection_transform.c collections.c root.c root_conversion.c
+        namespace.c namespace_index.c namespace_metadata.c namespace_reclaim.c
+        namespace_recode.c namespace_conversion.c namespace_repack.c
+        namespace_retention.c namespace_work.c outbox_markers.c query_index.c
+        query_revision.c checkpoint_record.c checkpoint.c pouch.c maintenance.c
+        coordination.c readiness.c crc.c migration_state.c migration_collection.c
+        migration.c migration_inventory.c application_guard.c backup_archive.c backup_cut.c
+        backup_state.c backup_view.c backup_root.c backup_collection.c backup.c
+        history_snapshot.c
+    )
+    list(TRANSFORM lc_pouch_container_sources PREPEND "${lc_pouch_container_dir}/")
+    list(APPEND lc_sources ${lc_pouch_container_sources})
+endif()
 
 set(LOCKDC_PSLOG_STATIC_INCLUDE_DIR "${LOCKDC_EXTERNAL_ROOT}/pslog/install/include")
 set(LOCKDC_PSLOG_SHARED_INCLUDE_DIR "${LOCKDC_EXTERNAL_ROOT}/pslog/install/include")
@@ -682,6 +733,26 @@ function(lc_configure_library_target target)
         target_sources(${target} PRIVATE $<TARGET_OBJECTS:lc_objects>)
     else()
         target_sources(${target} PRIVATE ${lc_sources})
+        if(LOCKDC_ENABLE_POUCH_MULTIFILE OR target STREQUAL "lc_test_static")
+            target_sources(${target} PRIVATE
+                src/lc_pouch_multifile.c
+                src/lc_pouch_multifile_queue.c
+                src/lc_pouch_index_file.c
+                src/lc_collection_multifile_catalog.c
+                src/lc_collection_multifile_maintenance.c
+                src/lc_collection_multifile_storage.c
+                src/lc_collection_multifile_cleanup.c
+                src/lc_collection_query_file.c
+                src/lc_collection_multifile_query_cleanup.c)
+            target_compile_definitions(${target} PRIVATE LC_POUCH_MULTIFILE_RUNTIME=1)
+        endif()
+        if(LOCKDC_ENABLE_POUCH_MULTIFILE)
+            target_compile_definitions(${target} PRIVATE LOCKDC_ENABLE_POUCH_MULTIFILE=1)
+        endif()
+        if(lc_pouch_container_dir)
+            target_include_directories(${target} PRIVATE "${lc_pouch_container_dir}")
+            target_compile_definitions(${target} PRIVATE LOCKDC_POUCH_CONTAINER=1)
+        endif()
     endif()
     target_include_directories(${target}
         PUBLIC
@@ -732,10 +803,15 @@ function(lc_add_release_privacy_scan target)
 endfunction()
 
 function(lc_add_build_tree_shared_dependency_lookup target)
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|Darwin)$")
         return()
     endif()
+    get_target_property(target_type ${target} TYPE)
+    if(target_type STREQUAL "EXECUTABLE" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(${target} PRIVATE "LINKER:--disable-new-dtags")
+    endif()
     foreach(lockdc_external_library_dir
+        "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib"
         "${LOCKDC_EXTERNAL_ROOT}/curl/install/lib"
         "${LOCKDC_EXTERNAL_ROOT}/openssl/install/lib"
         "${LOCKDC_EXTERNAL_ROOT}/nghttp2/install/lib"
@@ -745,7 +821,12 @@ function(lc_add_build_tree_shared_dependency_lookup target)
         "${LOCKDC_EXTERNAL_ROOT}/libssh2/install/lib"
         "${LOCKDC_EXTERNAL_ROOT}/zlib/install/lib"
     )
-        if(EXISTS "${lockdc_external_library_dir}")
+        if(NOT EXISTS "${lockdc_external_library_dir}")
+            continue()
+        endif()
+        if(target_type STREQUAL "EXECUTABLE")
+            set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "${lockdc_external_library_dir}")
+        elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             target_link_options(${target} INTERFACE
                 "$<BUILD_INTERFACE:LINKER:-rpath-link,${lockdc_external_library_dir}>"
             )
@@ -1149,6 +1230,12 @@ macro(lc_apply_test_defaults)
     endforeach()
 endmacro()
 
+if(LOCKDC_BUILD_TESTS OR LOCKDC_BUILD_BENCHMARKS)
+    add_subdirectory(tests/pouch_space)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    add_subdirectory(tests/pouch_space EXCLUDE_FROM_ALL)
+endif()
+
 if(LOCKDC_BUILD_TESTS)
     add_subdirectory(tests)
 
@@ -1176,6 +1263,14 @@ if(LOCKDC_BUILD_TESTS)
             set_tests_properties(lockdc_bench_short_help PROPERTIES
                 ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT}")
         endif()
+
+        if(lc_pouch_container_dir)
+            add_test(NAME lockdc_bench_collections_smoke COMMAND lockdc_bench 2 collections)
+            set_tests_properties(lockdc_bench_collections_smoke PROPERTIES
+                LABELS "local;smoke"
+                TIMEOUT 30
+                ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT}")
+        endif()
     endif()
 
     if(TARGET lc_shared AND TARGET lc_static)
@@ -1192,7 +1287,8 @@ if(LOCKDC_BUILD_TESTS)
                 -DLOCKDC_SANITIZER_INSTRUMENTED=${LOCKDC_SANITIZER_INSTRUMENTED}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_archives_test.cmake
         )
-        set_tests_properties(package_archives_test PROPERTIES RUN_SERIAL TRUE)
+        set_tests_properties(package_archives_test PROPERTIES
+            RESOURCE_LOCK lockdc_install_tree COST 14)
     endif()
 
     if(TARGET lc_shared AND TARGET lc_static
@@ -1236,7 +1332,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/version_resolution_test.cmake
     )
-    set_tests_properties(version_resolution_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME dist_dir_configure_test
         COMMAND ${CMAKE_COMMAND}
@@ -1244,7 +1339,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/dist_dir_configure_test.cmake
     )
-    set_tests_properties(dist_dir_configure_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME c_only_configure_test
         COMMAND ${CMAKE_COMMAND}
@@ -1258,7 +1352,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_TARGET_LIBC=${LOCKDC_TARGET_LIBC}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/c_only_configure_test.cmake
     )
-    set_tests_properties(c_only_configure_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME cpp_public_header_test
         COMMAND ${CMAKE_COMMAND}
@@ -1270,7 +1363,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_public_header_test.cmake
     )
-    set_tests_properties(cpp_public_header_test PROPERTIES RUN_SERIAL TRUE)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lc_static AND TARGET lc_shared
        AND CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
@@ -1285,7 +1377,7 @@ if(LOCKDC_BUILD_TESTS)
                 -DLOCKDC_READELF=${CMAKE_READELF}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/optional_postgres_dependency_test.cmake)
         set_tests_properties(optional_postgres_dependency_test PROPERTIES
-            RUN_SERIAL TRUE TIMEOUT 120 LABELS "unit;local;packaging")
+            PROCESSORS 4 COST 16 TIMEOUT 120 LABELS "unit;local;packaging")
     endif()
 
     if(LOCKDC_BUILD_POSTGRES AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
@@ -1323,7 +1415,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_TARGET_LIBC=${LOCKDC_TARGET_LIBC}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/deferred_vendored_install_manifest_test.cmake
     )
-    set_tests_properties(deferred_vendored_install_manifest_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME arch_alias_configure_test
         COMMAND ${CMAKE_COMMAND}
@@ -1336,7 +1427,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_TARGET_LIBC=${LOCKDC_TARGET_LIBC}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/arch_alias_configure_test.cmake
     )
-    set_tests_properties(arch_alias_configure_test PROPERTIES RUN_SERIAL TRUE)
 
     set(lockdc_cross_closure_test_args)
     if(TARGET lc_pouch_compaction_stack_test AND CMAKE_GENERATOR MATCHES "^Ninja")
@@ -1365,7 +1455,10 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_TARGET_ID=${LOCKDC_TARGET_ID}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_license_install_tree_test.cmake
     )
-    set_tests_properties(runtime_license_install_tree_test PROPERTIES RUN_SERIAL TRUE)
+    # The archive checks and SDK install share the parent build's install
+    # manifest and package staging directory.
+    set_tests_properties(runtime_license_install_tree_test PROPERTIES
+        RESOURCE_LOCK lockdc_install_tree COST 14)
 
     add_test(NAME install_tree_sdk_test
         COMMAND ${CMAKE_COMMAND}
@@ -1378,19 +1471,19 @@ if(LOCKDC_BUILD_TESTS)
             $<$<BOOL:${CMAKE_BUILD_TYPE}>:-DLOCKDC_BUILD_TYPE=${CMAKE_BUILD_TYPE}>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/install_tree_sdk_test.cmake
     )
-    set_tests_properties(install_tree_sdk_test PROPERTIES RUN_SERIAL TRUE)
+    set_tests_properties(install_tree_sdk_test PROPERTIES
+        RESOURCE_LOCK lockdc_install_tree COST 14)
 
     add_test(NAME devenv_kube_lifecycle_test
         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/devenv_kube_lifecycle_test.py
     )
-    set_tests_properties(devenv_kube_lifecycle_test PROPERTIES RUN_SERIAL TRUE)
+    set_tests_properties(devenv_kube_lifecycle_test PROPERTIES COST 14)
 
     add_test(NAME pouch_boundary_test
         COMMAND ${CMAKE_COMMAND}
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/pouch_boundary_test.cmake
     )
-    set_tests_properties(pouch_boundary_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME pslog_build_modes_test
         COMMAND ${CMAKE_COMMAND}
@@ -1405,9 +1498,10 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/pslog_build_modes_test.cmake
     )
-    # Core-only fixtures must stay isolated when a parent enables PostgreSQL.
+    # Nested builds have their own scratch trees and inherit the PostgreSQL
+    # setting so the core-only fixture exercises its explicit overrides.
     set_tests_properties(pslog_build_modes_test PROPERTIES
-        RUN_SERIAL TRUE ENVIRONMENT "LOCKDC_BUILD_POSTGRES=ON")
+        PROCESSORS 4 COST 18 ENVIRONMENT "LOCKDC_BUILD_POSTGRES=ON")
 
     add_test(NAME curl_dependency_interface_test
         COMMAND ${CMAKE_COMMAND}
@@ -1417,7 +1511,6 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/curl_dependency_interface_test.cmake
     )
-    set_tests_properties(curl_dependency_interface_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME libssh2_dependency_interface_test
         COMMAND ${CMAKE_COMMAND}
@@ -1425,21 +1518,18 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/libssh2_dependency_interface_test.cmake
     )
-    set_tests_properties(libssh2_dependency_interface_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME pslog_dependency_download_name_test
         COMMAND ${CMAKE_COMMAND}
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/pslog_dependency_download_name_test.cmake
     )
-    set_tests_properties(pslog_dependency_download_name_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME host_dependency_root_layout_test
         COMMAND ${CMAKE_COMMAND}
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_dependency_root_layout_test.cmake
     )
-    set_tests_properties(host_dependency_root_layout_test PROPERTIES RUN_SERIAL TRUE)
 
     add_test(NAME dependency_download_timeout_test
         COMMAND ${CMAKE_COMMAND}
@@ -1512,6 +1602,15 @@ if(LOCKDC_BUILD_TESTS)
     set_tests_properties(source_manifest_boundary_test PROPERTIES
         LABELS "unit;local;packaging"
         RUN_SERIAL TRUE
+        TIMEOUT 10)
+
+    add_test(NAME pouch_follow_codegen_test
+        COMMAND ${CMAKE_COMMAND}
+            -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/pouch_follow_codegen_test.cmake
+    )
+    set_tests_properties(pouch_follow_codegen_test PROPERTIES
+        LABELS "unit;local;lifecycle-host"
         TIMEOUT 10)
 
     add_test(NAME lifecycle_command_surface_test

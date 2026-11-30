@@ -1,4 +1,4 @@
-# Collection layout experiment
+# Collection layout benchmarks
 
 This manual diagnostic compares inode use, append cost, sequential reads and
 compaction through the real Pouch engine. It is excluded from normal builds,
@@ -26,22 +26,22 @@ The diagnostic currently requires native Linux and `/proc/self/io`.
 - `push`: the public incremental writer, encoding into bounded chunks written
   directly into shared rolling segments. Commit publishes a small immutable
   index without reading or copying the payload.
-- `buffered`: an experimental producer adapter. It accepts 4096-byte input
+- `buffered`: a benchmark-only producer adapter. It accepts input
   chunks into a heap buffer, growing only up to the configured limit. Crossing
   that limit spills the buffered prefix and subsequent input to a private
   temporary file. Commit supplies the buffered or spooled input to the existing
   atomic pull append. The spool is copied into the canonical log, then removed.
 
-The buffered adapter's experimental 64 KiB cap is per active producer. Its
+The buffered adapter's 64 KiB cap is per active producer. Its
 oversized entries incur an explicit spool write/read pass. Public push uses
 canonical chunk publication instead. Neither has a buffer pool or whole-history
 cache. The synthetic input buffer is separate from the adapter's measured
 staging bound; the benchmark creates that same input for every layout.
 The `adapter_spooled` and `adapter_stage_capacity_bound` counters describe only
-the experimental adapter; public push writes canonical chunks directly.
+the benchmark adapter. Public push writes canonical chunks directly.
 
-This is a producer/layout experiment, **not a replacement public push API**.
-The existing atomic append validates JSON and fences publication at commit.
+The benchmark uses the existing atomic append, which validates JSON and fences
+publication at commit.
 The adapter does not preserve public push admission-time fencing or write-time
 validation. The public `push` path preserves both and supports configured
 codecs; its canonical chunks contain ciphertext on encrypted roots. The runner
@@ -53,8 +53,8 @@ whole-entry spool.
 
 The runner pairs small entries, four-producer durable appends, forced spill,
 and a larger read fixture. An indexed profile separately exposes LQL page-file
-growth; that profile runs once rather than reporting a paired median. The
-experiment deliberately retains the existing order/identity indexes,
+growth. That profile runs once. The
+benchmark retains the existing order/identity indexes,
 publication protocol and group-sync machinery; comparisons against raw JSONL
 include those additional SDK responsibilities.
 
@@ -87,7 +87,7 @@ group, keeping their stored payload bytes and building matching projections.
 Indexed entries retain their independently encoded units and get rebuilt
 physical indexes. An active tail remains for new appends. Old files are
 reclaimed only after reader protection and the deletion grace period permit it.
-The experiment sets that grace to zero
+The benchmark sets that grace to zero
 only for its owned fixtures, with no outstanding readers.
 
 Automatic selection requires reclaimable deleted payload or abandoned chunks.

@@ -11,17 +11,15 @@ wrapper. `lc_client_open()` returns an `lc_client *`; methods then live on the
 returned handle as function pointers such as `client->acquire(...)`,
 `lease->update(...)`, `message->ack(...)`, and `service->run(...)`.
 
-The standalone `lc_*` functions remain available as compatibility wrappers and
-as useful entry points for callers that prefer a flat symbol lookup, but the
-primary public surface and examples use the receiver-function form. Receiver
-layout changes follow the
+Every receiver operation has a standalone `lc_*` function. Both forms act on
+the same handle and share its lifetime and error contract. The examples use
+the receiver form. Receiver layout changes follow the
 [shared-library ABI contract](#abi-and-storage-compatibility).
 
 The installed [public header](../include/lc/lc.h) is the detailed API reference;
 the generated `lc/version.h` also documents the compile-time semantic-version
-and ABI macros. Their Doxygen contracts cover every public handle,
-request/result type, field, callback, helper, and compatibility function. The
-conventions are:
+and ABI macros. Adjacent C comments describe types, declarations and ownership
+in clangd hover and completion. Follow these conventions:
 
 - initialize transparent config and request structs with their matching
   `*_init()` helper before setting fields;
@@ -31,7 +29,7 @@ conventions are:
   released with the matching `close()` or `*_cleanup()` helper;
 - close and cleanup helpers accept `NULL`, and cleanup helpers zero their object
   after releasing nested ownership;
-- fallible calls return `LC_OK` or an `LC_ERR_*` status and may populate an
+- status-returning calls return `LC_OK` or an `LC_ERR_*` and may populate an
   `lc_error`, which is released with `lc_error_cleanup()`;
 - `lc_source_from_fd()` and `lc_sink_to_fd()` borrow the descriptor and do not
   close it; path-backed constructors own the descriptor they open;
@@ -52,6 +50,29 @@ that cannot be represented on the calling architecture.
 | `lc_collection`, `lc_collection_writer` | Ordered journals and incremental appends |
 | `lc_outbox`, `lc_outbox_dispatcher` | Transactional production and explicit dispatch |
 | `lc_source`, `lc_sink` | Byte input/output abstractions |
+| `lc_xa_coordinator`, `lc_xa_transaction`, `lc_xa_coordinator_operation` | Managed XA transactions and their asynchronous operations |
+| `lc_xa_store`, `lc_xa_resource`, `lc_xa_branch`, `lc_xa_operation`, `lc_xa_borrow` | Local XA journal, driver-backed participation, and checked connection scopes |
+
+`client->open_xa_store()` and `client->open_xa_coordinator()` open local Pouch
+XA handles that retain the client. An XA coordinator starts work through
+`coordinator->begin_start()` and related methods. The returned operation
+exposes `advance()`, `wait()`, and `result()` for integration with an event
+loop. See the [XA and PostgreSQL guide](postgres.md) for the full lifecycle.
+
+`lease->clone()` makes an independently closable local handle for the same
+lease. Transaction-staged leases cannot be cloned. SDK-created sinks expose
+`sink->is_discard()` and
+`sink->memory_bytes()`. The latter borrows the accumulated bytes from a memory
+sink until its next write or close and returns `LC_ERR_INVALID` for other sinks.
+Custom sinks may initialize `write`, `close`, and `impl` as needed and leave
+the inspection methods null.
+
+Use `lc_source_read()` and `lc_source_reset()` for the standalone forms of
+`source->read()` and `source->reset()`. Both read forms advance the same input
+position. Read returns the number of bytes consumed and returns zero at EOF or
+on failure. Inspect the supplied error to distinguish them. A single-pass
+source returns `LC_ERR_INVALID` when reset. `lc_sink_write()` and `sink->write()`
+borrow the input bytes for the call and return nonzero on success.
 
 Typical flow:
 
@@ -169,13 +190,17 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-Core ABI **9**, introduced in v0.26.0 from ABI **8** in v0.25.0, remains
-unchanged in v0.31.0. ABI 9 consumers remain compatible; the PostgreSQL
-provider's own ABI remains **0**. When upgrading from ABI 8, rebuild C
-consumers, Lua native bindings and the optional PostgreSQL provider together.
-That ABI change covers atomic collection edits and recovery heads; see
-[the edit contract](collection-edits.md) and
-[upgrade instructions](../CHANGELOG.md#upgrading-from-025x).
+The v0.32.0 SDK uses core ABI **10** (`liblockdc.so.10` or
+`liblockdc.10.dylib`). The v0.31.1 SDK uses ABI **9**.
+The appended `lc_pouch_settings.disable_migration` field and the expanded
+client, lease, and sink receivers change public layouts. The client methods
+include backup, restore, and application guard acquisition. Rebuild C
+consumers, Lua native bindings, and the optional PostgreSQL provider against
+the matching core SDK.
+The provider's own ABI remains **0**. See the
+[upgrade notes](../CHANGELOG.md#upgrading-a-multifile-pouch-root).
+See [Pouch guards](pouch-storage.md#coordinate-application-sessions) for
+ownership and contention behavior.
 
 The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
@@ -187,12 +212,20 @@ the matching SDK. Liblockdc's mapped load/save signatures and lonejson map layou
 remain unchanged. See
 [the dependency upgrade notes](../CHANGELOG.md#upgrading-from-030x).
 
-Pouch upgrades released collection heads on open under exclusive root access,
-preserving positions, retry identities, retention and entry bodies. Close other
-clients before the first upgrade and keep older binaries away from the upgraded
-root. Shared-library ABI and on-disk format versions are independent. Earlier
-source migrations, including the mapped `save()` options argument introduced
-with state retention, remain documented in the [release notes](../CHANGELOG.md).
+Single-file Pouch imports an eligible multifile root on open under exclusive
+ownership. Close other clients before upgrading and retain the original key
+outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root).
+Shared-library ABI and on-disk format versions are independent. Earlier
+source migrations remain documented in the [release notes](../CHANGELOG.md).
+
+## Single-file Pouch archives
+
+Use `lc_client_pouch_backup()` and `lc_client_pouch_restore()` or their client
+methods. After cutover, keep using the same `lc_client` and acquire fresh
+leases and delivery claims as needed. If you retain durable namespace history,
+use `lc_client_new_history_consumer_with_rescan()` to supply the rebuild
+callback for merges that invalidate its baseline. See
+[backup and restore](pouch-backup.md) for options and recovery behavior.
 
 ## Runnable examples
 
@@ -204,6 +237,7 @@ These complete programs include configuration, logging, errors and cleanup:
 | [Acquire for update](../examples/acquire_for_update.c) | Callback-scoped snapshot and commit/rollback |
 | [State stream roundtrip](../examples/state_stream_roundtrip.c) | Explicit byte sources and sinks |
 | [Collection journal](../examples/collection_journal.c) | Ordered entries, selection and journal operations |
+| [Pouch archive](../examples/pouch_archive.c) | Backup, merge or replacement restore, XA reports, and use of the same client after restore |
 | [Outbox producer](../examples/outbox_producer.c) | Transactional messaging with an independent dispatcher |
 
 The [Lua examples](../examples/lua/README.md) use the shipped `lockdc` facade.

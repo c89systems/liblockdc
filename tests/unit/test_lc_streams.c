@@ -115,12 +115,13 @@ static void test_copy_memory_source_to_memory_sink(void **state) {
   assert_int_equal(rc, LC_OK);
   rc = lc_sink_to_memory(&sink, &error);
   assert_int_equal(rc, LC_OK);
+  assert_false(sink->is_discard(sink));
 
   rc = lc_copy(source, sink, &written, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(written, sizeof(payload) - 1U);
 
-  rc = lc_sink_memory_bytes(sink, &bytes, &length, &error);
+  rc = sink->memory_bytes(sink, &bytes, &length, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(length, sizeof(payload) - 1U);
   assert_memory_equal(bytes, payload, sizeof(payload) - 1U);
@@ -149,10 +150,19 @@ static void test_copy_memory_source_to_discard_sink(void **state) {
   rc = lc_sink_to_discard(&sink, &error);
   assert_int_equal(rc, LC_OK);
   assert_true(lc_sink_is_discard(sink));
+  assert_true(sink->is_discard(sink));
 
   rc = lc_copy(source, sink, &written, &error);
   assert_int_equal(rc, LC_OK);
   assert_int_equal(written, sizeof(payload) - 1U);
+
+  {
+    const void *bytes = NULL;
+    size_t length = 0U;
+
+    assert_int_equal(sink->memory_bytes(sink, &bytes, &length, &error),
+                     LC_ERR_INVALID);
+  }
 
   lc_source_close(source);
   lc_sink_close(sink);
@@ -383,6 +393,73 @@ static void test_file_source_opens_sparse_file_above_two_gib(void **state) {
   lc_error_cleanup(&error);
 }
 
+static void test_stream_free_functions_share_receiver_state(void **state) {
+  lc_source *source = NULL;
+  lc_sink *sink = NULL;
+  lc_error error;
+  const void *bytes;
+  size_t length;
+  char buffer[3];
+
+  (void)state;
+  lc_error_init(&error);
+  assert_int_equal(lc_source_from_memory("abc", 3U, &source, &error), LC_OK);
+  assert_int_equal(lc_sink_to_memory(&sink, &error), LC_OK);
+
+  assert_int_equal(lc_source_read(source, buffer, 1U, &error), 1U);
+  assert_true(sink->write(sink, buffer, 1U, &error));
+  assert_int_equal(source->read(source, buffer, 2U, &error), 2U);
+  assert_true(lc_sink_write(sink, buffer, 2U, &error));
+  assert_int_equal(lc_source_read(source, buffer, sizeof(buffer), &error), 0U);
+  assert_int_equal(error.code, LC_OK);
+
+  assert_int_equal(lc_source_reset(source, &error), LC_OK);
+  assert_int_equal(source->read(source, buffer, sizeof(buffer), &error), 3U);
+  assert_memory_equal(buffer, "abc", sizeof(buffer));
+  assert_int_equal(source->reset(source, &error), LC_OK);
+  assert_int_equal(lc_source_read(source, buffer, sizeof(buffer), &error), 3U);
+  assert_memory_equal(buffer, "abc", sizeof(buffer));
+
+  assert_int_equal(lc_sink_memory_bytes(sink, &bytes, &length, &error), LC_OK);
+  assert_int_equal(length, 3U);
+  assert_memory_equal(bytes, "abc", length);
+  source->close(source);
+  lc_sink_close(sink);
+  lc_error_cleanup(&error);
+}
+
+static void test_stream_free_functions_propagate_errors(void **state) {
+  fake_source source = {0};
+  fake_sink sink = {0};
+  lc_error error;
+  char byte = 'x';
+
+  (void)state;
+  lc_error_init(&error);
+  source.pub.read = fake_source_read;
+  assert_int_equal(lc_source_read(NULL, &byte, 1U, &error), 0U);
+  assert_int_equal(error.code, LC_ERR_INVALID);
+  assert_int_equal(lc_source_reset(&source.pub, &error), LC_ERR_INVALID);
+  assert_false(lc_sink_write(&sink.pub, &byte, 1U, &error));
+  assert_int_equal(error.code, LC_ERR_INVALID);
+
+  source.pub.reset = fake_source_reset;
+  source.error_code = LC_ERR_TRANSPORT;
+  assert_int_equal(lc_source_read(&source.pub, &byte, 1U, &error), 0U);
+  assert_int_equal(error.code, LC_ERR_TRANSPORT);
+  assert_int_equal(source.read_count, 1U);
+  assert_int_equal(lc_source_reset(&source.pub, &error), LC_ERR_TRANSPORT);
+  assert_int_equal(error.code, LC_ERR_TRANSPORT);
+  assert_int_equal(source.reset_count, 1U);
+
+  sink.pub.write = fake_sink_write;
+  sink.error_code = LC_ERR_TRANSPORT;
+  assert_false(lc_sink_write(&sink.pub, &byte, 1U, &error));
+  assert_int_equal(error.code, LC_ERR_TRANSPORT);
+  assert_int_equal(sink.write_count, 1U);
+  lc_error_cleanup(&error);
+}
+
 static void test_copy_rejects_null_endpoints(void **state) {
   lc_error error;
   int rc;
@@ -426,6 +503,14 @@ static void test_sink_memory_bytes_rejects_invalid_arguments(void **state) {
   assert_int_equal(rc, LC_ERR_INVALID);
   rc = lc_sink_memory_bytes(sink, &bytes, NULL, &error);
   assert_int_equal(rc, LC_ERR_INVALID);
+  rc = lc_sink_memory_bytes(&public_sink.pub, &bytes, &length, &error);
+  assert_int_equal(rc, LC_ERR_INVALID);
+
+  lc_sink_close(sink);
+  assert_int_equal(lc_sink_to_fd(STDOUT_FILENO, &sink, &error), LC_OK);
+  assert_false(sink->is_discard(sink));
+  assert_int_equal(sink->memory_bytes(sink, &bytes, &length, &error),
+                   LC_ERR_INVALID);
 
   lc_sink_close(sink);
   lc_error_cleanup(&error);
@@ -493,6 +578,8 @@ int main(void) {
       cmocka_unit_test(test_file_constructors_report_transport_failures),
       cmocka_unit_test(test_file_source_opens_sparse_file_above_two_gib),
       cmocka_unit_test(test_close_helpers_accept_null),
+      cmocka_unit_test(test_stream_free_functions_share_receiver_state),
+      cmocka_unit_test(test_stream_free_functions_propagate_errors),
       cmocka_unit_test(test_copy_rejects_null_endpoints),
       cmocka_unit_test(test_sink_memory_bytes_rejects_invalid_arguments),
       cmocka_unit_test(test_message_writes_single_pass_stream_payload),

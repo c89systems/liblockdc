@@ -279,7 +279,9 @@ Lua configuration, including a path-shaped source.
 
 ### Local Pouch storage
 
-Use exactly one absolute, option-free `pouch://` endpoint for local storage.
+Use exactly one absolute, option-free `pouch://` endpoint for single-file
+storage. A build with `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` also accepts the
+opt-in `pouch+multifile://` directory receiver.
 Put all root-open policy in the nested `pouch` table; it includes crypto,
 compression, writer, durability, maintenance, queue-watch, and query-index
 settings. Presence is significant: `false` and `0` are explicit settings.
@@ -291,7 +293,7 @@ local client, err = lockdc.open({
   endpoints = { "pouch:///var/lib/my-service/lockd-root" },
   default_namespace = "default",
   pouch = {
-    crypto_key_file = "/var/lib/my-service/lockd-root/pouch.key",
+    crypto_key_file = "/var/lib/my-service/lockd-root.key",
     crypto_generate_key_file = true,
     compression = "zlib",
     query_indexing = false,
@@ -300,28 +302,18 @@ local client, err = lockdc.open({
 })
 ```
 
-The supported compression values are `"none"` and `"zlib"`. Omitting
-`pouch.compression` inherits the existing root's mode; a new root defaults to
-none. Explicitly selecting a different mode converts the entire root before
-`open` returns, with warning/info logs at start/completion. Competing shared
-writers prevent conversion: open warns and uses the stored mode. Conversion
-errors return the normal structured open error. Conversion replaces one
-canonical segment or snapshot at a time without duplicating the root. A failed
-or interrupted conversion resumes before the next open returns, even when
-`pouch.compression` is omitted. See
-[compression changes on open](pouch-compression.md) for recovery and disk-space
-requirements. Pouch remains
-exclusive single-writer by default; opening another writer for the same root
-returns the normal structured `lockdc.open` error. Set
-`pouch = { single_writer = false }` where shared writers are explicitly
-required.
+New roots default to exclusive ownership, NoSync and `"none"` compression.
+Set `pouch.single_writer = false` on each client for shared ownership and
+`pouch.durable_sync = true` to wait for durable group commit. Single-file Pouch
+requires `pouch.fsync_batch_max_ops = 0`. Existing roots inherit the stored
+compression mode when omitted. See [compression and conversion](pouch-compression.md)
+for explicit mode changes and recovery.
 
-Opening a Pouch root also upgrades released collection control metadata before
-returning the client. First upgrade requires all other clients to be closed,
-even for shared mode; contention returns status `LC_ERR_PENDING` and an error
-table with `server_code = "collection_upgrade_busy"`. Entry bodies are not
-rewritten. The upgrade is resumable after interruption and later opens skip
-the migration walk. See [collection storage upgrade](collection-leases.md#storage-upgrade).
+On `pouch://`, an open of an eligible legacy directory migrates it in place
+under exclusive ownership. Close other clients and keep the key available
+before the first upgrade. Set `pouch.disable_migration = true` to refuse
+migration with `server_code = "pouch_migration_disabled"`. See the
+[storage upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
 
 Typed Pouch settings are local-only: supplying a non-empty `pouch` table to a
 remote or Unix-socket client returns the normal structured open error. See
@@ -606,6 +598,17 @@ The returned receiver provides:
 Use a stable consumer ID and register it before producing history that must be
 retained. A slow cursor can retain more on-disk history, but normal Pouch open,
 read, query, and mutation paths never enumerate consumer records.
+
+Use the shell example for [backup and restore](pouch-backup.md). After restore
+through the C tool, the Lua client follows the destination on its next root
+operation. If `history:advance()` is the first consumer call after cutover,
+it reports the restored acknowledgement. Continue from that position.
+
+If the consumer reports `pouch_history_rescan_required`, rebuild the
+projection from the restored data, close the old history handle, and register
+the same identity at the rebuilt position. You can pause writers through the
+rebuild and registration to use `start_at_current = true`. The automatic rescan
+callback is available through the [C API](pouch-backup.md#resume-a-durable-history-consumer).
 
 ## Inbox/outboxes
 

@@ -7,14 +7,24 @@ while retaining those URLs as a supported compatibility mechanism.
 ## Endpoint and writer policy
 
 Select Pouch through a single absolute `pouch://` endpoint, for example
-`pouch:///var/lib/my-service/lockd-root`. The default is exclusive single-writer
-mode: one live process owns the root append path and normal acquire, update,
-release, queue, attachment, and query operations use the resident logstore fast
-path. Opening a second default writer for the same root fails instead of
-silently downgrading. Explicit shared-root writing remains available for callers
-that need multiple active local writers by adding `?single_writer=false`; that
-mode preserves correctness and process fencing but is not the primary
-performance target.
+`pouch:///var/lib/my-service/lockd-root`. The configured root is a file on
+platforms with container support. Eligible legacy directories migrate in
+place under exclusive ownership. Set `disable_migration=true` to leave a
+legacy directory in place and receive `pouch_migration_disabled`. New and
+existing container roots can open with either setting. See
+[the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
+
+Pouch opens in exclusive single-writer mode by default. Set
+`lc_pouch_settings.single_writer=0` with `LC_POUCH_SETTING_SINGLE_WRITER` for
+shared writers, or use `pouch.single_writer=false` in Lua. C also accepts the
+compatible `?single_writer=false` option. See the
+[storage guide](pouch-storage.md#create-and-open-a-root) for admission rules.
+
+`pouch+multifile://` selects the writable directory receiver when the library
+was built with `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON`. It uses the same settings
+interface and absolute path syntax. With the default build, the scheme returns
+`pouch_multifile_disabled`. Automatic migration through `pouch://` works in
+both builds.
 
 See the [storage specification](pouch-storage.md) for on-disk representation,
 recovery and maintenance semantics.
@@ -74,7 +84,8 @@ Supported Lua keys map to the C settings: `single_writer`, `durable_sync`,
 `indexer_flush_interval_seconds`, `background_compaction`,
 `disable_compaction_throttling`, `terminal_reclaim_min_bytes`, `queue_watch`,
 `query_engine`, `query_fallback_engine`, `query_indexing`, `crypto_key`,
-`crypto_key_file`, `crypto_generate_key_file`, and `compression`. Unknown keys
+`crypto_key_file`, `crypto_generate_key_file`, `compression`, and
+`disable_migration`. Unknown keys
 and wrong Lua types are rejected. Backend and value failures return the normal
 structured `lockdc.open` error.
 
@@ -94,11 +105,15 @@ and also drives state/collection expiry and dropped-partition cleanup, normally
 on a 30-minute cadence. Outbox receipt/dead-letter reclamation instead belongs
 to its explicitly acquired dispatcher.
 
-The durable-sync worker dispatches ready requests without a batching delay.
-Requests arriving during I/O form the next group. `fsync_batch_max_ops` is an
-upper bound, not a minimum group size; zero is unbounded. Handles in one process
+Single-file Pouch groups durable writes by the ready journal prefix and
+requires `fsync_batch_max_ops=0`. A nonzero limit fails at open with
+`pouch_fsync_batch_limit_unsupported`.
+
+The multifile durable-sync worker dispatches ready requests without a batching
+delay. Requests arriving during I/O form the next group. Zero
+`fsync_batch_max_ops` leaves group size unbounded. Handles in one process
 share the root's batcher and use their lowest nonzero bound. Separate processes
-have separate SDK queues.
+have separate queues.
 
 ## Resolution rules
 
@@ -109,14 +124,10 @@ Each field resolves once during client construction, in this order:
 3. the equivalent `pouch://` endpoint query option;
 4. the established Pouch default.
 
-Compression omission inherits the existing root's stored mode; only new roots
-default to `none`. Explicit `none` or `zlib` requests synchronous whole-root
-conversion when different. Competing writers cause a warning and use of the
-stored mode, while conversion errors fail the open. See
-[compression changes on open](pouch-compression.md). Conversion retires one
-source segment or snapshot at a time; indexed collections roll their converted
-output into final canonical parts. Interrupted work resumes even if the next
-open omits compression; no client is admitted to a partly converted root.
+Compression omission inherits the existing root's stored mode. A new root
+defaults to `none`. An explicit different mode requests exclusive conversion.
+See [compression and conversion](pouch-compression.md) for writer admission,
+history pins, space requirements and interrupted work.
 
 The selected typed setting always wins. For C callers,
 `pouch_settings.compression = "none"` overrides both the legacy dedicated field
@@ -134,14 +145,14 @@ query options remain supported for C deployments; Lua accepts only the typed
 Common legacy options are:
 
 - `compression=zlib` for streaming at-rest zlib compression. Omission inherits
-  an existing root; explicitly changing mode converts it before open returns
-  when no other writers are active. Conversion resumes after interruption and
-  replaces one segment or snapshot at a time without a second root. See
+  an existing root. A change requires exclusive conversion. See
   [compression changes](pouch-compression.md).
 - `crypto_key_file=/path/to/pouch.key` with `crypto_generate_key_file=true` for
   encrypted local roots
-- `durable_sync=true` and `fsync_batch_max_ops=<u64>` for root-scoped durable
-  group commit
+- `disable_migration=true` to make open reject a legacy directory without
+  changing it
+- `durable_sync=true` for root-scoped durable group commit.
+  `pouch+multifile://` also accepts `fsync_batch_max_ops=<u64>` as a group size limit.
 - `segment_target_bytes=<u64>` for rolling segment sizing
 - `indexer_flush_docs=<u64>` and `indexer_flush_interval_seconds=<u64>` for
   bounded query-index publication: exclusive roots publish at the document
@@ -152,8 +163,8 @@ Common legacy options are:
   throughput bound
 - `terminal_reclaim_min_bytes=<u64>` to set the minimum active-segment size
   before bounded terminal-history compaction seals it (default 1 MiB)
-- `queue_watch=true` to request filesystem-assisted queue wake-up where the
-  local filesystem supports it, with polling fallback otherwise
+- `queue_watch=true` to request queue notifications, with periodic rescans
+  for time-based and missed changes
 - `query_engine=index|scan` and `query_fallback_engine=index|scan` for the
   namespace query preference used at open
 - `query_indexing=false` for roots that never use indexed queries. This disables

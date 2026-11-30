@@ -46,9 +46,8 @@ history should keep it in dedicated archival storage.
 All producers and dispatchers for one namespace must use the same retention
 configuration. Explicit settings are rejected for remote lockd; this policy
 qualifies local Pouch only. The added public configuration and statistics
-fields were introduced in shared-library ABI generation 5. Current collection
-receiver/capability layouts use core ABI 9; rebuild C consumers and the optional
-PostgreSQL provider against the same core. See
+fields were introduced in shared-library ABI generation 5. Build C consumers
+and the optional PostgreSQL provider against the same core SDK. See
 [ABI compatibility](c-api.md#abi-and-storage-compatibility) and
 [upgrade instructions](../CHANGELOG.md#upgrading-from-024x).
 
@@ -74,10 +73,11 @@ safe ordering for claim deadlines and stateful checkpoints. Failures preserve
 the marker for retry, and durable markers survive process restarts.
 
 Each maintenance turn attempts at most eight markers per record type, then
-yields. The directory walk uses fixed memory and deadlines in filenames, and
-opens only the selected marker body. Its cost scales with the number of marker
-names; it does not parse every retained receipt, scan application documents,
-use the query index, or maintain a cache. An advisory turn cursor prevents a
+yields. Scheduling reads marker identities and their encoded deadlines, then
+opens selected marker bodies. The container captures marker names from its
+namespace catalog. The multifile receiver enumerates marker filenames.
+Discovery cost scales with the number of marker identities, independent of
+application documents and derived query indexes. An advisory turn cursor prevents a
 busy receipt from starving other eligible receipts. A marker read or validation
 failure also advances that advisory turn: the damaged marker and its parent
 remain untouched and the error remains observable, while other eligible

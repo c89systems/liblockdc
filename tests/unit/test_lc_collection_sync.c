@@ -17,6 +17,7 @@
 
 #include "../support/lc_test_tmp.h"
 #include "lc_collection_internal.h"
+#include "lc_pouch_storage.h"
 
 #define PREFIX LC_COLLECTION_TMP_PARENT "/collection-sync-"
 #define WRITERS 4
@@ -94,7 +95,7 @@ static void open_client(fixture *f, size_t index, int exclusive, long segment) {
   config.endpoint_count = 1U;
   config.default_namespace = "sync";
   config.pouch_settings = &settings;
-  check(f, lc_client_open(&config, &f->clients[index], &f->error));
+  check(f, lc_pouch_legacy_client_open(&config, &f->clients[index], &f->error));
 }
 
 static void open_handles(fixture *f, int exclusive, long segment) {
@@ -239,7 +240,11 @@ static int tracked_sync(int fd) {
     errno = EIO;
     return -1;
   }
+#if defined(__linux__)
   return fdatasync(fd);
+#else
+  return fsync(fd);
+#endif
 }
 
 static void parallel(fixture *f, int exclusive, int same_receiver,
@@ -618,7 +623,7 @@ static size_t callback_read(lc_source *source, void *bytes, size_t count,
   if (s->offset == 2 || count == 0)
     return 0;
   count = count > 2 - s->offset ? 2 - s->offset : count;
-  memcpy(bytes, "{}" + s->offset, count);
+  memcpy(bytes, &"{}"[s->offset], count);
   s->offset += count;
   return count;
 }

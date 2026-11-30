@@ -30,6 +30,64 @@ function(lc_add_integration_test target_name)
   endif()
 endfunction()
 
+if(TARGET lc_static AND lc_pouch_container_dir)
+  add_executable(lc_pouch_multifile_fixture test_pouch_multifile_admission.c)
+  target_compile_definitions(lc_pouch_multifile_fixture PRIVATE
+    LC_POUCH_MULTIFILE_FIXTURE=1)
+  target_link_libraries(lc_pouch_multifile_fixture PRIVATE lc_test_static)
+  lc_configure_c_test_target(lc_pouch_multifile_fixture)
+
+  add_executable(lc_pouch_multifile_admission_test
+    test_pouch_multifile_admission.c ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
+  target_link_libraries(lc_pouch_multifile_admission_test PRIVATE lc_static)
+  lc_configure_c_test_target(lc_pouch_multifile_admission_test)
+  add_dependencies(lc_pouch_multifile_admission_test lc_pouch_multifile_fixture)
+  add_test(NAME pouch_multifile_admission
+    COMMAND lc_pouch_multifile_admission_test "${CMAKE_CURRENT_BINARY_DIR}"
+      $<TARGET_FILE:lc_pouch_multifile_fixture> $<BOOL:${LOCKDC_ENABLE_POUCH_MULTIFILE}>)
+  set_tests_properties(pouch_multifile_admission PROPERTIES
+    LABELS "integration;offline;pouch" TIMEOUT 30)
+  if(LOCKDC_C_TEST_ENVIRONMENT)
+    set_tests_properties(pouch_multifile_admission PROPERTIES
+      ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT}")
+  endif()
+
+  foreach(fixture v0.13.0-body v0.24.0-journal v0.31.0-body v0.31.0-metadata
+                  v0.31.0-interrupted)
+    if(fixture MATCHES "-body$")
+      set(contents body)
+    else()
+      set(contents journal)
+    endif()
+    add_test(NAME pouch_published_multifile_migration_${fixture}
+      COMMAND lc_pouch_multifile_admission_test "${CMAKE_CURRENT_BINARY_DIR}"
+        --published-fixture "${CMAKE_COMMAND}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/pouch-${fixture}.tar.gz"
+        ${contents})
+    set_tests_properties(pouch_published_multifile_migration_${fixture} PROPERTIES
+      LABELS "integration;offline;pouch" TIMEOUT 30
+      ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT}")
+  endforeach()
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(lc_pouch_root_admission_test test_pouch_root_admission.c
+      ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
+    target_link_libraries(lc_pouch_root_admission_test PRIVATE lc_static)
+    target_link_options(lc_pouch_root_admission_test PRIVATE
+      "LINKER:--wrap=lc_pouch_path_ensure_directory"
+      "LINKER:--wrap=fdatasync" "LINKER:--wrap=unlinkat")
+    lc_configure_c_test_target(lc_pouch_root_admission_test)
+    foreach(mode retry shared shared-keys crash-before-publish crash-after-publish
+        unmarked-candidate batch-limit)
+      add_test(NAME pouch_root_admission_${mode}
+        COMMAND lc_pouch_root_admission_test "${CMAKE_CURRENT_BINARY_DIR}" ${mode})
+      set_tests_properties(pouch_root_admission_${mode} PROPERTIES
+        LABELS "integration;offline;pouch" TIMEOUT 30
+        ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT}")
+    endforeach()
+  endif()
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(lc_openssl_key_failure_test test_openssl_key_failure.c)
   target_link_libraries(lc_openssl_key_failure_test PRIVATE
@@ -69,6 +127,9 @@ if(TARGET lc_static AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(lc_pouch_key_failure_test test_pouch_key_failure.c
     ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
   target_link_libraries(lc_pouch_key_failure_test PRIVATE lc_static lc::openssl_crypto_static)
+  if(lc_pouch_container_dir)
+    target_compile_definitions(lc_pouch_key_failure_test PRIVATE LOCKDC_POUCH_CONTAINER=1)
+  endif()
   target_link_options(lc_pouch_key_failure_test PRIVATE
     "LINKER:--wrap=pthread_key_create" "LINKER:--wrap=pthread_key_delete")
   lc_configure_c_test_target(lc_pouch_key_failure_test)
@@ -234,7 +295,7 @@ endif()
 if(TARGET lc_static AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(lc_pouch_compaction_stack_test test_pouch_compaction_stack.c
     ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
-  target_link_libraries(lc_pouch_compaction_stack_test PRIVATE lc_static)
+  target_link_libraries(lc_pouch_compaction_stack_test PRIVATE lc_test_static)
   target_include_directories(lc_pouch_compaction_stack_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
   lc_configure_c_test_target(lc_pouch_compaction_stack_test)
   if(LOCKDC_TARGET_LIBC STREQUAL "musl")

@@ -2,33 +2,16 @@
 #define LC_COLLECTION_INTERNAL_H
 
 #include "lc_api_internal.h"
+#include "lc_collection_head.h"
 #include "lc_collection_ids.h"
 #include "lc_collection_maintenance.h"
 #include "lc_collection_migration.h"
 #include "lc_collection_order.h"
+#include "lc_collection_storage.h"
 #include "lc_pouch_collection_record.h"
 #include "lc_pouch_internal.h"
 
 #define LC_COLLECTION_CURSOR_BYTES 256U
-#define LC_COLLECTION_SNAPSHOT_BIT ((lc_u64)LC_I64_MAX + 1U)
-
-typedef struct lc_collection_disk_head {
-  lc_u64 active;
-  lc_u64 snapshot;
-  lc_u64 snapshot_generation;
-  /* Latest immutable snapshot group: snapshot .. snapshot + extra_parts. */
-  lc_u64 snapshot_extra_parts;
-  lc_u64 tail_segment;
-  lc_u64 tail_offset;
-  lc_u64 next_snapshot;
-  lc_u64 published_at;
-  lc_pouch_unix_seconds retention;
-  /* Explicit expiry overrides append directives through this generation. */
-  lc_u64 retention_generation;
-  lc_u64 max_entries;
-  lc_collection_lease_info lease;
-  int dropped;
-} lc_collection_disk_head;
 
 /* Unused canonical address ranges, owned exclusively by this handle. Only
  * metadata is retained; no payload or extra descriptor is held by idle ranges.
@@ -57,7 +40,18 @@ typedef struct lc_collection_handle {
   int metadata_fd;
   int append_fd;
   int active_fd;
+  lc_collection_segment active;
   int streams_fd;
+  lc_collection_file_reads native_reads;
+  lc_collection_read_storage reads;
+  lc_collection_authority authority;
+  lc_collection_segments segments;
+  lc_collection_control control;
+  lc_collection_projections projections;
+  lc_collection_query_storage queries;
+  lc_collection_layout layout;
+  lc_collection_owner owner;
+  lc_collection_lock metadata_pin, streams_pin;
   unsigned long stream_writers;
   lc_collection_region stream_regions[LC_COLLECTION_IDLE_REGIONS];
   /* Keep the immutable cached head inode alive across atomic replacements:
@@ -105,12 +99,18 @@ typedef struct lc_collection_guard {
   lc_collection_call *call;
   int mode;
   int append;
-  int commit_fd;
+  lc_collection_lock commit_pin, append_pin;
 } lc_collection_guard;
 
 int lc_collection_call_begin(lc_collection *self, int mutating,
                              lc_collection_call *call, lc_error *error);
+int lc_collection_owned_open(lc_pouch *, lc_client_handle *, const char *ns,
+                             const char *name, const char *id,
+                             lc_collection_owner, lc_collection **, lc_error *);
+int lc_collection_file_catalog_bound(lc_collection_handle *, lc_error *);
+int lc_collection_file_catalog_remove(lc_collection_handle *, lc_error *);
 void lc_collection_call_end(lc_collection_call *call);
+int lc_collection_source_callback_active(void);
 /* A writer owns this independent reference, including after public close. */
 void lc_collection_handle_hold(lc_collection_handle *collection);
 void lc_collection_handle_release(lc_collection_handle *collection);
@@ -148,9 +148,10 @@ void lc_collection_metadata_leave(lc_collection_handle *collection);
  * Release before callbacks. Appenders take their shared commit pin only after
  * consuming the source, so callback reads may still capture the previous view.
  */
-int lc_collection_capture_enter(lc_collection_handle *collection, int *pin,
-                                lc_error *error);
-void lc_collection_capture_leave(lc_collection_handle *collection, int *pin);
+int lc_collection_capture_enter(lc_collection_handle *collection,
+                                lc_collection_lock *pin, lc_error *error);
+void lc_collection_capture_leave(lc_collection_handle *collection,
+                                 lc_collection_lock *pin);
 /* Order for mutations: root, catalog, join/session, append, commit, metadata.
  * Snapshot capture prepares before taking commit authority and never waits
  * for append authority behind it. Root-only scopes
@@ -222,33 +223,36 @@ int lc_collection_lookup_id(lc_collection_handle *collection,
 int lc_collection_prepare(lc_collection_handle *collection, lc_error *error);
 /* Called under metadata authority; pins one canonical topology until close. */
 int lc_collection_read_pin(lc_collection_handle *collection, lc_u64 snapshot,
-                           int *fd, lc_error *error);
+                           lc_collection_lock *, lc_error *error);
 int lc_collection_refresh_view(lc_collection_handle *collection,
                                lc_error *error);
-int lc_collection_record_file(lc_collection_handle *, lc_u64, int *, lc_u64 *,
-                              lc_u64 *, lc_error *);
+/* Refresh receiver-local disposable metadata under metadata authority only.
+ * Does not repair/truncate canonical storage or wait for append authority. */
+int lc_collection_projection_capture(lc_collection_handle *, lc_error *);
+int lc_collection_projection_catchup(lc_collection_handle *, lc_error *);
+int lc_collection_record_input(lc_collection_handle *, lc_u64,
+                               lc_collection_input *, lc_error *);
 int lc_collection_record_ref(lc_collection_handle *collection, lc_u64 segment,
-                             lc_u64 offset, int *fd, lc_u64 *fd_segment,
-                             lc_u64 *fd_end, lc_pouch_collection_record *out,
-                             lc_error *error);
+                             lc_u64 offset, lc_collection_input *,
+                             lc_pouch_collection_record *out, lc_error *error);
 int lc_collection_record_ref_prefix(lc_collection_handle *, lc_u64, lc_u64,
-                                    int *, lc_u64 *, lc_u64 *,
+                                    lc_collection_input *,
                                     lc_pouch_collection_record *, void *,
                                     size_t, size_t *, lc_error *);
 /* Resolves metadata history for a pinned read generation. The current record
- * must already be loaded, and fd describes it. Only bounded metadata is read.
+ * must already be loaded, and input pins it. Only bounded metadata is read.
  */
 int lc_collection_record_at(lc_collection_handle *collection, lc_u64 generation,
-                            int *fd, lc_u64 *fd_segment, lc_u64 *fd_end,
+                            lc_collection_input *,
                             lc_pouch_collection_record *record,
                             lc_error *error);
 int lc_collection_record_body(lc_collection_handle *collection,
-                              const lc_pouch_collection_record *record, int *fd,
-                              lc_u64 *fd_segment, lc_u64 *fd_end,
-                              lc_error *error);
+                              const lc_pouch_collection_record *record,
+                              lc_collection_input *, lc_error *error);
 int lc_collection_record_path(lc_collection_handle *collection, lc_u64 segment,
                               char **out, char leaf[64], lc_error *error);
 int lc_collection_record_leaf(lc_u64 segment, char leaf[64], lc_error *error);
+int lc_collection_record_segment(const char *, lc_u64 *, lc_error *);
 int lc_collection_hash(const void *bytes, size_t length, unsigned char out[32],
                        lc_error *error);
 int lc_collection_head_token(lc_collection_handle *, char[65], lc_error *);
@@ -262,11 +266,12 @@ int lc_collection_edit_status_method(lc_collection *, const char *,
                                      lc_collection_edit_status_res *,
                                      lc_error *);
 int lc_collection_edit_project(lc_collection_handle *, lc_collection_order *,
-                               lc_collection_ids *, int,
+                               lc_collection_ids *, lc_pouch_record_io,
                                const lc_pouch_collection_record *,
                                const lc_pouch_collection_record *, lc_u64, int,
                                lc_error *);
-typedef int (*lc_collection_compact_output_fn)(void *, lc_u64, int *,
+typedef int (*lc_collection_compact_output_fn)(void *, lc_u64,
+                                               lc_pouch_record_io *,
                                                const char **, lc_u64 *,
                                                lc_error *);
 int lc_collection_edit_compact(lc_collection_handle *, lc_collection_ids *,
@@ -321,6 +326,8 @@ int lc_collection_retention_maintain(lc_collection *collection, int *dropped,
 int lc_collection_cleanup_files(lc_collection_handle *collection,
                                 lc_pouch_maintenance_result *out,
                                 lc_error *error);
+int lc_collection_file_cleanup(lc_collection_handle *,
+                               lc_pouch_maintenance_result *, lc_error *);
 enum {
   LC_COLLECTION_COMPACT_CAPTURED = 1,
   LC_COLLECTION_COMPACT_COPIED,

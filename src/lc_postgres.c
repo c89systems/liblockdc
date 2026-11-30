@@ -46,12 +46,14 @@ typedef struct token {
   int valid;
 } token;
 
-struct lc_sql_borrow {
+struct lc_sql_borrow_impl {
+  lc_sql_borrow pub;
   token *validity;
   unsigned long generation;
 };
 
-struct lc_postgres_branch {
+struct lc_postgres_branch_impl {
+  lc_postgres_branch pub;
   lc_postgres *resource;
   lc_postgres_branch *next;
   lc_xa_branch_record record;
@@ -59,7 +61,8 @@ struct lc_postgres_branch {
   int ended;
 };
 
-struct lc_postgres {
+struct lc_postgres_impl {
+  lc_postgres pub;
   lc_xa_store *store;
   char *connection_info;
   lc_xa_branch_record identity;
@@ -81,7 +84,8 @@ struct lc_postgres {
   lc_xa_branch_record job_record;
 };
 
-struct lc_postgres_operation {
+struct lc_postgres_operation_impl {
+  lc_postgres_operation pub;
   lc_postgres *resource;
   lc_postgres_branch *branch;
   cpkt_postgres_connection *connection;
@@ -111,8 +115,8 @@ static int fail(lc_error *error, int code, const char *message) {
 }
 
 static int owner(lc_postgres *resource, lc_error *error) {
-  if (resource == NULL || resource->process != getpid() ||
-      !pthread_equal(resource->owner, pthread_self()))
+  if (resource == NULL || resource->impl->process != getpid() ||
+      !pthread_equal(resource->impl->owner, pthread_self()))
     return fail(error, LC_ERR_INVALID,
                 "PostgreSQL handle belongs to another process/thread");
   return LC_OK;
@@ -169,7 +173,7 @@ static void quiet_notice(void *context, cpkt_postgres_connection *connection,
 }
 
 static void invalidate(lc_postgres_branch *branch) {
-  token *value = branch->validity;
+  token *value = branch->impl->validity;
   if (value == NULL || !value->valid)
     return;
   value->valid = 0;
@@ -185,7 +189,7 @@ static void drain_wake(lc_postgres *resource) {
   char byte;
   ssize_t count;
   do {
-    count = read(resource->wake[0], &byte, 1U);
+    count = read(resource->impl->wake[0], &byte, 1U);
   } while (count == 1 || (count < 0 && errno == EINTR));
 }
 
@@ -197,75 +201,76 @@ static void *journal_worker(void *context) {
   int prepared;
   lc_xa_branch_record record;
   lc_xa_branch_record loaded;
-  pthread_mutex_lock(&resource->mutex);
+  pthread_mutex_lock(&resource->impl->mutex);
   for (;;) {
-    while (resource->job == 0 && !resource->stopping)
-      pthread_cond_wait(&resource->condition, &resource->mutex);
-    if (resource->stopping && resource->job == 0)
+    while (resource->impl->job == 0 && !resource->impl->stopping)
+      pthread_cond_wait(&resource->impl->condition, &resource->impl->mutex);
+    if (resource->impl->stopping && resource->impl->job == 0)
       break;
-    job = resource->job;
-    record = resource->job_record;
+    job = resource->impl->job;
+    record = resource->impl->job_record;
     prepared = 0;
-    pthread_mutex_unlock(&resource->mutex);
-    lc_error_cleanup(&resource->job_error);
-    lc_error_init(&resource->job_error);
+    pthread_mutex_unlock(&resource->impl->mutex);
+    lc_error_cleanup(&resource->impl->job_error);
+    lc_error_init(&resource->impl->job_error);
     if (job == JOB_REGISTER)
-      rc = lc_xa_store_register_blocking(resource->store, &record,
-                                         &resource->job_error);
+      rc = lc_xa_store_register_blocking(resource->impl->store, &record,
+                                         &resource->impl->job_error);
     else if (job == JOB_ENROLL)
-      rc = lc_xa_store_enroll_blocking(resource->store, &record,
-                                       &resource->job_error);
+      rc = lc_xa_store_enroll_blocking(resource->impl->store, &record,
+                                       &resource->impl->job_error);
     else if (job == JOB_PROGRESS)
-      rc = lc_xa_store_progress_blocking(resource->store, &record,
-                                         &resource->job_error);
+      rc = lc_xa_store_progress_blocking(resource->impl->store, &record,
+                                         &resource->impl->job_error);
     else {
-      rc = lc_xa_store_read_blocking(resource->store, record.txn_id,
+      rc = lc_xa_store_read_blocking(resource->impl->store, record.txn_id,
                                      record.branch_id, &loaded, &prepared,
-                                     &resource->job_error);
+                                     &resource->impl->job_error);
       if (rc == LC_OK)
         record = loaded;
     }
-    pthread_mutex_lock(&resource->mutex);
-    resource->job_record = record;
-    resource->job_rc = rc;
-    resource->job_prepared = prepared;
-    resource->job = 0;
-    resource->job_done = 1;
-    pthread_cond_broadcast(&resource->condition);
-    while (write(resource->wake[1], &byte, 1U) < 0 && errno == EINTR) {
+    pthread_mutex_lock(&resource->impl->mutex);
+    resource->impl->job_record = record;
+    resource->impl->job_rc = rc;
+    resource->impl->job_prepared = prepared;
+    resource->impl->job = 0;
+    resource->impl->job_done = 1;
+    pthread_cond_broadcast(&resource->impl->condition);
+    while (write(resource->impl->wake[1], &byte, 1U) < 0 && errno == EINTR) {
     }
   }
-  pthread_mutex_unlock(&resource->mutex);
+  pthread_mutex_unlock(&resource->impl->mutex);
   return NULL;
 }
 
 static void journal_record(lc_postgres_operation *op, int job,
                            const lc_xa_branch_record *record, int next) {
-  lc_postgres *resource = op->resource;
-  pthread_mutex_lock(&resource->mutex);
+  lc_postgres *resource = op->impl->resource;
+  pthread_mutex_lock(&resource->impl->mutex);
   /* A closed/cancelled operation may have left its completed wake byte. It
    * must not keep the next operation readable while its own job is pending. */
   drain_wake(resource);
-  resource->job_record = *record;
-  resource->job_done = 0;
-  resource->job = job;
-  pthread_cond_signal(&resource->condition);
-  pthread_mutex_unlock(&resource->mutex);
-  op->state = JOURNAL;
-  op->after_journal = next;
-  op->events = 1U;
+  resource->impl->job_record = *record;
+  resource->impl->job_done = 0;
+  resource->impl->job = job;
+  pthread_cond_signal(&resource->impl->condition);
+  pthread_mutex_unlock(&resource->impl->mutex);
+  op->impl->state = JOURNAL;
+  op->impl->after_journal = next;
+  op->impl->events = 1U;
 }
 
 static void journal(lc_postgres_operation *op, int job, int next) {
-  journal_record(
-      op, job,
-      op->branch != NULL ? &op->branch->record : &op->resource->identity, next);
+  journal_record(op, job,
+                 op->impl->branch != NULL ? &op->impl->branch->impl->record
+                                          : &op->impl->resource->impl->identity,
+                 next);
 }
 
 static void progress(lc_postgres_operation *op, unsigned char phase,
                      unsigned char evidence, lc_unix_seconds completed,
                      int next) {
-  lc_xa_branch_record record = op->branch->record;
+  lc_xa_branch_record record = op->impl->branch->impl->record;
   record.phase = phase;
   if (phase == LC_XA_PREPARED)
     record.prepared_observed = 1;
@@ -323,47 +328,55 @@ int lc_postgres_open(lc_xa_store *store, const lc_postgres_config *config,
     return fail(error, LC_ERR_INVALID,
                 "PostgreSQL requires journal, stable resource ID and explicit "
                 "socket/numeric host/hostaddr");
-  resource = (lc_postgres *)calloc(1U, sizeof(*resource));
+  resource = (lc_postgres *)calloc(1U, sizeof(struct lc_postgres_impl));
   if (resource == NULL)
     return fail(error, LC_ERR_NOMEM, "cannot allocate PostgreSQL resource");
-  resource->connection_info =
+  resource->impl = (struct lc_postgres_impl *)resource;
+  resource->register_start = lc_postgres_register_start;
+  resource->branch_start = lc_postgres_branch_start;
+  resource->recover_start = lc_postgres_recover_start;
+  resource->status_start = lc_postgres_status_start;
+  resource->inventory_start = lc_postgres_inventory_start;
+  resource->close_blocking = lc_postgres_close_blocking;
+  resource->impl->connection_info =
       (char *)malloc(strlen(config->connection_info) + 1U);
-  if (resource->connection_info == NULL) {
+  if (resource->impl->connection_info == NULL) {
     free(resource);
     return fail(error, LC_ERR_NOMEM, "cannot copy PostgreSQL configuration");
   }
-  strcpy(resource->connection_info, config->connection_info);
-  strcpy(resource->identity.resource_id, config->resource_id);
-  resource->store = store;
-  resource->process = getpid();
-  resource->owner = pthread_self();
-  lc_error_init(&resource->job_error);
-  rc = pthread_mutex_init(&resource->mutex, NULL);
+  strcpy(resource->impl->connection_info, config->connection_info);
+  strcpy(resource->impl->identity.resource_id, config->resource_id);
+  resource->impl->store = store;
+  resource->impl->process = getpid();
+  resource->impl->owner = pthread_self();
+  lc_error_init(&resource->impl->job_error);
+  rc = pthread_mutex_init(&resource->impl->mutex, NULL);
   if (rc != 0)
     goto failed_config;
-  rc = pthread_cond_init(&resource->condition, NULL);
+  rc = pthread_cond_init(&resource->impl->condition, NULL);
   if (rc != 0)
     goto failed_mutex;
-  if (pipe(resource->wake) != 0)
+  if (pipe(resource->impl->wake) != 0)
     goto failed_cond;
-  if (fcntl(resource->wake[0], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(resource->wake[1], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(resource->wake[0], F_SETFD, FD_CLOEXEC) < 0 ||
-      fcntl(resource->wake[1], F_SETFD, FD_CLOEXEC) < 0)
+  if (fcntl(resource->impl->wake[0], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(resource->impl->wake[1], F_SETFL, O_NONBLOCK) < 0 ||
+      fcntl(resource->impl->wake[0], F_SETFD, FD_CLOEXEC) < 0 ||
+      fcntl(resource->impl->wake[1], F_SETFD, FD_CLOEXEC) < 0)
     goto failed_pipe;
-  if (pthread_create(&resource->worker, NULL, journal_worker, resource) != 0)
+  if (pthread_create(&resource->impl->worker, NULL, journal_worker, resource) !=
+      0)
     goto failed_pipe;
   *out = resource;
   return LC_OK;
 failed_pipe:
-  close(resource->wake[0]);
-  close(resource->wake[1]);
+  close(resource->impl->wake[0]);
+  close(resource->impl->wake[1]);
 failed_cond:
-  pthread_cond_destroy(&resource->condition);
+  pthread_cond_destroy(&resource->impl->condition);
 failed_mutex:
-  pthread_mutex_destroy(&resource->mutex);
+  pthread_mutex_destroy(&resource->impl->mutex);
 failed_config:
-  free(resource->connection_info);
+  free(resource->impl->connection_info);
   free(resource);
   return fail(error, LC_ERR_INVALID,
               "cannot initialize PostgreSQL durability worker");
@@ -378,8 +391,8 @@ static int operation(lc_postgres *resource, int kind, int64_t deadline,
     *out = NULL;
   if (rc != LC_OK)
     return rc;
-  if (out == NULL || resource->active != NULL || deadline < -1 ||
-      (kind != OP_REGISTER && !resource->registered))
+  if (out == NULL || resource->impl->active != NULL || deadline < -1 ||
+      (kind != OP_REGISTER && !resource->impl->registered))
     return fail(
         error, LC_ERR_INVALID,
         "resource is unregistered, busy or operation arguments are invalid");
@@ -387,15 +400,22 @@ static int operation(lc_postgres *resource, int kind, int64_t deadline,
   if (now < 0 || (deadline > 0 && deadline <= now))
     return fail(error, LC_ERR_INVALID,
                 "PostgreSQL operation deadline has expired");
-  op = (lc_postgres_operation *)calloc(1U, sizeof(*op));
+  op = (lc_postgres_operation *)calloc(
+      1U, sizeof(struct lc_postgres_operation_impl));
   if (op == NULL)
     return fail(error, LC_ERR_NOMEM, "cannot allocate PostgreSQL operation");
-  op->resource = resource;
-  op->kind = kind;
-  op->state = CONNECT;
-  op->deadline = deadline == 0 ? now + 30000 : deadline;
-  op->events = 2U;
-  resource->active = op;
+  op->impl = (struct lc_postgres_operation_impl *)op;
+  op->advance = lc_postgres_operation_advance;
+  op->wait = lc_postgres_operation_wait;
+  op->result = lc_postgres_operation_result;
+  op->cancel = lc_postgres_operation_cancel;
+  op->close_blocking = lc_postgres_operation_close_blocking;
+  op->impl->resource = resource;
+  op->impl->kind = kind;
+  op->impl->state = CONNECT;
+  op->impl->deadline = deadline == 0 ? now + 30000 : deadline;
+  op->impl->events = 2U;
+  resource->impl->active = op;
   *out = op;
   return LC_OK;
 }
@@ -404,33 +424,42 @@ int lc_postgres_register_start(lc_postgres *resource, int64_t deadline,
                                lc_postgres_operation **out, lc_error *error) {
   int rc = operation(resource, OP_REGISTER, deadline, out, error);
   if (rc == LC_OK)
-    resource->registered = 0;
+    resource->impl->registered = 0;
   return rc;
 }
 
 static int new_branch(lc_postgres_operation *op, const char *txn_id,
                       const char *branch_id, lc_error *error) {
   lc_postgres_branch *branch =
-      (lc_postgres_branch *)calloc(1U, sizeof(*branch));
+      (lc_postgres_branch *)calloc(1U, sizeof(struct lc_postgres_branch_impl));
   int rc;
   if (branch == NULL)
     return fail(error, LC_ERR_NOMEM, "cannot allocate PostgreSQL branch");
-  branch->resource = op->resource;
-  strcpy(branch->record.txn_id, txn_id);
-  strcpy(branch->record.resource_id, op->resource->identity.resource_id);
+  branch->impl = (struct lc_postgres_branch_impl *)branch;
+  branch->prepare_start = lc_postgres_prepare_start;
+  branch->resolve_start = lc_postgres_resolve_start;
+  branch->close = lc_postgres_branch_close;
+  branch->borrow = lc_postgres_branch_borrow;
+  branch->borrow_generic = lc_postgres_branch_borrow_generic;
+  branch->record = lc_postgres_branch_record;
+  branch->impl->resource = op->impl->resource;
+  strcpy(branch->impl->record.txn_id, txn_id);
+  strcpy(branch->impl->record.resource_id,
+         op->impl->resource->impl->identity.resource_id);
   if (branch_id != NULL) {
-    strcpy(branch->record.branch_id, branch_id);
+    strcpy(branch->impl->record.branch_id, branch_id);
     rc = LC_OK;
   } else
-    rc = lc_xid_new(branch->record.branch_id, error);
+    rc = lc_xid_new(branch->impl->record.branch_id, error);
   if (rc != LC_OK) {
     free(branch);
     return rc;
   }
-  (void)snprintf(branch->record.gid, sizeof(branch->record.gid), "lc-%s-%s-%s",
-                 branch->record.resource_id, txn_id, branch->record.branch_id);
-  op->branch = branch;
-  op->owns_branch = 1;
+  (void)snprintf(branch->impl->record.gid, sizeof(branch->impl->record.gid),
+                 "lc-%s-%s-%s", branch->impl->record.resource_id, txn_id,
+                 branch->impl->record.branch_id);
+  op->impl->branch = branch;
+  op->impl->owns_branch = 1;
   return LC_OK;
 }
 
@@ -467,9 +496,9 @@ static int clean_branch(lc_postgres_branch *branch, lc_error *error) {
   token *value;
   if (branch == NULL)
     return fail(error, LC_ERR_INVALID, "branch is required");
-  if (owner(branch->resource, error) != LC_OK)
+  if (owner(branch->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  value = branch->validity;
+  value = branch->impl->validity;
   if (value == NULL || !value->valid || value->borrowed ||
       value->results != 0UL ||
       cpkt_postgres_pipeline_status_get(value->connection) !=
@@ -490,19 +519,19 @@ int lc_postgres_prepare_start(lc_postgres_branch *branch, int64_t deadline,
     *out = NULL;
   if (rc != LC_OK)
     return rc;
-  if (branch->record.phase != LC_XA_ENROLLED || branch->ended)
+  if (branch->impl->record.phase != LC_XA_ENROLLED || branch->impl->ended)
     return fail(error, LC_ERR_INVALID, "branch is no longer open for prepare");
-  if (!protocol_drained(branch->validity)) {
+  if (!protocol_drained(branch->impl->validity)) {
     invalidate(branch);
     return fail(error, LC_ERR_INVALID,
                 "undrained application results require branch recovery");
   }
-  rc = operation(branch->resource, OP_PREPARE, deadline, out, error);
+  rc = operation(branch->impl->resource, OP_PREPARE, deadline, out, error);
   if (rc == LC_OK) {
-    (*out)->branch = branch;
-    (*out)->connection = branch->validity->connection;
-    branch->ended = 1;
-    (*out)->state = VERIFY_XID;
+    (*out)->impl->branch = branch;
+    (*out)->impl->connection = branch->impl->validity->connection;
+    branch->impl->ended = 1;
+    (*out)->impl->state = VERIFY_XID;
   }
   return rc;
 }
@@ -516,14 +545,14 @@ int lc_postgres_resolve_start(lc_postgres_branch *branch, int commit,
   if (branch == NULL || (commit != 0 && commit != 1))
     return fail(error, LC_ERR_INVALID,
                 "resolution requires branch and explicit decision");
-  if (owner(branch->resource, error) != LC_OK)
+  if (owner(branch->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (branch->validity != NULL && branch->validity->borrowed)
+  if (branch->impl->validity != NULL && branch->impl->validity->borrowed)
     return fail(error, LC_ERR_INVALID, "cannot resolve a borrowed branch");
-  rc = operation(branch->resource, OP_RESOLVE, deadline, out, error);
+  rc = operation(branch->impl->resource, OP_RESOLVE, deadline, out, error);
   if (rc == LC_OK) {
-    (*out)->branch = branch;
-    (*out)->commit = commit;
+    (*out)->impl->branch = branch;
+    (*out)->impl->commit = commit;
     /* Always re-read durable phase: never trust tentative in-memory progress.
      */
     journal(*out, JOB_READ, CONNECT);
@@ -542,7 +571,7 @@ int lc_postgres_recover_start(lc_postgres *resource, const char *txn_id,
                 "recovery requires exact transaction/branch IDs and decision");
   rc = operation(resource, OP_RECOVER, deadline, out, error);
   if (rc == LC_OK) {
-    (*out)->commit = commit;
+    (*out)->impl->commit = commit;
     rc = new_branch(*out, txn_id, branch_id, error);
     if (rc == LC_OK)
       journal(*out, JOB_READ, CONNECT);
@@ -584,9 +613,9 @@ int lc_postgres_inventory_start(lc_postgres *resource, const char *after_gid,
         "inventory limit is 1..64 and continuation must fit a native GID");
   rc = operation(resource, OP_INVENTORY, deadline, out, error);
   if (rc == LC_OK) {
-    (*out)->limit = limit == 0U ? 64U : limit;
+    (*out)->impl->limit = limit == 0U ? 64U : limit;
     if (after_gid != NULL)
-      strcpy((*out)->after_gid, after_gid);
+      strcpy((*out)->impl->after_gid, after_gid);
   }
   return rc;
 }
@@ -635,33 +664,38 @@ static int identity_result(lc_postgres_operation *op,
       !decimal_text(identity.role_oid) || !decimal_text(capacity) ||
       strcmp(primary, "f") != 0 || strtol(version, NULL, 10) < 140000)
     return LC_ERR_PROTOCOL;
-  if (op->kind == OP_REGISTER) {
-    strcpy(op->resource->identity.system_id, identity.system_id);
-    strcpy(op->resource->identity.database_oid, identity.database_oid);
-    strcpy(op->resource->identity.role_oid, identity.role_oid);
-  } else if (strcmp(identity.system_id, op->resource->identity.system_id) !=
-                 0 ||
+  if (op->impl->kind == OP_REGISTER) {
+    strcpy(op->impl->resource->impl->identity.system_id, identity.system_id);
+    strcpy(op->impl->resource->impl->identity.database_oid,
+           identity.database_oid);
+    strcpy(op->impl->resource->impl->identity.role_oid, identity.role_oid);
+  } else if (strcmp(identity.system_id,
+                    op->impl->resource->impl->identity.system_id) != 0 ||
              strcmp(identity.database_oid,
-                    op->resource->identity.database_oid) != 0 ||
-             strcmp(identity.role_oid, op->resource->identity.role_oid) != 0)
+                    op->impl->resource->impl->identity.database_oid) != 0 ||
+             strcmp(identity.role_oid,
+                    op->impl->resource->impl->identity.role_oid) != 0)
     return LC_ERR_PROTOCOL;
-  if (op->kind == OP_START) {
-    strcpy(op->branch->record.system_id, identity.system_id);
-    strcpy(op->branch->record.database_oid, identity.database_oid);
-    strcpy(op->branch->record.role_oid, identity.role_oid);
-  } else if (op->branch != NULL &&
-             (strcmp(op->branch->record.resource_id,
-                     op->resource->identity.resource_id) != 0 ||
-              strcmp(op->branch->record.system_id, identity.system_id) != 0 ||
-              strcmp(op->branch->record.database_oid, identity.database_oid) !=
-                  0 ||
-              strcmp(op->branch->record.role_oid, identity.role_oid) != 0))
+  if (op->impl->kind == OP_START) {
+    strcpy(op->impl->branch->impl->record.system_id, identity.system_id);
+    strcpy(op->impl->branch->impl->record.database_oid, identity.database_oid);
+    strcpy(op->impl->branch->impl->record.role_oid, identity.role_oid);
+  } else if (op->impl->branch != NULL &&
+             (strcmp(op->impl->branch->impl->record.resource_id,
+                     op->impl->resource->impl->identity.resource_id) != 0 ||
+              strcmp(op->impl->branch->impl->record.system_id,
+                     identity.system_id) != 0 ||
+              strcmp(op->impl->branch->impl->record.database_oid,
+                     identity.database_oid) != 0 ||
+              strcmp(op->impl->branch->impl->record.role_oid,
+                     identity.role_oid) != 0))
     return LC_ERR_PROTOCOL;
-  if (op->branch != NULL) {
+  if (op->impl->branch != NULL) {
     (void)snprintf(expected_gid, sizeof(expected_gid), "lc-%s-%s-%s",
-                   op->resource->identity.resource_id,
-                   op->branch->record.txn_id, op->branch->record.branch_id);
-    if (strcmp(expected_gid, op->branch->record.gid) != 0)
+                   op->impl->resource->impl->identity.resource_id,
+                   op->impl->branch->impl->record.txn_id,
+                   op->impl->branch->impl->record.branch_id);
+    if (strcmp(expected_gid, op->impl->branch->impl->record.gid) != 0)
       return LC_ERR_PROTOCOL;
   }
   return LC_OK;
@@ -687,11 +721,12 @@ static int inspect_result(lc_postgres_operation *op,
   if (!cell(result, 0, 0, xid, sizeof(xid)) ||
       !cell(result, 0, 1, database, sizeof(database)) ||
       !cell(result, 0, 2, role, sizeof(role)) ||
-      strtoul(xid, NULL, 10) != xid32(op->branch->record.full_xid) ||
-      strcmp(database, op->branch->record.database_oid) != 0 ||
-      strcmp(role, op->branch->record.role_oid) != 0)
+      strtoul(xid, NULL, 10) !=
+          xid32(op->impl->branch->impl->record.full_xid) ||
+      strcmp(database, op->impl->branch->impl->record.database_oid) != 0 ||
+      strcmp(role, op->impl->branch->impl->record.role_oid) != 0)
     return LC_ERR_PROTOCOL;
-  op->result.native_outcome = LC_POSTGRES_OUTCOME_IN_PROGRESS;
+  op->impl->result.native_outcome = LC_POSTGRES_OUTCOME_IN_PROGRESS;
   return LC_OK;
 }
 
@@ -699,53 +734,53 @@ static int parse_result(lc_postgres_operation *op,
                         cpkt_postgres_result *result) {
   char status[16];
   size_t i;
-  if (op->state == IDENTITY)
+  if (op->impl->state == IDENTITY)
     return identity_result(op, result);
-  if (op->state == VERIFY_XID) {
+  if (op->impl->state == VERIFY_XID) {
     char current_xid[21];
     char current_role[11];
     if (cpkt_postgres_result_row_count(result) != 1 ||
         cpkt_postgres_result_field_count(result) != 2 ||
         !cell(result, 0, 0, current_xid, sizeof(current_xid)) ||
         !cell(result, 0, 1, current_role, sizeof(current_role)) ||
-        strcmp(current_xid, op->branch->record.full_xid) != 0 ||
-        strcmp(current_role, op->branch->record.role_oid) != 0)
+        strcmp(current_xid, op->impl->branch->impl->record.full_xid) != 0 ||
+        strcmp(current_role, op->impl->branch->impl->record.role_oid) != 0)
       return LC_ERR_PROTOCOL;
   }
-  if (op->state == XID) {
+  if (op->impl->state == XID) {
     if (cpkt_postgres_result_row_count(result) != 1 ||
         cpkt_postgres_result_field_count(result) != 1 ||
-        !cell(result, 0, 0, op->branch->record.full_xid,
-              sizeof(op->branch->record.full_xid)) ||
-        !decimal_text(op->branch->record.full_xid))
+        !cell(result, 0, 0, op->impl->branch->impl->record.full_xid,
+              sizeof(op->impl->branch->impl->record.full_xid)) ||
+        !decimal_text(op->impl->branch->impl->record.full_xid))
       return LC_ERR_PROTOCOL;
-  } else if (op->state == INSPECT)
+  } else if (op->impl->state == INSPECT)
     return inspect_result(op, result);
-  else if (op->state == STATUS) {
+  else if (op->impl->state == STATUS) {
     if (cpkt_postgres_result_row_count(result) != 1 ||
         cpkt_postgres_result_field_count(result) != 1)
       return LC_ERR_PROTOCOL;
     if (cpkt_postgres_result_value_is_null(result, 0, 0))
-      op->result.native_outcome = LC_POSTGRES_OUTCOME_DISCARDED;
+      op->impl->result.native_outcome = LC_POSTGRES_OUTCOME_DISCARDED;
     else {
       if (!cell(result, 0, 0, status, sizeof(status)))
         return LC_ERR_PROTOCOL;
-      op->result.native_outcome =
+      op->impl->result.native_outcome =
           strcmp(status, "committed") == 0     ? LC_POSTGRES_OUTCOME_COMMITTED
           : strcmp(status, "aborted") == 0     ? LC_POSTGRES_OUTCOME_ABORTED
           : strcmp(status, "in progress") == 0 ? LC_POSTGRES_OUTCOME_IN_PROGRESS
                                                : LC_POSTGRES_OUTCOME_UNKNOWN;
-      if (op->result.native_outcome == LC_POSTGRES_OUTCOME_UNKNOWN)
+      if (op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_UNKNOWN)
         return LC_ERR_PROTOCOL;
     }
-  } else if (op->state == INVENTORY) {
+  } else if (op->impl->state == INVENTORY) {
     int rows = cpkt_postgres_result_row_count(result);
-    if (rows < 0 || (size_t)rows > op->limit ||
+    if (rows < 0 || (size_t)rows > op->impl->limit ||
         cpkt_postgres_result_field_count(result) != 4)
       return LC_ERR_PROTOCOL;
-    op->result.row_count = (size_t)rows;
+    op->impl->result.row_count = (size_t)rows;
     for (i = 0U; i < (size_t)rows; ++i) {
-      lc_postgres_inventory_row *row = &op->result.rows[i];
+      lc_postgres_inventory_row *row = &op->impl->result.rows[i];
       if (!cell(result, (int)i, 0, row->gid, sizeof(row->gid)) ||
           !cell(result, (int)i, 1, row->xid, sizeof(row->xid)) ||
           !cell(result, (int)i, 2, row->database_oid,
@@ -763,7 +798,7 @@ static int submit(lc_postgres_operation *op) {
   const char *sql = NULL;
   char limit[16];
   char prefix[64];
-  if (op->state == IDENTITY)
+  if (op->impl->state == IDENTITY)
     sql = "SELECT system_identifier::text,(SELECT oid::text FROM pg_database "
           "WHERE datname=current_database()),(SELECT oid::text FROM pg_roles "
           "WHERE "
@@ -772,31 +807,31 @@ static int submit(lc_postgres_operation *op) {
           "current_setting('transaction_read_only')::boolean),current_setting('"
           "server_version_num') FROM "
           "pg_control_system()";
-  else if (op->state == BEGIN_BRANCH)
+  else if (op->impl->state == BEGIN_BRANCH)
     sql = "BEGIN";
-  else if (op->state == XID)
+  else if (op->impl->state == XID)
     sql = "SELECT pg_current_xact_id()::text";
-  else if (op->state == VERIFY_XID)
+  else if (op->impl->state == VERIFY_XID)
     sql = "SELECT pg_current_xact_id()::text,(SELECT oid::text FROM pg_roles "
           "WHERE rolname=current_user)";
-  else if (op->state == PREPARE || op->state == RESOLVE) {
-    (void)snprintf(op->sql, sizeof(op->sql), "%s '%s'",
-                   op->state == PREPARE ? "PREPARE TRANSACTION"
-                   : op->commit         ? "COMMIT PREPARED"
-                                        : "ROLLBACK PREPARED",
-                   op->branch->record.gid);
-    sql = op->sql;
-  } else if (op->state == INSPECT) {
+  else if (op->impl->state == PREPARE || op->impl->state == RESOLVE) {
+    (void)snprintf(op->impl->sql, sizeof(op->impl->sql), "%s '%s'",
+                   op->impl->state == PREPARE ? "PREPARE TRANSACTION"
+                   : op->impl->commit         ? "COMMIT PREPARED"
+                                              : "ROLLBACK PREPARED",
+                   op->impl->branch->impl->record.gid);
+    sql = op->impl->sql;
+  } else if (op->impl->state == INSPECT) {
     sql = "SELECT transaction::text,(SELECT oid::text FROM pg_database WHERE "
           "datname=p.database),(SELECT oid::text FROM pg_roles WHERE "
           "rolname=p.owner) FROM pg_prepared_xacts p WHERE gid=$1";
-    values[0] = op->branch->record.gid;
+    values[0] = op->impl->branch->impl->record.gid;
     count = 1;
-  } else if (op->state == STATUS) {
+  } else if (op->impl->state == STATUS) {
     sql = "SELECT pg_xact_status($1::xid8)";
-    values[0] = op->branch->record.full_xid;
+    values[0] = op->impl->branch->impl->record.full_xid;
     count = 1;
-  } else if (op->state == INVENTORY) {
+  } else if (op->impl->state == INVENTORY) {
     sql = "SELECT gid,transaction::text,(SELECT oid::text FROM pg_database "
           "WHERE datname=p.database),(SELECT oid::text FROM pg_roles WHERE "
           "rolname=p.owner) FROM pg_prepared_xacts p WHERE "
@@ -804,27 +839,27 @@ static int submit(lc_postgres_operation *op) {
           "left(gid,length($1))=$1 AND gid COLLATE \"C\">$2 COLLATE \"C\" "
           "ORDER BY gid COLLATE \"C\" LIMIT $3::integer";
     (void)snprintf(prefix, sizeof(prefix), "lc-%s-",
-                   op->resource->identity.resource_id);
-    (void)snprintf(limit, sizeof(limit), "%lu", (unsigned long)op->limit);
+                   op->impl->resource->impl->identity.resource_id);
+    (void)snprintf(limit, sizeof(limit), "%lu", (unsigned long)op->impl->limit);
     values[0] = prefix;
-    values[1] = op->after_gid;
+    values[1] = op->impl->after_gid;
     values[2] = limit;
     count = 3;
   }
   if (sql == NULL ||
-      !cpkt_postgres_send_query_params(op->connection, sql, count, NULL, values,
-                                       NULL, NULL, 0))
+      !cpkt_postgres_send_query_params(op->impl->connection, sql, count, NULL,
+                                       values, NULL, NULL, 0))
     return LC_ERR_TRANSPORT;
-  op->query_sent = 1;
-  op->got_result = 0;
-  op->query_rc = LC_OK;
+  op->impl->query_sent = 1;
+  op->impl->got_result = 0;
+  op->impl->query_rc = LC_OK;
   return LC_OK;
 }
 
 static void next_query(lc_postgres_operation *op, int state) {
-  op->state = state;
-  op->query_sent = 0;
-  op->events = 2U;
+  op->impl->state = state;
+  op->impl->query_sent = 0;
+  op->impl->events = 2U;
 }
 
 static int record_completion(lc_postgres_operation *op,
@@ -832,56 +867,58 @@ static int record_completion(lc_postgres_operation *op,
   time_t now = time(NULL);
   if (now <= 0)
     return LC_ERR_INVALID;
-  progress(op, op->commit ? LC_XA_COMMITTED : LC_XA_ABORTED, evidence,
+  progress(op, op->impl->commit ? LC_XA_COMMITTED : LC_XA_ABORTED, evidence,
            (lc_unix_seconds)now, DONE);
   return LC_OK;
 }
 
 static int after_query(lc_postgres_operation *op) {
-  lc_xa_branch_record *record = op->branch != NULL ? &op->branch->record : NULL;
-  if (op->query_rc != LC_OK) {
-    if (op->state == RESOLVE && strcmp(op->result.sqlstate, "42704") == 0) {
+  lc_xa_branch_record *record =
+      op->impl->branch != NULL ? &op->impl->branch->impl->record : NULL;
+  if (op->impl->query_rc != LC_OK) {
+    if (op->impl->state == RESOLVE &&
+        strcmp(op->impl->result.sqlstate, "42704") == 0) {
       /* Repeat inventory/status after a concurrent matching resolver. */
-      op->result.native_outcome = LC_POSTGRES_OUTCOME_UNKNOWN;
+      op->impl->result.native_outcome = LC_POSTGRES_OUTCOME_UNKNOWN;
       next_query(op, INSPECT);
       return LC_OK;
     }
-    return op->query_rc;
+    return op->impl->query_rc;
   }
-  if (op->state == IDENTITY) {
-    if (op->kind == OP_REGISTER)
+  if (op->impl->state == IDENTITY) {
+    if (op->impl->kind == OP_REGISTER)
       journal(op, JOB_REGISTER, DONE);
-    else if (op->kind == OP_START)
+    else if (op->impl->kind == OP_START)
       next_query(op, BEGIN_BRANCH);
-    else if (op->kind == OP_INVENTORY)
+    else if (op->impl->kind == OP_INVENTORY)
       next_query(op, INVENTORY);
-    else if (op->kind == OP_STATUS)
+    else if (op->impl->kind == OP_STATUS)
       next_query(op, STATUS);
     else if (record->phase >= LC_XA_COMMITTED) {
-      if ((record->phase == LC_XA_COMMITTED) != op->commit)
+      if ((record->phase == LC_XA_COMMITTED) != op->impl->commit)
         return LC_ERR_PROTOCOL;
-      op->state = DONE;
+      op->impl->state = DONE;
     } else {
       unsigned char required =
-          op->commit ? LC_XA_COMMIT_SENT : LC_XA_ROLLBACK_SENT;
-      if (op->commit && record->phase != LC_XA_PREPARED &&
+          op->impl->commit ? LC_XA_COMMIT_SENT : LC_XA_ROLLBACK_SENT;
+      if (op->impl->commit && record->phase != LC_XA_PREPARED &&
           record->phase != required)
         return LC_ERR_PROTOCOL;
       progress(op, required, LC_XA_EVIDENCE_NONE, 0, INSPECT);
     }
-  } else if (op->state == BEGIN_BRANCH)
+  } else if (op->impl->state == BEGIN_BRANCH)
     next_query(op, XID);
-  else if (op->state == VERIFY_XID) {
+  else if (op->impl->state == VERIFY_XID) {
     progress(op, LC_XA_PREPARE_SENT, LC_XA_EVIDENCE_NONE, 0, PREPARE);
-  } else if (op->state == XID)
+  } else if (op->impl->state == XID)
     journal(op, JOB_ENROLL, DONE);
-  else if (op->state == PREPARE) {
-    if (cpkt_postgres_transaction_status_get(op->connection) !=
+  else if (op->impl->state == PREPARE) {
+    if (cpkt_postgres_transaction_status_get(op->impl->connection) !=
         CPKT_POSTGRES_TRANSACTION_IDLE)
       return LC_ERR_PROTOCOL;
     progress(op, LC_XA_PREPARED, LC_XA_EVIDENCE_NONE, 0, DONE);
-  } else if (op->state == INSPECT) {
-    if (op->result.native_outcome == LC_POSTGRES_OUTCOME_IN_PROGRESS) {
+  } else if (op->impl->state == INSPECT) {
+    if (op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_IN_PROGRESS) {
       if (!record->prepared_observed) {
         lc_xa_branch_record observed = *record;
         observed.prepared_observed = 1;
@@ -890,47 +927,49 @@ static int after_query(lc_postgres_operation *op) {
         next_query(op, RESOLVE);
     } else
       next_query(op, STATUS);
-  } else if (op->state == STATUS) {
-    if (op->kind == OP_STATUS) {
-      op->state = DONE;
+  } else if (op->impl->state == STATUS) {
+    if (op->impl->kind == OP_STATUS) {
+      op->impl->state = DONE;
       return LC_OK;
     }
-    if (op->result.native_outcome == LC_POSTGRES_OUTCOME_IN_PROGRESS)
+    if (op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_IN_PROGRESS)
       return LC_ERR_PENDING;
-    if ((op->result.native_outcome == LC_POSTGRES_OUTCOME_COMMITTED &&
-         !op->commit) ||
-        (op->result.native_outcome == LC_POSTGRES_OUTCOME_ABORTED &&
-         op->commit))
+    if ((op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_COMMITTED &&
+         !op->impl->commit) ||
+        (op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_ABORTED &&
+         op->impl->commit))
       return LC_ERR_PROTOCOL;
-    if (op->result.native_outcome == LC_POSTGRES_OUTCOME_DISCARDED) {
+    if (op->impl->result.native_outcome == LC_POSTGRES_OUTCOME_DISCARDED) {
       /* A durable native preparation observation and matching intent permit
        * NULL fallback, including ABORT after a lost prepare acknowledgement.
        * Observing prepared work after ABORT never manufactures a YES vote. */
-      if (!op->prepared && !record->prepared_observed)
+      if (!op->impl->prepared && !record->prepared_observed)
         return LC_ERR_PROTOCOL;
       return record_completion(op, LC_XA_EVIDENCE_RECONCILED);
     }
     return record_completion(op, LC_XA_EVIDENCE_NATIVE);
-  } else if (op->state == RESOLVE) {
-    op->result.native_outcome = op->commit ? LC_POSTGRES_OUTCOME_COMMITTED
-                                           : LC_POSTGRES_OUTCOME_ABORTED;
+  } else if (op->impl->state == RESOLVE) {
+    op->impl->result.native_outcome = op->impl->commit
+                                          ? LC_POSTGRES_OUTCOME_COMMITTED
+                                          : LC_POSTGRES_OUTCOME_ABORTED;
     return record_completion(op, LC_XA_EVIDENCE_ACK);
-  } else if (op->state == INVENTORY)
-    op->state = DONE;
+  } else if (op->impl->state == INVENTORY)
+    op->impl->state = DONE;
   return LC_OK;
 }
 
 static int finish(lc_postgres_operation *op, int rc, lc_error *error) {
-  op->state = DONE;
-  op->terminal_rc = rc;
+  op->impl->state = DONE;
+  op->impl->terminal_rc = rc;
   if (rc != LC_OK) {
-    if (op->branch != NULL)
-      op->result.record = op->branch->record;
-    if (op->branch != NULL && (op->kind == OP_START || op->kind == OP_PREPARE))
-      invalidate(op->branch);
-    if (op->connection != NULL && op->connection_owned)
-      cpkt_postgres_connection_free(op->connection);
-    op->connection = NULL;
+    if (op->impl->branch != NULL)
+      op->impl->result.record = op->impl->branch->impl->record;
+    if (op->impl->branch != NULL &&
+        (op->impl->kind == OP_START || op->impl->kind == OP_PREPARE))
+      invalidate(op->impl->branch);
+    if (op->impl->connection != NULL && op->impl->connection_owned)
+      cpkt_postgres_connection_free(op->impl->connection);
+    op->impl->connection = NULL;
     return fail(
         error, rc,
         rc == LC_ERR_PENDING
@@ -939,18 +978,18 @@ static int finish(lc_postgres_operation *op, int rc, lc_error *error) {
             ? "PostgreSQL state or backend contradicts XA journal"
             : "PostgreSQL operation failed; durable work remains recoverable");
   }
-  if (op->branch != NULL) {
-    op->result.record = op->branch->record;
-    if (op->kind != OP_STATUS)
-      op->result.branch = op->branch;
-    if (op->owns_branch && op->kind != OP_STATUS) {
-      op->branch->next = op->resource->branches;
-      op->resource->branches = op->branch;
-      op->owns_branch = 0;
+  if (op->impl->branch != NULL) {
+    op->impl->result.record = op->impl->branch->impl->record;
+    if (op->impl->kind != OP_STATUS)
+      op->impl->result.branch = op->impl->branch;
+    if (op->impl->owns_branch && op->impl->kind != OP_STATUS) {
+      op->impl->branch->impl->next = op->impl->resource->impl->branches;
+      op->impl->resource->impl->branches = op->impl->branch;
+      op->impl->owns_branch = 0;
     }
   }
-  if (op->kind == OP_REGISTER)
-    op->resource->registered = 1;
+  if (op->impl->kind == OP_REGISTER)
+    op->impl->resource->impl->registered = 1;
   return LC_OK;
 }
 
@@ -964,92 +1003,94 @@ int lc_postgres_operation_advance(lc_postgres_operation *op, lc_error *error) {
   cpkt_postgres_retrieval_status retrieved;
   cpkt_postgres_result_status status;
   const char *sqlstate;
-  if (op == NULL || owner(op->resource, error) != LC_OK)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (op->state == DONE)
-    return op->terminal_rc == LC_OK
+  if (op->impl->state == DONE)
+    return op->impl->terminal_rc == LC_OK
                ? LC_OK
-               : fail(error, op->terminal_rc,
+               : fail(error, op->impl->terminal_rc,
                       "PostgreSQL operation ended with recoverable failure");
   /* A submitted journal write must be observed before cancellation/expiry can
    * reclaim anything. Its completion cannot make the native operation run late.
    */
   for (steps = 0; steps < 8; ++steps) {
-    if (op->state == JOURNAL) {
-      pthread_mutex_lock(&op->resource->mutex);
-      if (!op->resource->job_done) {
-        pthread_mutex_unlock(&op->resource->mutex);
+    if (op->impl->state == JOURNAL) {
+      pthread_mutex_lock(&op->impl->resource->impl->mutex);
+      if (!op->impl->resource->impl->job_done) {
+        pthread_mutex_unlock(&op->impl->resource->impl->mutex);
         return LC_ERR_PENDING;
       }
-      rc = op->resource->job_rc;
-      if (op->after_journal == CONNECT)
-        op->prepared = op->resource->job_prepared ||
-                       op->resource->job_record.prepared_observed;
-      if (op->branch != NULL && rc == LC_OK)
-        op->branch->record = op->resource->job_record;
-      pthread_mutex_unlock(&op->resource->mutex);
-      drain_wake(op->resource);
+      rc = op->impl->resource->impl->job_rc;
+      if (op->impl->after_journal == CONNECT)
+        op->impl->prepared =
+            op->impl->resource->impl->job_prepared ||
+            op->impl->resource->impl->job_record.prepared_observed;
+      if (op->impl->branch != NULL && rc == LC_OK)
+        op->impl->branch->impl->record = op->impl->resource->impl->job_record;
+      pthread_mutex_unlock(&op->impl->resource->impl->mutex);
+      drain_wake(op->impl->resource);
       if (rc != LC_OK)
         return finish(op, rc, error);
-      if (op->cancelled)
+      if (op->impl->cancelled)
         return finish(op, LC_ERR_TRANSPORT, error);
-      if (op->after_journal == INSPECT && op->branch != NULL) {
-        invalidate(op->branch);
-        op->branch->ended = 1;
+      if (op->impl->after_journal == INSPECT && op->impl->branch != NULL) {
+        invalidate(op->impl->branch);
+        op->impl->branch->impl->ended = 1;
       }
-      if (op->kind == OP_RECOVER || op->kind == OP_RESOLVE) {
-        if (op->after_journal == CONNECT)
-          op->result.record = op->branch->record;
+      if (op->impl->kind == OP_RECOVER || op->impl->kind == OP_RESOLVE) {
+        if (op->impl->after_journal == CONNECT)
+          op->impl->result.record = op->impl->branch->impl->record;
       }
-      next_query(op, op->after_journal);
-      if (op->state == DONE) {
-        if (op->branch != NULL && op->branch->record.phase >= LC_XA_COMMITTED &&
-            !op->completion_read) {
-          op->completion_read = 1;
+      next_query(op, op->impl->after_journal);
+      if (op->impl->state == DONE) {
+        if (op->impl->branch != NULL &&
+            op->impl->branch->impl->record.phase >= LC_XA_COMMITTED &&
+            !op->impl->completion_read) {
+          op->impl->completion_read = 1;
           journal(op, JOB_READ, DONE);
           continue;
         }
         return finish(op, LC_OK, error);
       }
     }
-    if (op->deadline != -1 && monotonic_ms() >= op->deadline)
+    if (op->impl->deadline != -1 && monotonic_ms() >= op->impl->deadline)
       return finish(op, LC_ERR_TIMEOUT, error);
-    if (op->state == CONNECT) {
-      if (op->connection == NULL) {
-        op->connection =
-            cpkt_postgres_connect_start(op->resource->connection_info);
-        op->connection_owned = 1;
-        if (op->connection == NULL)
+    if (op->impl->state == CONNECT) {
+      if (op->impl->connection == NULL) {
+        op->impl->connection = cpkt_postgres_connect_start(
+            op->impl->resource->impl->connection_info);
+        op->impl->connection_owned = 1;
+        if (op->impl->connection == NULL)
           return finish(op, LC_ERR_NOMEM, error);
-        if (!cpkt_postgres_set_diagnostic_sink(op->connection, quiet_diagnostic,
-                                               NULL))
+        if (!cpkt_postgres_set_diagnostic_sink(op->impl->connection,
+                                               quiet_diagnostic, NULL))
           return finish(op, LC_ERR_NOMEM, error);
-        if (!cpkt_postgres_set_notice_processor(op->connection, quiet_notice,
-                                                NULL, NULL, NULL))
+        if (!cpkt_postgres_set_notice_processor(op->impl->connection,
+                                                quiet_notice, NULL, NULL, NULL))
           return finish(op, LC_ERR_NOMEM, error);
       }
-      poll_status = cpkt_postgres_connect_poll(op->connection);
+      poll_status = cpkt_postgres_connect_poll(op->impl->connection);
       if (poll_status == CPKT_POSTGRES_POLL_FAILED)
         return finish(op, LC_ERR_TRANSPORT, error);
       if (poll_status != CPKT_POSTGRES_POLL_OK) {
-        op->events = poll_status == CPKT_POSTGRES_POLL_READING ? 1U : 2U;
+        op->impl->events = poll_status == CPKT_POSTGRES_POLL_READING ? 1U : 2U;
         return LC_ERR_PENDING;
       }
-      if (cpkt_postgres_set_nonblocking(op->connection, 1) != 0)
+      if (cpkt_postgres_set_nonblocking(op->impl->connection, 1) != 0)
         return finish(op, LC_ERR_TRANSPORT, error);
-      if (op->kind == OP_START) {
+      if (op->impl->kind == OP_START) {
         token *value = (token *)calloc(1U, sizeof(*value));
         if (value == NULL)
           return finish(op, LC_ERR_NOMEM, error);
-        value->connection = op->connection;
+        value->connection = op->impl->connection;
         value->thread = pthread_self();
         value->process = getpid();
         value->references = 1UL;
         value->generation = 1UL;
         value->valid = 1;
-        op->branch->validity = value;
-        op->connection_owned = 0;
-        if (cpkt_postgres_event_register(op->connection, result_event,
+        op->impl->branch->impl->validity = value;
+        op->impl->connection_owned = 0;
+        if (cpkt_postgres_event_register(op->impl->connection, result_event,
                                          "lockdc-xa-borrow", value) == NULL)
           return finish(op, LC_ERR_NOMEM, error);
         ++value->references; /* Connection event context, also held by results.
@@ -1057,47 +1098,47 @@ int lc_postgres_operation_advance(lc_postgres_operation *op, lc_error *error) {
       }
       next_query(op, IDENTITY);
     }
-    if (!op->query_sent) {
+    if (!op->impl->query_sent) {
       rc = submit(op);
       if (rc != LC_OK)
         return finish(op, rc, error);
     }
-    flush = cpkt_postgres_flush(op->connection);
-    if (flush < 0 || !cpkt_postgres_consume_input(op->connection))
+    flush = cpkt_postgres_flush(op->impl->connection);
+    if (flush < 0 || !cpkt_postgres_consume_input(op->impl->connection))
       return finish(op, LC_ERR_TRANSPORT, error);
-    op->events = 1U | (flush != 0 ? 2U : 0U);
-    if (flush != 0 || cpkt_postgres_is_busy(op->connection))
+    op->impl->events = 1U | (flush != 0 ? 2U : 0U);
+    if (flush != 0 || cpkt_postgres_is_busy(op->impl->connection))
       return LC_ERR_PENDING;
     result = NULL;
-    retrieved = cpkt_postgres_get_result_checked(op->connection, &result,
+    retrieved = cpkt_postgres_get_result_checked(op->impl->connection, &result,
                                                  &retrieval_error);
     if (retrieved == CPKT_POSTGRES_RETRIEVAL_FAILED) {
-      memcpy(op->result.sqlstate, retrieval_error.sqlstate,
-             sizeof(op->result.sqlstate));
+      memcpy(op->impl->result.sqlstate, retrieval_error.sqlstate,
+             sizeof(op->impl->result.sqlstate));
       return finish(op, LC_ERR_TRANSPORT, error);
     }
     if (retrieved == CPKT_POSTGRES_RETRIEVAL_RESULT) {
-      if (++op->got_result != 1)
-        op->query_rc = LC_ERR_PROTOCOL;
+      if (++op->impl->got_result != 1)
+        op->impl->query_rc = LC_ERR_PROTOCOL;
       status = cpkt_postgres_result_status_get(result);
       if (status != CPKT_POSTGRES_RESULT_COMMAND_OK &&
           status != CPKT_POSTGRES_RESULT_TUPLES_OK) {
         sqlstate = cpkt_postgres_result_error_field(
             result, CPKT_POSTGRES_DIAG_SQLSTATE);
         if (sqlstate != NULL && strlen(sqlstate) == 5U)
-          strcpy(op->result.sqlstate, sqlstate);
-        op->query_rc = LC_ERR_SERVER;
-      } else if (op->query_rc == LC_OK)
-        op->query_rc = parse_result(op, result);
+          strcpy(op->impl->result.sqlstate, sqlstate);
+        op->impl->query_rc = LC_ERR_SERVER;
+      } else if (op->impl->query_rc == LC_OK)
+        op->impl->query_rc = parse_result(op, result);
       cpkt_postgres_result_free(result);
       continue;
     }
-    if (op->got_result != 1)
+    if (op->impl->got_result != 1)
       return finish(op, LC_ERR_PROTOCOL, error);
     rc = after_query(op);
     if (rc != LC_OK)
       return finish(op, rc, error);
-    if (op->state == DONE)
+    if (op->impl->state == DONE)
       return finish(op, LC_OK, error);
   }
   return LC_ERR_PENDING;
@@ -1105,37 +1146,39 @@ int lc_postgres_operation_advance(lc_postgres_operation *op, lc_error *error) {
 
 int lc_postgres_operation_wait(lc_postgres_operation *op, lc_postgres_wait *out,
                                lc_error *error) {
-  if (op == NULL || out == NULL || owner(op->resource, error) != LC_OK)
+  if (op == NULL || out == NULL || owner(op->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  out->deadline_ms = op->deadline;
-  out->events = op->state == DONE ? 0U : op->events;
-  out->fd = op->state == JOURNAL     ? op->resource->wake[0]
-            : op->connection != NULL ? cpkt_postgres_socket(op->connection)
-                                     : -1;
+  out->deadline_ms = op->impl->deadline;
+  out->events = op->impl->state == DONE ? 0U : op->impl->events;
+  out->fd = op->impl->state == JOURNAL ? op->impl->resource->impl->wake[0]
+            : op->impl->connection != NULL
+                ? cpkt_postgres_socket(op->impl->connection)
+                : -1;
   return LC_OK;
 }
 
 const lc_postgres_result *
 lc_postgres_operation_result(const lc_postgres_operation *op) {
-  return op != NULL && owner(op->resource, NULL) == LC_OK && op->state == DONE
-             ? &op->result
+  return op != NULL && owner(op->impl->resource, NULL) == LC_OK &&
+                 op->impl->state == DONE
+             ? &op->impl->result
              : NULL;
 }
 
 int lc_postgres_operation_cancel(lc_postgres_operation *op, lc_error *error) {
-  if (op == NULL || owner(op->resource, error) != LC_OK)
+  if (op == NULL || owner(op->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (op->state == DONE)
+  if (op->impl->state == DONE)
     return LC_OK;
   /* Stop native transmissions now, even if durability is still in flight. */
-  if (op->branch != NULL)
-    invalidate(op->branch);
-  if (op->connection != NULL && op->connection_owned)
-    cpkt_postgres_connection_free(op->connection);
-  op->connection = NULL;
-  op->cancelled = 1;
-  if (op->state == JOURNAL) {
-    op->deadline = monotonic_ms();
+  if (op->impl->branch != NULL)
+    invalidate(op->impl->branch);
+  if (op->impl->connection != NULL && op->impl->connection_owned)
+    cpkt_postgres_connection_free(op->impl->connection);
+  op->impl->connection = NULL;
+  op->impl->cancelled = 1;
+  if (op->impl->state == JOURNAL) {
+    op->impl->deadline = monotonic_ms();
     return LC_ERR_PENDING;
   }
   (void)finish(op, LC_ERR_TRANSPORT, NULL);
@@ -1144,26 +1187,26 @@ int lc_postgres_operation_cancel(lc_postgres_operation *op, lc_error *error) {
 
 void lc_postgres_operation_close_blocking(lc_postgres_operation *op) {
   lc_postgres *resource;
-  if (op == NULL || owner(op->resource, NULL) != LC_OK)
+  if (op == NULL || owner(op->impl->resource, NULL) != LC_OK)
     return;
-  resource = op->resource;
-  if (op->state != DONE) {
+  resource = op->impl->resource;
+  if (op->impl->state != DONE) {
     (void)lc_postgres_operation_cancel(op, NULL);
     /* Serial worker rendezvous; condition is also used for shutdown. */
-    pthread_mutex_lock(&resource->mutex);
-    while (resource->job != 0)
-      pthread_cond_wait(&resource->condition, &resource->mutex);
-    pthread_mutex_unlock(&resource->mutex);
+    pthread_mutex_lock(&resource->impl->mutex);
+    while (resource->impl->job != 0)
+      pthread_cond_wait(&resource->impl->condition, &resource->impl->mutex);
+    pthread_mutex_unlock(&resource->impl->mutex);
   }
-  if (op->connection != NULL && op->connection_owned)
-    cpkt_postgres_connection_free(op->connection);
-  if (op->owns_branch) {
-    invalidate(op->branch);
-    if (op->branch->validity != NULL)
-      release_token(op->branch->validity);
-    free(op->branch);
+  if (op->impl->connection != NULL && op->impl->connection_owned)
+    cpkt_postgres_connection_free(op->impl->connection);
+  if (op->impl->owns_branch) {
+    invalidate(op->impl->branch);
+    if (op->impl->branch->impl->validity != NULL)
+      release_token(op->impl->branch->impl->validity);
+    free(op->impl->branch);
   }
-  resource->active = NULL;
+  resource->impl->active = NULL;
   free(op);
 }
 
@@ -1175,16 +1218,20 @@ int lc_postgres_branch_borrow(lc_postgres_branch *branch, lc_sql_borrow **out,
     *out = NULL;
   if (rc != LC_OK)
     return rc;
-  if (out == NULL || branch->ended || branch->resource->active != NULL)
+  if (out == NULL || branch->impl->ended ||
+      branch->impl->resource->impl->active != NULL)
     return fail(error, LC_ERR_INVALID,
                 "branch is ended/busy or borrow output is missing");
-  borrow = (lc_sql_borrow *)calloc(1U, sizeof(*borrow));
+  borrow = (lc_sql_borrow *)calloc(1U, sizeof(struct lc_sql_borrow_impl));
   if (borrow == NULL)
     return fail(error, LC_ERR_NOMEM, "cannot allocate connection borrow");
-  borrow->validity = branch->validity;
-  borrow->generation = branch->validity->generation;
-  ++borrow->validity->references;
-  borrow->validity->borrowed = 1;
+  borrow->impl = (struct lc_sql_borrow_impl *)borrow;
+  borrow->postgres = lc_sql_borrow_postgres;
+  borrow->release = lc_sql_borrow_release;
+  borrow->impl->validity = branch->impl->validity;
+  borrow->impl->generation = branch->impl->validity->generation;
+  ++borrow->impl->validity->references;
+  borrow->impl->validity->borrowed = 1;
   *out = borrow;
   return LC_OK;
 }
@@ -1207,9 +1254,9 @@ static int generic_view(void *context, lc_xa_connection_view *out,
   memcpy(out->txn_id, borrow->identity.txn_id, sizeof(out->txn_id));
   memcpy(out->branch_id, borrow->identity.branch_id, sizeof(out->branch_id));
   out->native_connection = connection;
-  out->owner_process = (uint64_t)borrow->native->validity->process;
-  out->owner_thread = &borrow->native->validity->thread;
-  out->generation = (uint64_t)borrow->native->generation;
+  out->owner_process = (uint64_t)borrow->native->impl->validity->process;
+  out->owner_thread = &borrow->native->impl->validity->thread;
+  out->generation = (uint64_t)borrow->native->impl->generation;
   return LC_OK;
 }
 
@@ -1235,7 +1282,7 @@ int lc_postgres_branch_borrow_generic(lc_postgres_branch *branch,
   borrow = (generic_borrow *)calloc(1U, sizeof(*borrow));
   if (borrow == NULL)
     return fail(error, LC_ERR_NOMEM, "cannot allocate generic borrow context");
-  borrow->identity = branch->record;
+  borrow->identity = branch->impl->record;
   rc = lc_postgres_branch_borrow(branch, &borrow->native, error);
   if (rc != LC_OK) {
     free(borrow);
@@ -1251,12 +1298,12 @@ int lc_postgres_branch_borrow_generic(lc_postgres_branch *branch,
 
 int lc_sql_borrow_postgres(lc_sql_borrow *borrow,
                            cpkt_postgres_connection **out, lc_error *error) {
-  token *value = borrow != NULL ? borrow->validity : NULL;
+  token *value = borrow != NULL ? borrow->impl->validity : NULL;
   if (out != NULL)
     *out = NULL;
   if (value == NULL || out == NULL || value->process != getpid() ||
       !pthread_equal(value->thread, pthread_self()) || !value->valid ||
-      value->generation != borrow->generation)
+      value->generation != borrow->impl->generation)
     return fail(error, LC_ERR_INVALID,
                 "borrow is stale or belongs to another process/thread");
   *out = value->connection;
@@ -1269,7 +1316,7 @@ int lc_sql_borrow_release(lc_sql_borrow *borrow, lc_error *error) {
   int rc = LC_OK;
   if (borrow == NULL)
     return LC_OK;
-  value = borrow->validity;
+  value = borrow->impl->validity;
   if (value->process != getpid() ||
       !pthread_equal(value->thread, pthread_self()))
     return fail(error, LC_ERR_INVALID,
@@ -1298,8 +1345,8 @@ int lc_sql_borrow_release(lc_sql_borrow *borrow, lc_error *error) {
 
 const lc_xa_branch_record *
 lc_postgres_branch_record(const lc_postgres_branch *branch) {
-  return branch != NULL && owner(branch->resource, NULL) == LC_OK
-             ? &branch->record
+  return branch != NULL && owner(branch->impl->resource, NULL) == LC_OK
+             ? &branch->impl->record
              : NULL;
 }
 
@@ -1307,19 +1354,19 @@ int lc_postgres_branch_close(lc_postgres_branch *branch, lc_error *error) {
   lc_postgres_branch **link;
   if (branch == NULL)
     return LC_OK;
-  if (owner(branch->resource, error) != LC_OK)
+  if (owner(branch->impl->resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  if (branch->resource->active != NULL &&
-      branch->resource->active->branch == branch)
+  if (branch->impl->resource->impl->active != NULL &&
+      branch->impl->resource->impl->active->impl->branch == branch)
     return fail(error, LC_ERR_INVALID, "close branch operation first");
   invalidate(branch);
-  for (link = &branch->resource->branches; *link != NULL && *link != branch;
-       link = &(*link)->next) {
+  for (link = &branch->impl->resource->impl->branches;
+       *link != NULL && *link != branch; link = &(*link)->impl->next) {
   }
   if (*link == branch)
-    *link = branch->next;
-  if (branch->validity != NULL)
-    release_token(branch->validity);
+    *link = branch->impl->next;
+  if (branch->impl->validity != NULL)
+    release_token(branch->impl->validity);
   free(branch);
   return LC_OK;
 }
@@ -1329,20 +1376,20 @@ int lc_postgres_close_blocking(lc_postgres *resource, lc_error *error) {
     return LC_OK;
   if (owner(resource, error) != LC_OK)
     return LC_ERR_INVALID;
-  lc_postgres_operation_close_blocking(resource->active);
-  while (resource->branches != NULL)
-    (void)lc_postgres_branch_close(resource->branches, NULL);
-  pthread_mutex_lock(&resource->mutex);
-  resource->stopping = 1;
-  pthread_cond_signal(&resource->condition);
-  pthread_mutex_unlock(&resource->mutex);
-  pthread_join(resource->worker, NULL);
-  close(resource->wake[0]);
-  close(resource->wake[1]);
-  pthread_cond_destroy(&resource->condition);
-  pthread_mutex_destroy(&resource->mutex);
-  lc_error_cleanup(&resource->job_error);
-  free(resource->connection_info);
+  lc_postgres_operation_close_blocking(resource->impl->active);
+  while (resource->impl->branches != NULL)
+    (void)lc_postgres_branch_close(resource->impl->branches, NULL);
+  pthread_mutex_lock(&resource->impl->mutex);
+  resource->impl->stopping = 1;
+  pthread_cond_signal(&resource->impl->condition);
+  pthread_mutex_unlock(&resource->impl->mutex);
+  pthread_join(resource->impl->worker, NULL);
+  close(resource->impl->wake[0]);
+  close(resource->impl->wake[1]);
+  pthread_cond_destroy(&resource->impl->condition);
+  pthread_mutex_destroy(&resource->impl->mutex);
+  lc_error_cleanup(&resource->impl->job_error);
+  free(resource->impl->connection_info);
   free(resource);
   return LC_OK;
 }
@@ -1363,7 +1410,7 @@ static void driver_close(void *resource) {
   (void)lc_postgres_close_blocking((lc_postgres *)resource, NULL);
 }
 static const lc_xa_branch_record *driver_identity(void *resource) {
-  return &((lc_postgres *)resource)->identity;
+  return &((lc_postgres *)resource)->impl->identity;
 }
 static int driver_register(void *resource, int64_t deadline, void **out,
                            lc_error *error) {
@@ -1454,9 +1501,10 @@ static int driver_result(void *op, lc_xa_result *out, void **branch) {
     memcpy(out->rows[i].role_oid, result->rows[i].role_oid,
            sizeof(out->rows[i].role_oid));
   }
-  *branch = operation->kind == OP_START || operation->kind == OP_RECOVER
-                ? result->branch
-                : NULL;
+  *branch =
+      operation->impl->kind == OP_START || operation->impl->kind == OP_RECOVER
+          ? result->branch
+          : NULL;
   return 1;
 }
 static int driver_cancel(void *op, lc_error *error) {

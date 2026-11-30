@@ -18,6 +18,23 @@ endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/portability.cmake")
 
+function(lc_add_unit_case_group target_name group_name output_names)
+  set(names)
+  set(part 1)
+  foreach(case IN LISTS ARGN)
+    set(test_name ${group_name})
+    if(part GREATER 1)
+      string(APPEND test_name "_part${part}")
+    endif()
+    add_test(NAME ${test_name} COMMAND ${target_name} ${case})
+    set_property(TEST ${test_name} PROPERTY LC_UNIT_EXECUTABLE_TARGET ${target_name})
+    list(APPEND names ${test_name})
+    math(EXPR part "${part} + 1")
+  endforeach()
+  list(APPEND ${output_names} ${names})
+  set(${output_names} "${${output_names}}" PARENT_SCOPE)
+endfunction()
+
 function(lc_add_unit_test target_name)
   add_executable(${target_name} ${ARGN})
   target_link_libraries(${target_name} PRIVATE ${lc_test_link_target} lc::cmocka)
@@ -68,7 +85,6 @@ function(lc_add_unit_test target_name)
         list(APPEND selected_cases ${case})
       endforeach()
     endif()
-    list(APPEND test_names ${target_name}_append ${target_name}_recovery)
     set(cases)
     set(append_cases)
     set(recovery_cases)
@@ -86,12 +102,13 @@ function(lc_add_unit_test target_name)
         message(FATAL_ERROR "Empty collection test partition: ${group}")
       endif()
     endforeach()
-    add_test(NAME ${target_name} COMMAND ${target_name} ${cases})
-    add_test(NAME ${target_name}_append COMMAND ${target_name} ${append_cases})
-    add_test(NAME ${target_name}_recovery COMMAND ${target_name} ${recovery_cases})
+    # Run each case with its own timeout, including real crash and sync work.
+    set(test_names)
+    lc_add_unit_case_group(${target_name} ${target_name} test_names ${cases})
+    lc_add_unit_case_group(${target_name} ${target_name}_append test_names ${append_cases})
+    lc_add_unit_case_group(${target_name} ${target_name}_recovery test_names ${recovery_cases})
   elseif(target_name STREQUAL "lc_unit_collection_staged")
-    # Keep all producer cases on every runtime, but separate bounded-memory
-    # and conversion work so the cumulative QEMU job stays below 60 seconds.
+    # Keep every producer case, including the bounded-memory and conversion cases.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
       "${CMAKE_CURRENT_SOURCE_DIR}/test_lc_collection_staged.c")
     file(READ "${CMAKE_CURRENT_SOURCE_DIR}/test_lc_collection_staged.c" case_source)
@@ -114,10 +131,10 @@ function(lc_add_unit_test target_name)
         message(FATAL_ERROR "Empty staged collection partition: ${group}")
       endif()
     endforeach()
-    list(APPEND test_names ${target_name}_streaming ${target_name}_conversion)
-    add_test(NAME ${target_name} COMMAND ${target_name} ${cases})
-    add_test(NAME ${target_name}_streaming COMMAND ${target_name} ${streaming_cases})
-    add_test(NAME ${target_name}_conversion COMMAND ${target_name} ${conversion_cases})
+    set(test_names)
+    lc_add_unit_case_group(${target_name} ${target_name} test_names ${cases})
+    lc_add_unit_case_group(${target_name} ${target_name}_streaming test_names ${streaming_cases})
+    lc_add_unit_case_group(${target_name} ${target_name}_conversion test_names ${conversion_cases})
   elseif(target_name STREQUAL "lc_unit_pouch_compression")
     # The native table includes independent codec and journal durability
     # scenarios. Keep each bounded CTest job under the standard limit, with
@@ -149,10 +166,39 @@ function(lc_add_unit_test target_name)
     if(NOT cases OR NOT durability_cases OR NOT recovery_cases)
       message(FATAL_ERROR "Empty compression test partition")
     endif()
-    list(APPEND test_names ${target_name}_durability ${target_name}_recovery)
-    add_test(NAME ${target_name} COMMAND ${target_name} ${cases})
-    add_test(NAME ${target_name}_durability COMMAND ${target_name} ${durability_cases})
-    add_test(NAME ${target_name}_recovery COMMAND ${target_name} ${recovery_cases})
+    # Real filesystem barriers can dominate the cumulative job time on a
+    # shared host. Keep every selected case and apply the standard timeout to
+    # one case per invocation of this same executable.
+    set(test_names)
+    foreach(group cases durability_cases recovery_cases)
+      set(group_name ${target_name})
+      if(group STREQUAL "durability_cases")
+        string(APPEND group_name "_durability")
+      elseif(group STREQUAL "recovery_cases")
+        string(APPEND group_name "_recovery")
+      endif()
+      lc_add_unit_case_group(${target_name} ${group_name} test_names ${${group}})
+    endforeach()
+  elseif(target_name MATCHES "^lc_unit_(pouch_xa|collection_edits|mixed_storage)$")
+    # Independent fixtures each get the ordinary timeout.
+    list(GET ARGN 0 source)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
+    set(selected_cases ${cases})
+    if(NOT selected_cases)
+      file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${source}" case_source)
+      string(REGEX MATCHALL "cmocka_unit_test_setup_teardown\\([ \r\n]*[A-Za-z0-9_]+"
+        registrations "${case_source}")
+      foreach(registration IN LISTS registrations)
+        string(REGEX REPLACE ".*\\([ \r\n]*" "" case "${registration}")
+        list(APPEND selected_cases ${case})
+      endforeach()
+    endif()
+    if(NOT selected_cases)
+      message(FATAL_ERROR "Empty unit test table: ${target_name}")
+    endif()
+    set(test_names)
+    lc_add_unit_case_group(${target_name} ${target_name} test_names ${selected_cases})
   else()
     add_test(NAME ${target_name} COMMAND ${target_name} ${cases})
   endif()
@@ -161,7 +207,7 @@ function(lc_add_unit_test target_name)
   set_tests_properties(${test_names} PROPERTIES
     LABELS "unit;cross-runtime"
     TIMEOUT 60)
-  if(target_name MATCHES "^lc_unit_(collections|collection_staged)$")
+  if(target_name MATCHES "^lc_unit_(collections|collection_staged|collection_edits|mixed_storage)$")
     # Collection suites fork workers and issue real durability barriers. Two
     # slots bound simultaneous heavy groups within the normal four-job lane.
     set_tests_properties(${test_names} PROPERTIES PROCESSORS 2)
@@ -228,6 +274,9 @@ lc_configure_c_test_target(lc_allocator_exit_probe)
 add_executable(lc_allocator_public_exit_probe test_lc_allocator_public_exit.c)
 if(TARGET lc_shared)
   target_link_libraries(lc_allocator_public_exit_probe PRIVATE lc_shared)
+  if(NOT LOCKDC_DEVELOPMENT_RUNTIME_LOADER)
+    lc_add_build_tree_shared_dependency_lookup(lc_allocator_public_exit_probe)
+  endif()
 else()
   target_link_libraries(lc_allocator_public_exit_probe PRIVATE lc_static)
 endif()
@@ -241,6 +290,13 @@ if(LOCKDC_DEVELOPMENT_RUNTIME_LOADER)
   list(JOIN LOCKDC_DEVELOPMENT_RUNTIME_DIRS ":" allocator_public_library_path)
   list(APPEND allocator_public_probe_command "${LOCKDC_DEVELOPMENT_RUNTIME_LOADER}"
     --library-path "${allocator_public_library_path}")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lc_shared)
+  # The production DSO's RUNPATH is relative to its own directory. Supply
+  # the separate build-tree dependency prefixes only to this test process.
+  get_target_property(allocator_public_runtime_dirs lc_allocator_public_exit_probe BUILD_RPATH)
+  list(JOIN allocator_public_runtime_dirs ":" allocator_public_library_path)
+  list(APPEND allocator_public_probe_command "${CMAKE_COMMAND}" -E env
+    "LD_LIBRARY_PATH=${allocator_public_library_path}")
 endif()
 list(APPEND allocator_public_probe_command $<TARGET_FILE:lc_allocator_public_exit_probe>)
 add_test(NAME lc_allocator_exit_probe COMMAND "${CMAKE_COMMAND}"
@@ -334,9 +390,7 @@ set_tests_properties(lc_unit_tmp_cleanup_unmarked_global_prefix PROPERTIES
 lc_add_unit_test(lc_unit_engine_allocator test_lc_engine_allocator.c)
 lc_add_unit_test(lc_unit_contracts test_lc_contracts.c mock_lc_public.c)
 lc_add_unit_test(lc_unit_xid_atfork test_lc_xid_atfork.c)
-target_link_options(lc_unit_xid_atfork PRIVATE
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_atfork>
-)
+lc_wrap_unit_symbols(lc_unit_xid_atfork pthread_atfork)
 lc_add_unit_test(lc_unit_public_mock_usage test_lc_public_mock_usage.c mock_lc_public.c)
 lc_add_unit_test(lc_unit_consumer_service test_lc_consumer_service.c)
 lc_add_unit_test(lc_unit_outbox test_lc_outbox.c
@@ -346,22 +400,12 @@ target_compile_definitions(lc_unit_outbox PRIVATE LOCKDC_TEST_BUILD=1)
 # Its bounded waits can exceed the generic 60-second unit cap; use the
 # project-wide 120-second default rather than a 90-second near-boundary cutoff.
 set_tests_properties(lc_unit_outbox PROPERTIES TIMEOUT 120)
-target_link_options(lc_unit_consumer_service PRIVATE
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=lc_client_open>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=lc_engine_client_subscribe>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=lc_engine_client_subscribe_with_state>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=lc_message_new>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_create>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_join>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_mutex_init>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_mutex_destroy>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_cond_init>
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=pthread_cond_destroy>
-)
+lc_wrap_unit_symbols(lc_unit_consumer_service
+  lc_client_open lc_engine_client_subscribe lc_engine_client_subscribe_with_state
+  lc_message_new pthread_create pthread_join pthread_mutex_init
+  pthread_mutex_destroy pthread_cond_init pthread_cond_destroy)
 lc_add_unit_test(lc_unit_runtime test_lc_runtime.c)
-target_link_options(lc_unit_runtime PRIVATE
-  $<$<LINK_LANGUAGE:C>:-Wl,--wrap=lonejson_new>
-)
+lc_wrap_unit_symbols(lc_unit_runtime lonejson_new)
 lc_add_unit_test(lc_unit_mutate_stream test_lc_mutate_stream.c)
 target_sources(lc_unit_mutate_stream PRIVATE
   ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c
@@ -370,19 +414,19 @@ lc_add_unit_test(lc_unit_pouch test_lc_pouch.c)
 lc_add_unit_test(lc_unit_pouch_cleanup test_lc_pouch_cleanup.c
   ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
 target_compile_definitions(lc_unit_pouch_cleanup PRIVATE LOCKDC_TEST_BUILD=1)
-target_link_options(lc_unit_pouch_cleanup PRIVATE
-  "LINKER:--wrap=unlink" "LINKER:--wrap=fsync")
+lc_wrap_unit_symbols(lc_unit_pouch_cleanup unlink fsync)
 lc_add_unit_test(lc_unit_pouch_compression test_lc_pouch_compression.c
   ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
 target_compile_definitions(lc_unit_pouch_compression PRIVATE LOCKDC_TEST_BUILD=1
   LC_COLLECTION_TMP_PARENT="${CMAKE_CURRENT_BINARY_DIR}")
-target_link_options(lc_unit_pouch_compression PRIVATE "LINKER:--wrap=fsync")
+lc_wrap_unit_symbols(lc_unit_pouch_compression fsync)
 lc_add_unit_test(lc_unit_state_retention test_lc_state_retention.c
   ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
 target_compile_definitions(lc_unit_state_retention PRIVATE LOCKDC_TEST_BUILD=1)
-target_link_options(lc_unit_state_retention PRIVATE "LINKER:--wrap=fsync")
+lc_wrap_unit_symbols(lc_unit_state_retention fsync)
 lc_add_unit_test(lc_unit_pouch_xa test_lc_pouch_xa.c)
-target_compile_definitions(lc_unit_pouch_xa PRIVATE LOCKDC_TEST_BUILD=1)
+target_compile_definitions(lc_unit_pouch_xa PRIVATE LOCKDC_TEST_BUILD=1 LC_XA_NATIVE_SYNC_TEST=1)
+lc_wrap_unit_symbols(lc_unit_pouch_xa fsync)
 lc_add_unit_test(lc_unit_xa_borrow test_lc_xa_borrow.c)
 function(lc_add_tracking_case name target filter)
   # Native cases reuse existing binaries. The production allocator probe
@@ -409,7 +453,7 @@ add_test(NAME lc_test_case_selection_test COMMAND "${CMAKE_COMMAND}"
   -P "${CMAKE_SOURCE_DIR}/tests/test_case_selection_test.cmake")
 set_tests_properties(lc_test_case_selection_test PROPERTIES
   LABELS "unit;lifecycle-host" TIMEOUT 30)
-target_link_options(lc_unit_pouch PRIVATE -Wl,--wrap=time)
+lc_wrap_unit_symbols(lc_unit_pouch time)
 if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
   set(lc_pouch_cross_emulator ${CMAKE_CROSSCOMPILING_EMULATOR})
   list(GET lc_pouch_cross_emulator 0 lc_pouch_cross_emulator_program)
@@ -446,8 +490,7 @@ target_link_libraries(lc_unit_transport_https PRIVATE
   ${lc_test_link_target} lc::cmocka lc::openssl_ssl_shared lc::openssl_crypto_shared Threads::Threads)
 target_include_directories(lc_unit_transport_https PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
-target_link_options(lc_unit_transport_https PRIVATE
-  "LINKER:--wrap=lc_strdup_local" "LINKER:--wrap=lc_client_strdup")
+lc_wrap_unit_symbols(lc_unit_transport_https lc_strdup_local lc_client_strdup)
 lc_configure_c_test_target(lc_unit_transport_https)
 if(LOCKDC_ENABLE_COVERAGE)
   target_compile_options(lc_unit_transport_https PRIVATE
@@ -516,13 +559,9 @@ get_property(lc_registered_unit_tests DIRECTORY PROPERTY TESTS)
 foreach(lc_registered_test IN LISTS lc_registered_unit_tests)
   get_test_property(${lc_registered_test} LABELS lc_registered_test_labels)
   if("cross-runtime" IN_LIST lc_registered_test_labels)
-    set(lc_registered_target ${lc_registered_test})
-    if(lc_registered_test MATCHES "^lc_unit_collections_(append|recovery)$")
-      set(lc_registered_target lc_unit_collections)
-    elseif(lc_registered_test MATCHES "^lc_unit_collection_staged_(streaming|conversion)$")
-      set(lc_registered_target lc_unit_collection_staged)
-    elseif(lc_registered_test MATCHES "^lc_unit_pouch_compression_(durability|recovery)$")
-      set(lc_registered_target lc_unit_pouch_compression)
+    get_test_property(${lc_registered_test} LC_UNIT_EXECUTABLE_TARGET lc_registered_target)
+    if(NOT lc_registered_target)
+      set(lc_registered_target ${lc_registered_test})
     endif()
     if(NOT TARGET ${lc_registered_target})
       message(FATAL_ERROR

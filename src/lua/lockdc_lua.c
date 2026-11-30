@@ -610,10 +610,20 @@ static void lcdc_set_integer_field(lua_State *L, const char *name, long value) {
   lua_setfield(L, -2, name);
 }
 
+/* On Darwin LP64, Lua's signed long long has the same limits as long.
+ * The SDK's LLONG constants use a suffix rejected in C89 mode. */
+#if defined(__APPLE__) && defined(__LP64__) && LUA_INT_TYPE == LUA_INT_LONGLONG
+#define LCDC_LUA_MAXINTEGER LONG_MAX
+#define LCDC_LUA_MININTEGER LONG_MIN
+#else
+#define LCDC_LUA_MAXINTEGER LUA_MAXINTEGER
+#define LCDC_LUA_MININTEGER LUA_MININTEGER
+#endif
+
 static int lcdc_set_size_field(lua_State *L, const char *name, size_t value,
                                lc_error *error) {
-#if SIZE_MAX > LUA_MAXINTEGER
-  if ((uintmax_t)value > (uintmax_t)LUA_MAXINTEGER) {
+#if SIZE_MAX > LCDC_LUA_MAXINTEGER
+  if ((uintmax_t)value > (uintmax_t)LCDC_LUA_MAXINTEGER) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "outbox statistic exceeds Lua integer range", name,
                         NULL, NULL);
@@ -628,7 +638,7 @@ static int lcdc_set_size_field(lua_State *L, const char *name, size_t value,
 
 static int lcdc_set_uint64_field(lua_State *L, const char *name, uint64_t value,
                                  lc_error *error) {
-  if (value > (uint64_t)LUA_MAXINTEGER) {
+  if (value > (uint64_t)LCDC_LUA_MAXINTEGER) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "outbox statistic exceeds Lua integer range", name,
                         NULL, NULL);
@@ -640,7 +650,8 @@ static int lcdc_set_uint64_field(lua_State *L, const char *name, uint64_t value,
 
 static int lcdc_set_int64_field(lua_State *L, const char *name, int64_t value,
                                 lc_error *error) {
-  if (value < (int64_t)LUA_MININTEGER || value > (int64_t)LUA_MAXINTEGER) {
+  if (value < (int64_t)LCDC_LUA_MININTEGER ||
+      value > (int64_t)LCDC_LUA_MAXINTEGER) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "outbox value exceeds Lua integer range", name, NULL,
                         NULL);
@@ -656,7 +667,8 @@ static int lcdc_set_unix_seconds_field(lua_State *L, const char *name,
 }
 
 void lcdc_set_version_field(lua_State *L, const char *name, lc_version value) {
-  if (value < (lc_version)LUA_MININTEGER || value > (lc_version)LUA_MAXINTEGER)
+  if (value < (lc_version)LCDC_LUA_MININTEGER ||
+      value > (lc_version)LCDC_LUA_MAXINTEGER)
     luaL_error(L, "%s exceeds the Lua integer range", name);
   lua_pushinteger(L, (lua_Integer)value);
   lua_setfield(L, -2, name);
@@ -2159,7 +2171,8 @@ static int lcdc_pouch_settings_check_keys(lua_State *L, int index,
         strcmp(name, "crypto_key") != 0 &&
         strcmp(name, "crypto_key_file") != 0 &&
         strcmp(name, "crypto_generate_key_file") != 0 &&
-        strcmp(name, "compression") != 0) {
+        strcmp(name, "compression") != 0 &&
+        strcmp(name, "disable_migration") != 0) {
       lua_pop(L, 2);
       return lc_error_set(error, LC_ERR_INVALID, 0L, "unknown pouch setting",
                           name, NULL, "pouch");
@@ -2383,6 +2396,13 @@ static int lcdc_parse_pouch_settings(lua_State *L, int index,
     settings->compression = value;
     settings->set_mask |= LC_POUCH_SETTING_COMPRESSION;
   }
+  rc =
+      lcdc_pouch_setting_boolean(L, index, "disable_migration",
+                                 &settings->disable_migration, &present, error);
+  if (rc != LC_OK)
+    return rc;
+  if (present)
+    settings->set_mask |= LC_POUCH_SETTING_DISABLE_MIGRATION;
   return LC_OK;
 }
 
@@ -2433,7 +2453,9 @@ static int lcdc_open(lua_State *L) {
       for (i = 0U; i < endpoint_count; ++i) {
         lua_rawgeti(L, -1, (lua_Integer)(i + 1U));
         endpoints[i] = luaL_checkstring(L, -1);
-        if (strncmp(endpoints[i], "pouch://", 8U) == 0 &&
+        if ((strncmp(endpoints[i], "pouch://", 8U) == 0 ||
+             strncmp(endpoints[i], "pouch+multifile://",
+                     sizeof("pouch+multifile://") - 1U) == 0) &&
             strchr(endpoints[i], '?') != NULL) {
           lua_pop(L, 2);
           free(endpoints);

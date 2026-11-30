@@ -9,6 +9,7 @@
 #include "lc_engine_api.h"
 #include "lc_intcompat.h"
 #include "lc_log.h"
+#include "lc_pouch_storage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -73,12 +74,24 @@ typedef struct lc_bundle_capture_source {
   size_t capacity;
 } lc_bundle_capture_source;
 
-static int lc_endpoint_is_pouch(const char *endpoint) {
-  return endpoint != NULL && strncmp(endpoint, "pouch://", 8U) == 0;
+static const char lc_multifile_scheme[] = "pouch+multifile://";
+
+static int lc_endpoint_is_multifile(const char *endpoint) {
+  return endpoint && !strncmp(endpoint, lc_multifile_scheme,
+                              sizeof(lc_multifile_scheme) - 1U);
 }
 
 static const char *lc_pouch_endpoint_path(const char *endpoint) {
-  return endpoint != NULL ? endpoint + 8 : NULL;
+  static const char scheme[] = "pouch://";
+  if (endpoint && !strncmp(endpoint, scheme, sizeof(scheme) - 1U))
+    return endpoint + sizeof(scheme) - 1U;
+  if (lc_endpoint_is_multifile(endpoint))
+    return endpoint + sizeof(lc_multifile_scheme) - 1U;
+  return NULL;
+}
+
+static int lc_endpoint_is_pouch(const char *endpoint) {
+  return lc_pouch_endpoint_path(endpoint) != NULL;
 }
 
 static void lc_pouch_endpoint_split(const char *endpoint, const char **path,
@@ -973,6 +986,7 @@ lc_lease *lc_lease_new(lc_client_handle *client, const char *ns,
   lease->pub.delete_attachment = lc_lease_delete_attachment_method;
   lease->pub.delete_all_attachments = lc_lease_delete_all_attachments_method;
   lease->pub.close = lc_lease_close_method;
+  lease->pub.clone = lc_lease_clone;
   lease->client = client;
   lease->ns = lc_client_strdup(client, ns);
   lease->key = lc_client_strdup(client, key);
@@ -1221,6 +1235,7 @@ typedef struct lc_pouch_endpoint_options {
   char *crypto_key_file;
   char *compression;
   int crypto_generate_key_file;
+  int disable_migration;
   int single_writer_set;
   int single_writer;
   int durable_sync;
@@ -1460,6 +1475,26 @@ static int lc_pouch_endpoint_parse_option(const lc_allocator *allocator,
                                                    "query option", error);
   if (decoded_key == NULL) {
     return error != NULL && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+  }
+  if (lc_query_part_equal(decoded_key, strlen(decoded_key),
+                          "disable_migration")) {
+    copy = lc_pouch_endpoint_decode_component(allocator, value, value_len,
+                                              "disable_migration", error);
+    rc = LC_OK;
+    if (!copy)
+      rc = error && error->code != LC_OK ? error->code : LC_ERR_NOMEM;
+    else if (!strcmp(copy, "true") || !strcmp(copy, "1"))
+      options->disable_migration = 1;
+    else if (!strcmp(copy, "false") || !strcmp(copy, "0"))
+      options->disable_migration = 0;
+    else
+      rc =
+          lc_error_set(error, LC_ERR_INVALID, 0L,
+                       "pouch endpoint disable_migration must be true or false",
+                       NULL, NULL, "pouch");
+    lc_free_with_allocator(allocator, copy);
+    lc_free_with_allocator(allocator, decoded_key);
+    return rc;
   }
   if (lc_query_part_equal(decoded_key, strlen(decoded_key), "single_writer")) {
     copy = lc_pouch_endpoint_decode_component(allocator, value, value_len,
@@ -2229,7 +2264,8 @@ void lc_consumer_config_init(lc_consumer_config *config) {
    LC_POUCH_SETTING_QUEUE_WATCH | LC_POUCH_SETTING_QUERY_ENGINE |              \
    LC_POUCH_SETTING_QUERY_FALLBACK_ENGINE | LC_POUCH_SETTING_QUERY_INDEXING |  \
    LC_POUCH_SETTING_CRYPTO_KEY | LC_POUCH_SETTING_CRYPTO_KEY_FILE |            \
-   LC_POUCH_SETTING_CRYPTO_GENERATE_KEY_FILE | LC_POUCH_SETTING_COMPRESSION)
+   LC_POUCH_SETTING_CRYPTO_GENERATE_KEY_FILE | LC_POUCH_SETTING_COMPRESSION |  \
+   LC_POUCH_SETTING_DISABLE_MIGRATION)
 
 static int lc_pouch_settings_boolean_valid(int value) {
   return value == 0 || value == 1;
@@ -2277,7 +2313,9 @@ static int lc_pouch_settings_validate(const lc_pouch_settings *settings,
       ((mask & LC_POUCH_SETTING_QUERY_INDEXING) != 0U &&
        !lc_pouch_settings_boolean_valid(settings->query_indexing_enabled)) ||
       ((mask & LC_POUCH_SETTING_CRYPTO_GENERATE_KEY_FILE) != 0U &&
-       !lc_pouch_settings_boolean_valid(settings->crypto_generate_key_file))) {
+       !lc_pouch_settings_boolean_valid(settings->crypto_generate_key_file)) ||
+      ((mask & LC_POUCH_SETTING_DISABLE_MIGRATION) != 0U &&
+       !lc_pouch_settings_boolean_valid(settings->disable_migration))) {
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch settings boolean fields must be zero or one",
                         NULL, NULL, "pouch");
@@ -2361,12 +2399,27 @@ lc_pouch_open_options_apply_settings(lc_pouch_open_options *options,
     options->crypto_generate_key_file = settings->crypto_generate_key_file;
   if ((mask & LC_POUCH_SETTING_COMPRESSION) != 0U)
     options->compression = settings->compression;
+  if ((mask & LC_POUCH_SETTING_DISABLE_MIGRATION) != 0U)
+    options->disable_migration = settings->disable_migration;
 }
 
 #undef LC_POUCH_SETTINGS_KNOWN_MASK
 
-int lc_client_open(const lc_client_config *config, lc_client **out,
-                   lc_error *error) {
+#ifdef LC_POUCH_MULTIFILE_RUNTIME
+int lc_pouch_legacy_client_open(const lc_client_config *config, lc_client **out,
+                                lc_error *error) {
+  lc_pouch_runtime_factory_fn factory = NULL;
+  if (config && config->endpoint_count == 1U && config->endpoints &&
+      lc_endpoint_is_pouch(config->endpoints[0]))
+    factory = lc_pouch_legacy_runtime_factory;
+  return lc_client_open_with_pouch_factory(config, factory, NULL, out, error);
+}
+#endif
+
+int lc_client_open_with_pouch_factory(const lc_client_config *config,
+                                      lc_pouch_runtime_factory_fn factory,
+                                      void *factory_context, lc_client **out,
+                                      lc_error *error) {
   lc_engine_client_config engine_config;
   lc_engine_error engine_error;
   lc_bundle_capture_source bundle_capture;
@@ -2413,9 +2466,25 @@ int lc_client_open(const lc_client_config *config, lc_client **out,
                         NULL);
   }
   is_pouch = pouch_endpoint_count == 1U;
+  if (factory != NULL && !is_pouch) {
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch runtime factory requires one pouch endpoint",
+                        NULL, NULL, NULL);
+  }
   rc = lc_pouch_settings_validate(config->pouch_settings, is_pouch, error);
   if (rc != LC_OK) {
     return rc;
+  }
+  if (is_pouch && !factory && lc_endpoint_is_multifile(config->endpoints[0])) {
+#ifdef LOCKDC_ENABLE_POUCH_MULTIFILE
+    factory = lc_pouch_legacy_runtime_factory;
+#else
+    *out = NULL;
+    return lc_error_set(
+        error, LC_ERR_UNSUPPORTED, 0L,
+        "multifile receiver requires LOCKDC_ENABLE_POUCH_MULTIFILE", NULL,
+        "pouch_multifile_disabled", "pouch");
+#endif
   }
   if (!config->disable_mtls && config->client_bundle_source != NULL) {
     bundle_capture.inner = config->client_bundle_source;
@@ -2553,11 +2622,22 @@ int lc_client_open(const lc_client_config *config, lc_client **out,
     pouch_open_options.compression = config->pouch_compression != NULL
                                          ? config->pouch_compression
                                          : pouch_endpoint_options.compression;
+    pouch_open_options.disable_migration =
+        pouch_endpoint_options.disable_migration;
     lc_pouch_open_options_apply_settings(&pouch_open_options,
                                          config->pouch_settings);
     pouch_open_options.logger = client->base_logger;
-    rc = lc_pouch_open(pouch_endpoint_options.root_path, &config->allocator,
-                       &pouch_open_options, &client->pouch, error);
+    rc = factory != NULL
+             ? factory(factory_context, pouch_endpoint_options.root_path,
+                       &config->allocator, &pouch_open_options, &client->pouch,
+                       error)
+             : lc_pouch_open_managed(pouch_endpoint_options.root_path,
+                                     &config->allocator, &pouch_open_options,
+                                     &client->pouch, error);
+    if (rc == LC_OK && client->pouch == NULL)
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch runtime factory returned no owner", NULL, NULL,
+                        NULL);
     if (rc != LC_OK) {
       lc_client_close_method(&client->pub);
       lc_engine_error_cleanup(&engine_error);
@@ -2673,6 +2753,11 @@ int lc_client_open(const lc_client_config *config, lc_client **out,
   client->pub.create_collection = lc_client_create_collection_method;
   client->pub.open_collection = lc_client_open_collection_method;
   client->pub.list_collections = lc_client_list_collections_method;
+  client->pub.open_xa_store = lc_xa_store_open;
+  client->pub.open_xa_coordinator = lc_xa_coordinator_open;
+  client->pub.pouch_backup = lc_client_pouch_backup;
+  client->pub.pouch_restore = lc_client_pouch_restore;
+  client->pub.pouch_guard_open = lc_client_pouch_guard_open;
   client->pub.collection_capabilities =
       lc_client_collection_capabilities_method;
   client->pub.acquire_for_update = lc_client_acquire_for_update_method;
@@ -2727,6 +2812,8 @@ int lc_client_open(const lc_client_config *config, lc_client **out,
   client->pub.new_outbox_with_dispatcher =
       lc_client_new_outbox_with_dispatcher_method;
   client->pub.new_history_consumer = lc_client_new_history_consumer_method;
+  client->pub.new_history_consumer_with_rescan =
+      lc_client_new_history_consumer_with_rescan_method;
   client->pub.watch_queue = lc_client_watch_queue_method;
   client->pub.close = lc_client_close_method;
   if (client->is_pouch) {
@@ -2796,6 +2883,14 @@ int lc_client_open(const lc_client_config *config, lc_client **out,
   *out = &client->pub;
   lc_engine_error_cleanup(&engine_error);
   return LC_OK;
+}
+
+int lc_client_open(const lc_client_config *config, lc_client **out,
+                   lc_error *error) {
+  int rc = lc_client_open_with_pouch_factory(config, NULL, NULL, out, error);
+  if (rc == LC_OK)
+    rc = lc_client_follow_pouch(config, out, error);
+  return rc;
 }
 
 int lc_source_from_memory(const void *bytes, size_t length, lc_source **out,
@@ -2938,6 +3033,13 @@ int lc_sink_to_file(const char *path, lc_sink **out, lc_error *error) {
   return LC_OK;
 }
 
+static void lc_sink_bind_methods(lc_sink *sink) {
+  sink->write = lc_sink_pub_write;
+  sink->close = lc_sink_pub_close;
+  sink->is_discard = lc_sink_is_discard;
+  sink->memory_bytes = lc_sink_memory_bytes;
+}
+
 int lc_sink_to_fd(int fd, lc_sink **out, lc_error *error) {
   lc_fd_sink *sink;
 
@@ -2951,8 +3053,7 @@ int lc_sink_to_fd(int fd, lc_sink **out, lc_error *error) {
                         NULL, NULL, NULL);
   }
   sink->fd = fd;
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.write_impl = lc_fd_sink_write;
   sink->base.close_impl = lc_fd_sink_close;
   *out = &sink->base.pub;
@@ -2971,8 +3072,7 @@ int lc_sink_to_discard(lc_sink **out, lc_error *error) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to allocate discard sink", NULL, NULL, NULL);
   }
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.pub.impl = &lc_discard_sink_marker;
   sink->base.write_impl = lc_discard_sink_write;
   sink->base.close_impl = lc_discard_sink_close;
@@ -3000,45 +3100,48 @@ int lc_sink_to_memory(lc_sink **out, lc_error *error) {
     return lc_error_set(error, LC_ERR_NOMEM, 0L,
                         "failed to allocate memory sink", NULL, NULL, NULL);
   }
-  sink->base.pub.write = lc_sink_pub_write;
-  sink->base.pub.close = lc_sink_pub_close;
+  lc_sink_bind_methods(&sink->base.pub);
   sink->base.write_impl = lc_memory_sink_write;
   sink->base.close_impl = lc_memory_sink_close;
   *out = &sink->base.pub;
   return LC_OK;
 }
 
+static lc_memory_sink *lc_sink_as_memory(lc_sink *sink) {
+  lc_sink_impl *impl;
+
+  if (sink == NULL || sink->write != lc_sink_pub_write ||
+      sink->close != lc_sink_pub_close) {
+    return NULL;
+  }
+  impl = (lc_sink_impl *)sink;
+  if (impl->write_impl != lc_memory_sink_write) {
+    return NULL;
+  }
+  return (lc_memory_sink *)sink;
+}
+
 int lc_sink_memory_bytes(lc_sink *sink, const void **bytes, size_t *length,
                          lc_error *error) {
   lc_memory_sink *memory_sink;
 
-  (void)error;
-  if (sink == NULL || bytes == NULL || length == NULL) {
-    return LC_ERR_INVALID;
+  memory_sink = lc_sink_as_memory(sink);
+  if (memory_sink == NULL || bytes == NULL || length == NULL) {
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "sink memory bytes requires a memory sink and outputs",
+                        NULL, NULL, NULL);
   }
-  memory_sink = (lc_memory_sink *)sink;
   *bytes = memory_sink->bytes;
   *length = memory_sink->length;
   return LC_OK;
 }
 
 int lc_sink_memory_reserve(lc_sink *sink, size_t capacity, lc_error *error) {
-  lc_sink_impl *impl;
   lc_memory_sink *memory_sink;
   unsigned char *next;
 
-  if (sink == NULL) {
-    return LC_OK;
-  }
-  if (sink->write != lc_sink_pub_write || sink->close != lc_sink_pub_close) {
-    return LC_OK;
-  }
-  impl = (lc_sink_impl *)sink;
-  if (impl->write_impl != lc_memory_sink_write) {
-    return LC_OK;
-  }
-  memory_sink = (lc_memory_sink *)sink;
-  if (capacity <= memory_sink->capacity) {
+  memory_sink = lc_sink_as_memory(sink);
+  if (memory_sink == NULL || capacity <= memory_sink->capacity) {
     return LC_OK;
   }
   next = (unsigned char *)realloc(memory_sink->bytes, capacity);

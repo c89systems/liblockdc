@@ -125,9 +125,10 @@ normal developer command surface.
 Release SDKs are split by target, with the shared-library ABI recorded inside
 each bundle:
 
-- `liblockdc-<version>-<target-id>.tar.gz` contains public headers, bundled
-  dependency headers and libraries, `liblockdc.so*`, `liblockdc.a`, and package
-  metadata.
+- `liblockdc-<version>-<target-id>.tar.gz` contains public headers,
+  `liblockdc.a`, the target's shared library, and consumer metadata.
+  Install the matching dependency SDKs separately using the
+  [archive guide](../docs/releases.md#sdk-archives).
 - `liblockdc-<version>.tar.gz` contains the C source release.
 - `liblockdc-postgres-<version>-<target-id>.tar.gz` contains the optional native
   PostgreSQL provider SDK when selected, separate from the core SDK.

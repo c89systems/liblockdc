@@ -5,8 +5,8 @@ The initial backend is Pouch, with matching C and Lua surfaces. Chunk/index
 records add no public ABI change; older libraries cannot read these new record
 kinds, while existing contiguous records remain readable. Remote
 collections remain unsupported. Collection receiver and capability additions
-now use core ABI 9, advancing once from ABI 8 in v0.25.0 for atomic edits and
-read preconditions. Rebuild C consumers and the optional PostgreSQL provider.
+advanced the core to ABI 9 after ABI 8 in v0.25.0 for atomic edits and read
+preconditions. See [current ABI compatibility](c-api.md#abi-and-storage-compatibility).
 For an atomic cut/replacement/recovery marker, use an [edit](collection-edits.md);
 ordinary append and push writers remain independent atomic appends.
 

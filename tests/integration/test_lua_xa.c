@@ -28,6 +28,7 @@ static int integer_fields(lua_State *L) {
 #ifdef LOCKDC_LUA_COLLECTION_MAINTENANCE
 static int maintain_collections(lua_State *L) {
   lc_client *client = NULL;
+  lc_client_handle *generation = NULL;
   lc_error error;
   lc_pouch_maintenance_options options = {0};
   lc_pouch_maintenance_result result = {0};
@@ -36,12 +37,14 @@ static int maintain_collections(lua_State *L) {
   options.ns = "journal";
   options.force = lua_toboolean(L, 2);
   rc = lc_lua_client_view(L, 1, &client, &error);
-  if (rc == LC_OK && ((lc_client_handle *)client)->is_pouch)
-    rc = lc_pouch_maintenance_run(((lc_client_handle *)client)->pouch, &options,
-                                  &result, &error);
+  if (rc == LC_OK)
+    rc = lc_client_pin_current((lc_client_handle *)client, &generation, &error);
+  if (rc == LC_OK && generation->is_pouch)
+    rc = lc_pouch_maintenance_run(generation->pouch, &options, &result, &error);
   else if (rc == LC_OK)
     rc = LC_ERR_INVALID;
   lc_pouch_maintenance_result_cleanup(NULL, &result);
+  lc_client_handle_release(generation);
   lc_error_cleanup(&error);
   lua_pushboolean(L, rc == LC_OK);
   return 1;
