@@ -9,6 +9,8 @@
 struct ps_collection_segment {
   ps_space *space;
   ps_space *metadata_space;
+  ps_key key;
+  uint64_t incarnation;
   ps_owned_head *head;
   pthread_mutex_t mutex;
   ps_owned_mapping *runs;
@@ -334,7 +336,8 @@ static void cs_discard(void *context, uint64_t at) {
 
 static void cs_protection(void *context, lc_pouch_record_protection *out) {
   ps_collection_segment *segment = context;
-  ps_record_protection(segment->metadata_space, out);
+  ps_record_stream_protection(segment->metadata_space, segment->key,
+                              segment->incarnation, out);
 }
 static void cs_write_protection(void *context,
                                 lc_pouch_record_protection *out) {
@@ -419,8 +422,8 @@ lc_pouch_record_io ps_collection_segment_io(ps_collection_segment *s) {
   return io;
 }
 
-static int cs_new(ps_space *space, int writable, ps_collection_segment **out,
-                  lc_error *e) {
+static int cs_new(ps_space *space, ps_key key, int writable,
+                  ps_collection_segment **out, lc_error *e) {
   ps_collection_segment *s;
   s = lc_calloc_with_allocator(NULL, 1U, sizeof(*s));
   if (!s)
@@ -441,6 +444,7 @@ static int cs_new(ps_space *space, int writable, ps_collection_segment **out,
   }
   s->preferred = PS_PAGE;
   s->space = space;
+  s->key = key;
   s->metadata_space = space;
   s->shared = ps_coordination_shared(ps_space_coordination(space));
   s->references = 1UL;
@@ -476,6 +480,7 @@ static int cs_install_mappings(ps_collection_segment *s,
     s->count = s->room = count;
     s->capacity = status->capacity;
     s->tail = status->tail;
+    s->incarnation = status->ref.incarnation;
     s->sealed = status->sealed;
   } else
     ps_owned_runs_close(captured, count);
@@ -545,7 +550,7 @@ int ps_collection_segment_open(ps_space *space, ps_key key, int create,
   if (!space || !out)
     return cs_error(e, LC_ERR_INVALID,
                     "collection canonical owner requires a space and output");
-  rc = cs_new(space, 1, &s, e);
+  rc = cs_new(space, key, 1, &s, e);
   capture_head = rc == LC_OK && s->shared && (create || expected);
   if (rc == LC_OK && !create && !expected)
     rc = ps_owned_open_prepared(space, key, &s->head, &status, e);
@@ -578,7 +583,7 @@ int ps_collection_segment_view(ps_space *space, ps_key key, const ps_ref *ref,
                                ps_collection_segment **out, lc_error *e) {
   ps_collection_segment *view = NULL;
   ps_owned_status status;
-  int rc = cs_new(space, 0, &view, e);
+  int rc = cs_new(space, key, 0, &view, e);
   if (rc == LC_OK)
     rc = cs_load(view, key, ref, &status, e);
   if (rc != LC_OK) {

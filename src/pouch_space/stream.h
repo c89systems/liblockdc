@@ -99,9 +99,9 @@ int ps_stream_recovery_cover(ps_stream *, uint64_t covered, uint64_t checkpoint,
  * no writer and retains the existing uncertain-I/O poison semantics. Shared
  * append admission returns PENDING while a peer owns the stream edit guard. */
 int ps_stream_begin(ps_stream *, ps_stream_writer **, lc_error *);
-ps_space *ps_stream_space(ps_stream *);
-ps_space *ps_stream_reader_space(ps_stream_reader *);
-ps_space *ps_stream_window_space(ps_stream_window *);
+ps_space *ps_stream_identity(ps_stream *, ps_key *, uint64_t *incarnation);
+ps_space *ps_stream_reader_identity(ps_stream_reader *, ps_key *, uint64_t *);
+ps_space *ps_stream_window_identity(ps_stream_window *, ps_key *, uint64_t *);
 uint64_t ps_stream_writer_start(const ps_stream_writer *);
 /* Reserve at least bytes from this append's start without advancing its tail
  * or writing canonical bytes. Existing grants stay private to this stream.

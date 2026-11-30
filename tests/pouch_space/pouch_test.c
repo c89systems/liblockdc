@@ -7801,7 +7801,7 @@ static void legacy_state_import(const char *path, const char *directory) {
        &e);
 
     ok(ps_pouch_state_open(path, 1, &allocator, &o, &target, &e), &e);
-    ok(ps_pouch_import_legacy(source_pouch, target, &e), &e);
+    ok(ps_pouch_import_legacy(source_pouch, target, NULL, &e), &e);
     ok(target->storage.ops->flush(target->storage.context, &e), &e);
     lc_pouch_close(target);
     lc_pouch_close(source_pouch);

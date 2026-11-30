@@ -56,8 +56,9 @@ Before the first open with the new SDK:
 The importer streams canonical state and retained history into the container.
 It carries forward application identities and positions, including saved
 history acknowledgements, collection append receipts, pending transaction
-decisions, and outbox markers. It verifies and synchronizes the candidate,
-exchanges the directory and file atomically, and then reclaims the legacy data.
+decisions, and outbox markers. For an encrypted legacy root, the candidate
+seals metadata before verification and synchronization. The importer exchanges
+the directory and file atomically, then reclaims the legacy data.
 An interrupted open can retry an unpublished import from the legacy root or
 finish cleanup after publication. Use the new SDK to open the resulting file.
 In-place migration requires the filesystem to support atomic exchange of a
@@ -75,7 +76,9 @@ second store alongside the original, and a filesystem that supports atomic
 file replacement. Use the same endpoint and key after the upgrade.
 
 The rewrite preserves canonical state, retained history, and collection
-positions and receipts. Already-current containers open without a rewrite.
+positions and receipts. It copies the file owner, group, permissions, and
+access ACL before replacing the file. If it cannot preserve the access policy,
+the original stays in place. Already-current containers open without a rewrite.
 Set `disable_migration=true` to receive `pouch_migration_disabled` when an
 open requires the upgrade. A later open can retry an interrupted preparation
 or reclaim the staging directory after publication. Historical copies and

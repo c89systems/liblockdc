@@ -94,7 +94,7 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_checkpoint_shared
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --checkpoint-shared)
-    foreach(mode IN ITEMS checkpoint-torn checkpoint-bad-tag compression-conversion)
+    foreach(mode IN ITEMS checkpoint-torn checkpoint-bad-tag checkpoint-control compression-conversion)
       string(REPLACE "-" "_" test_suffix "${mode}")
       add_test(NAME pouch_space_metadata_${test_suffix}
         COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --${mode})
@@ -1118,6 +1118,12 @@ if(LOCKDC_BUILD_TESTS)
   lc_configure_c_test_target(pouch_space_migration_restart_test)
   add_test(NAME pouch_space_migration_restart
     COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR})
+  foreach(mode IN ITEMS encrypted-exchange metadata-access)
+    add_test(NAME pouch_space_migration_${mode}
+      COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR} ${mode})
+    set_tests_properties(pouch_space_migration_${mode} PROPERTIES
+      TIMEOUT 120 LABELS "unit;local;pouch-space")
+  endforeach()
   set_tests_properties(pouch_space_migration_restart PROPERTIES TIMEOUT 120
     LABELS "unit;local;pouch-space")
   foreach(mode lifecycle legacy-state-import legacy-collection-import legacy-history-import same-path-migration body-select faults concurrency io-faults crypto-init durable-scope durable-scope-faults durable-scope-crash queue-enqueue-crash validation mutations mutation-faults mutation-io-faults retention-hint mutation-concurrency mutation-capacity key-bounds reads ordered-reads read-faults read-io-faults read-concurrency snapshots projection projection-faults projection-concurrency lifetime-faults staging staging-faults staging-recovery staging-recovery-faults staging-concurrency staging-crash maintenance maintenance-abandoned maintenance-faults maintenance-io-faults maintenance-concurrency maintenance-piece-concurrency maintenance-close maintenance-capacity-schedule maintenance-checksums maintenance-append-pressure maintenance-checkpoint-batch shared-state)

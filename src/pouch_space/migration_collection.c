@@ -1,4 +1,4 @@
-#include "collections.h"
+#include "backup_collection.h"
 #include "lc_api_internal.h"
 #include "lc_collection_catalog_record.h"
 #include "lc_collection_internal.h"
@@ -102,10 +102,45 @@ static int visit_parts(void *context, ps_collection_import_part_fn visit,
   return rc;
 }
 
+static int import_parts(lc_pouch *source, lc_pouch *target, ps_namespace *ns,
+                        const char *name, const char *id,
+                        collection_directory *parts, const char *workspace,
+                        lc_error *e) {
+  ps_space *space = ps_root_space(ps_pouch_state_root(target));
+  lc_pouch *scratch = NULL;
+  ps_namespace *work_ns = NULL;
+  ps_backup_collection *sealed = NULL;
+  ps_io io = {0};
+  int rc;
+  if (!ps_space_metadata_sealed(space))
+    return ps_collection_import(target, ns, name, id, parts->head, visit_parts,
+                                parts, e);
+  if (!workspace)
+    return lc_error_set(e, LC_ERR_INVALID, 0,
+                        "encrypted collection import requires a workspace",
+                        NULL, NULL, "pouch");
+  rc = ps_backup_collection_workspace(workspace, &target->allocator,
+                                      source->crypto, target->crypto, &io,
+                                      &scratch, &work_ns, e);
+  if (rc == LC_OK)
+    rc = ps_collection_import_workspace(scratch, work_ns, name, id, parts->head,
+                                        visit_parts, parts, NULL, e);
+  if (rc == LC_OK)
+    rc = ps_backup_collection_rebuild(scratch, work_ns, name, target->crypto,
+                                      NULL, space, &sealed, e);
+  if (rc == LC_OK)
+    rc = ps_collection_import(target, ns, name, id, &sealed->head,
+                              ps_backup_collection_parts, sealed, e);
+  ps_backup_collections_close(sealed);
+  return ps_backup_collection_workspace_close(workspace, scratch, work_ns, &io,
+                                              rc, e);
+}
+
 static int import_collection(lc_pouch *source, lc_pouch *target,
                              ps_namespace *ns, const char *base,
                              const char *names, const char *data,
-                             const char *leaf, lc_error *e) {
+                             const char *leaf, const char *workspace,
+                             lc_error *e) {
   const lc_allocator *allocator = &source->allocator;
   lc_collection_disk_head head;
   collection_directory partitions;
@@ -139,8 +174,8 @@ static int import_collection(lc_pouch *source, lc_pouch *target,
                         "cannot open legacy collection partition", path, NULL,
                         "pouch");
     else {
-      rc = ps_collection_import(target, ns, name, id, &head, visit_parts,
-                                &partitions, e);
+      rc =
+          import_parts(source, target, ns, name, id, &partitions, workspace, e);
       close(partitions.fd);
     }
   }
@@ -152,7 +187,7 @@ static int import_collection(lc_pouch *source, lc_pouch *target,
 
 int ps_pouch_import_legacy_collections(lc_pouch *source, lc_pouch *target,
                                        ps_namespace *ns, const char *name,
-                                       lc_error *e) {
+                                       const char *workspace, lc_error *e) {
   const lc_allocator *allocator = &source->allocator;
   char *path, *base = NULL, *names = NULL, *data = NULL;
   DIR *dir = NULL;
@@ -191,7 +226,7 @@ int ps_pouch_import_legacy_collections(lc_pouch *source, lc_pouch *target,
         strspn(entry->d_name, "0123456789abcdef") != 64)
       continue;
     rc = import_collection(source, target, ns, base, names, data, entry->d_name,
-                           e);
+                           workspace, e);
   }
   if (dir)
     closedir(dir);

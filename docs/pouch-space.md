@@ -81,15 +81,17 @@ client adopts a new checkpoint. The journal, packed descriptor
 pages, external metadata values, and canonical record prefixes authenticate
 separately under metadata keys derived from the store key and root identity.
 Canonical streams in a sealed store require a sealed key and metadata prefix
-wherever the record carries logical metadata.
+wherever a record carries logical metadata. The tag binds the prefix to its
+stream owner, stream ID, incarnation, and logical byte offset. Relocating a
+record to a different stream or logical offset reseals its prefix.
 Physical routing fields remain available to the allocator, and bodies retain
 their existing streaming codec. Collection backup and restore protect the
 private collection workspace with a memory-only key scope when either
 endpoint is encrypted.
-Namespace checkpoint controls
-carry five variable-width integers in the journal or checkpoint metadata.
-Controls that fit in a directory binding stay in the leaf. Larger controls use
-the existing packed descriptor pages.
+Namespace checkpoint controls carry five variable-width integers in the
+journal or checkpoint metadata. In a sealed root the checkpoint stores these
+controls in authenticated descriptor pages. Plaintext roots can keep small
+controls inline in a directory leaf.
 Small canonical key records are stored with their revision and checkpoint
 descriptors. Larger records and transactions that need the journal space
 retain separately allocated extents.

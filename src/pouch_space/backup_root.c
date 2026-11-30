@@ -9,9 +9,6 @@
 #include "pouch_internal.h"
 #include "root_internal.h"
 #include "wire.h"
-#include "workspace_io.h"
-#include <errno.h>
-#include <unistd.h>
 
 enum archive_section {
   ARCHIVE_END = 0,
@@ -145,17 +142,6 @@ static void reset_collection_lease(lc_collection_disk_head *head) {
   head->lease.fencing_token = token;
 }
 
-static int close_workspace(const char *path, lc_pouch *pouch, ps_namespace *ns,
-                           ps_io *io, int rc, lc_error *e) {
-  ps_namespace_release(ns);
-  lc_pouch_close(pouch);
-  ps_workspace_io_close(io);
-  if (path && unlink(path) != 0 && errno != ENOENT && rc == LC_OK)
-    rc = failure(e, LC_ERR_TRANSPORT,
-                 "cannot remove private Pouch collection workspace");
-  return rc;
-}
-
 static int save_part(void *arg, lc_u64 id, lc_pouch_record_io input,
                      uint64_t end, lc_error *e) {
   lc_sink *sink = arg;
@@ -193,9 +179,9 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
                                       out->pouch->crypto, out->key, &io,
                                       &workspace, &ns, e);
   if (rc == LC_OK)
-    rc = ps_collection_import_workspace(workspace, ns, source->name, source->id,
-                                        &source->head,
-                                        ps_backup_collection_parts, source, e);
+    rc = ps_collection_import_workspace(
+        workspace, ns, source->name, source->id, &source->head,
+        ps_backup_collection_parts, source, source_space, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(workspace, ns, source->name, out->key,
                                       source_space, NULL, &converted, e);
@@ -216,7 +202,8 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   if (rc == LC_OK)
     rc = ps_backup_collection_parts(converted, save_part, out->sink, e);
   ps_backup_collections_close(converted);
-  return close_workspace(out->workspace, workspace, ns, &io, rc, e);
+  return ps_backup_collection_workspace_close(out->workspace, workspace, ns,
+                                              &io, rc, e);
 }
 
 static int save_namespace(void *arg, const ps_backup_namespace *ns,
@@ -453,7 +440,7 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   part.archive = archive;
   if (rc == LC_OK)
     rc = ps_collection_import_workspace(workspace, work_ns, name, id, &head,
-                                        restore_parts, &part, e);
+                                        restore_parts, &part, NULL, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(
         workspace, work_ns, name, pouch->crypto, NULL,
@@ -466,7 +453,8 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   }
   ps_backup_collections_close(converted);
   lc_free_with_allocator(a, name);
-  return close_workspace(work_path, workspace, work_ns, &io, rc, e);
+  return ps_backup_collection_workspace_close(work_path, workspace, work_ns,
+                                              &io, rc, e);
 }
 
 static int restore_namespace(ps_backup_archive *archive, lc_pouch *pouch,
@@ -622,7 +610,7 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
     if (rc == LC_OK)
       rc = ps_collection_import_workspace(
           workspace, ns, source->name, source->id, &head,
-          ps_backup_collection_parts, source, e);
+          ps_backup_collection_parts, source, source_space, e);
     if (rc == LC_OK)
       rc = ps_backup_collection_rebuild(workspace, ns, source->name,
                                         seed->target->crypto, source_space,
@@ -637,7 +625,8 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
                               source->id, &head, ps_backup_collection_parts,
                               parts, e);
   ps_backup_collections_close(converted);
-  return convert ? close_workspace(seed->workspace, workspace, ns, &io, rc, e)
+  return convert ? ps_backup_collection_workspace_close(
+                       seed->workspace, workspace, ns, &io, rc, e)
                  : rc;
 }
 

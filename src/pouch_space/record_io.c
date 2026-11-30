@@ -29,6 +29,16 @@ void ps_record_protection(ps_space *space, lc_pouch_record_protection *out) {
     out->transform = record_transform;
   }
 }
+void ps_record_stream_protection(ps_space *space, ps_key key,
+                                 uint64_t incarnation,
+                                 lc_pouch_record_protection *out) {
+  ps_record_protection(space, out);
+  if (out->transform) {
+    out->owner = key.owner;
+    out->stream = key.key;
+    out->incarnation = incarnation;
+  }
+}
 
 static int record_error(lc_error *e, const char *message) {
   return lc_error_set(e, LC_ERR_INVALID, 0, message, NULL, NULL,
@@ -39,7 +49,7 @@ int ps_record_begin(ps_stream *stream, ps_record_writer *out, lc_error *e) {
   if (!out)
     return record_error(e, "canonical append requires output");
   memset(out, 0, sizeof(*out));
-  out->space = ps_stream_space(stream);
+  out->stream = stream;
   rc = ps_stream_begin(stream, &out->writer, e);
   if (rc == LC_OK)
     out->start = out->tail = ps_stream_writer_start(out->writer);
@@ -329,7 +339,11 @@ static int private_read(void *context, uint64_t offset,
 }
 static void writer_protection(void *context, lc_pouch_record_protection *out) {
   ps_record_writer *writer = context;
-  ps_record_protection(writer ? writer->space : NULL, out);
+  ps_key key = {0};
+  uint64_t incarnation = 0;
+  ps_space *space =
+      ps_stream_identity(writer ? writer->stream : NULL, &key, &incarnation);
+  ps_record_stream_protection(space, key, incarnation, out);
   if (out->transform && writer->admit)
     out->admit = admit_sealed;
 }
@@ -352,7 +366,10 @@ static int read_parts(void *context, uint64_t offset, const struct iovec *parts,
   return rc;
 }
 static void reader_protection(void *context, lc_pouch_record_protection *out) {
-  ps_record_protection(ps_stream_reader_space(context), out);
+  ps_key key = {0};
+  uint64_t incarnation = 0;
+  ps_space *space = ps_stream_reader_identity(context, &key, &incarnation);
+  ps_record_stream_protection(space, key, incarnation, out);
 }
 lc_pouch_record_io ps_record_input(ps_stream_reader *reader) {
   static const lc_pouch_record_io_ops ops = {
@@ -389,8 +406,15 @@ lc_pouch_record_io ps_record_value_input(ps_reader *reader) {
   io.context = reader;
   return io;
 }
+void ps_record_window_protection(ps_stream_window *window,
+                                 lc_pouch_record_protection *out) {
+  ps_key key = {0};
+  uint64_t incarnation = 0;
+  ps_space *space = ps_stream_window_identity(window, &key, &incarnation);
+  ps_record_stream_protection(space, key, incarnation, out);
+}
 static void window_protection(void *context, lc_pouch_record_protection *out) {
-  ps_record_protection(ps_stream_window_space(context), out);
+  ps_record_window_protection(context, out);
 }
 lc_pouch_record_io ps_record_window_input(ps_stream_window *window) {
   static const lc_pouch_record_io_ops ops = {
@@ -412,7 +436,10 @@ static int recovery_parts(void *context, uint64_t offset,
 }
 static void recovery_protection(void *context,
                                 lc_pouch_record_protection *out) {
-  ps_record_protection(ps_stream_space(context), out);
+  ps_key key = {0};
+  uint64_t incarnation = 0;
+  ps_space *space = ps_stream_identity(context, &key, &incarnation);
+  ps_record_stream_protection(space, key, incarnation, out);
 }
 lc_pouch_record_io ps_record_recovery_input(ps_stream *stream) {
   static const lc_pouch_record_io_ops ops = {

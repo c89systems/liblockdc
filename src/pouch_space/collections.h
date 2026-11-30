@@ -22,7 +22,7 @@ int ps_collection_import_workspace(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,
                                    ps_collection_import_parts_fn, void *,
-                                   lc_error *);
+                                   ps_space *, lc_error *);
 int ps_collection_import_candidate(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,
@@ -30,7 +30,7 @@ int ps_collection_import_candidate(lc_pouch *, ps_namespace *, const char *,
                                    int replace, lc_error *);
 int ps_pouch_import_legacy_collections(lc_pouch *source, lc_pouch *target,
                                        ps_namespace *, const char *,
-                                       lc_error *);
+                                       const char *workspace, lc_error *);
 /* Catalog admission binds the existing production collection engine. */
 int ps_collection_client_open(ps_root *, lc_client *, const char *,
                               const lc_collection_config *, int,

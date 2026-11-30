@@ -3872,7 +3872,8 @@ static int checkpoint_descriptor(metadata_builder *builder, ps_entry *p,
   size_t bytes, capacity;
   int rc;
   memset(value, 0, sizeof(*value));
-  if (p->key.kind == PS_NAMESPACE_CHECKPOINT &&
+  if (!builder->space->sealed_metadata &&
+      p->key.kind == PS_NAMESPACE_CHECKPOINT &&
       p->bytes <= PS_DIRECTORY_CHECKPOINT_MAX) {
     ps_directory_checkpoint *checkpoint = &value->checkpoint;
     checkpoint->storage = PS_DIRECTORY_CHECKPOINT;
@@ -5832,6 +5833,9 @@ static int capture_directory_entry(void *v, ps_key key,
   case PS_DIRECTORY_CHECKPOINT: {
     const ps_directory_checkpoint *checkpoint = &value->checkpoint;
     ps_checkpoint_entry *entry;
+    if (r->space->sealed_metadata)
+      return err(error, LC_ERR_PROTOCOL,
+                 "sealed root contains an unprotected checkpoint control");
     if (checkpoint->incarnation > r->space->token_limit)
       return err(error, LC_ERR_PROTOCOL, "invalid checkpoint control identity");
     item->decoded = ps_internal_entry_new(key.kind, 0);

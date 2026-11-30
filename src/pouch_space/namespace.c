@@ -1688,7 +1688,7 @@ static void namespace_window_protection(void *context,
   /* A checkpoint value authenticates its own envelope before exposing its
    * decoded record. Only a canonical stream has per-record envelopes here. */
   if (window && !window->value)
-    ps_record_protection(window->ns->root->space, out);
+    ps_record_window_protection(window->reader, out);
 }
 lc_pouch_record_io ps_namespace_read_input(ps_namespace_window *window) {
   static const lc_pouch_record_io_ops ops = {
@@ -1888,7 +1888,7 @@ typedef struct replay_input {
 static void namespace_replay_protection(void *context,
                                         lc_pouch_record_protection *out) {
   replay_input *input = context;
-  ps_record_protection(ps_stream_window_space(input->window), out);
+  ps_record_window_protection(input->window, out);
 }
 static int replay_read(void *context, uint64_t offset,
                        const struct iovec *parts, int count, lc_error *e) {

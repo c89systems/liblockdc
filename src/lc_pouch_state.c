@@ -8650,8 +8650,8 @@ int lc_pouch_state_record_read_with_crc(
     parts[2].iov_len = sizeof(envelope);
     rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 3, error);
     if (rc == LC_OK)
-      rc = protection.transform(protection.context, 0, encoded, sizeof(encoded),
-                                parts, 2, envelope, error);
+      rc = lc_pouch_record_metadata_transform(&protection, 0, start, encoded,
+                                              parts, 2, envelope, error);
   } else
     rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 2, error);
   if (rc == LC_OK && verify_payload && checksum)
@@ -20098,9 +20098,9 @@ static int lc_pouch_collection_record_read_internal(
   if (rc == LC_OK && (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META)) {
     private_meta.iov_base = bytes;
     private_meta.iov_len = (size_t)header.key_len + header.meta_len;
-    rc = protection.transform(protection.context, 0, prefix, sizeof(prefix),
-                              &private_meta, 1, bytes + private_meta.iov_len,
-                              error);
+    rc = lc_pouch_record_metadata_transform(
+        &protection, 0, offset, prefix, &private_meta, 1,
+        bytes + private_meta.iov_len, error);
   }
   if (rc != LC_OK) {
     return rc;
@@ -20417,8 +20417,8 @@ static int lc_pouch_collection_read_relocation_meta(
     part.iov_base = bytes + LC_POUCH_RECORD_HEADER_BYTES;
     part.iov_len = length;
     rc = lc_pouch_record_metadata_open(
-        input, bytes, &part, 1, bytes + LC_POUCH_RECORD_HEADER_BYTES + length,
-        e);
+        input, at, bytes, &part, 1,
+        bytes + LC_POUCH_RECORD_HEADER_BYTES + length, e);
   }
   if (rc == LC_OK)
     memcpy(out, bytes + LC_POUCH_RECORD_HEADER_BYTES + keys,

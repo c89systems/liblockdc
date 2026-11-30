@@ -201,7 +201,26 @@ size_t lc_pouch_record_metadata_extra(lc_pouch_record_io io) {
              ? LC_POUCH_METADATA_ENVELOPE_BYTES
              : 0;
 }
-int lc_pouch_record_metadata_open(lc_pouch_record_io io,
+static void metadata_put64(unsigned char *out, uint64_t value) {
+  unsigned int i;
+  for (i = 0; i < 8; ++i)
+    out[i] = (unsigned char)(value >> (8 * i));
+}
+int lc_pouch_record_metadata_transform(
+    const lc_pouch_record_protection *protection, int write, uint64_t offset,
+    const unsigned char *header, const struct iovec *parts, size_t count,
+    unsigned char *envelope, lc_error *e) {
+  unsigned char aad[LC_POUCH_RECORD_HEADER_BYTES + 32];
+  unsigned char *binding = aad + LC_POUCH_RECORD_HEADER_BYTES;
+  memcpy(aad, header, LC_POUCH_RECORD_HEADER_BYTES);
+  metadata_put64(binding, protection->owner);
+  metadata_put64(binding + 8, protection->stream);
+  metadata_put64(binding + 16, protection->incarnation);
+  metadata_put64(binding + 24, offset);
+  return protection->transform(protection->context, write, aad, sizeof(aad),
+                               parts, count, envelope, e);
+}
+int lc_pouch_record_metadata_open(lc_pouch_record_io io, uint64_t offset,
                                   const unsigned char *header,
                                   const struct iovec *parts, size_t count,
                                   unsigned char *envelope, lc_error *e) {
@@ -209,9 +228,8 @@ int lc_pouch_record_metadata_open(lc_pouch_record_io io,
   if (!lc_pouch_record_io_protection(io, &protection))
     return io_error(e, LC_ERR_PROTOCOL,
                     "sealed record requires its Pouch metadata key");
-  return protection.transform(protection.context, 0, header,
-                              LC_POUCH_RECORD_HEADER_BYTES, parts, count,
-                              envelope, e);
+  return lc_pouch_record_metadata_transform(&protection, 0, offset, header,
+                                            parts, count, envelope, e);
 }
 int lc_pouch_record_io_read(lc_pouch_record_io io, uint64_t offset,
                             const struct iovec *parts, int count, lc_error *e) {
@@ -383,7 +401,7 @@ static int prepare_prefix(lc_pouch_record_io io, record_prefix *prefix,
                           unsigned char type, const void *key, size_t keys,
                           const void *meta, size_t metadata, uint64_t payload,
                           unsigned long crc, unsigned long flags, int admit,
-                          lc_error *e) {
+                          uint64_t offset, lc_error *e) {
   lc_pouch_record_protection protection;
   struct iovec body;
   unsigned char *bytes;
@@ -409,6 +427,11 @@ static int prepare_prefix(lc_pouch_record_io io, record_prefix *prefix,
   }
   if (metadata > (size_t)-1 - keys)
     return io_error(e, LC_ERR_INVALID, "sealed record prefix exceeds bounds");
+  if (admit && !(flags & LC_POUCH_RECORD_FLAG_PENDING)) {
+    rc = lc_pouch_record_io_tail(io, &offset, e);
+    if (rc != LC_OK)
+      return rc;
+  }
   if (admit && protection.admit) {
     rc = protection.admit(io.context, prefix->header, key, meta, e);
     if (rc != LC_OK)
@@ -446,9 +469,8 @@ static int prepare_prefix(lc_pouch_record_io io, record_prefix *prefix,
     memcpy(bytes, key, keys);
   if (metadata)
     memcpy(bytes + keys, meta, metadata);
-  return protection.transform(protection.context, 1, prefix->header,
-                              sizeof(prefix->header), &body, 1,
-                              prefix->envelope, e);
+  return lc_pouch_record_metadata_transform(
+      &protection, 1, offset, prefix->header, &body, 1, prefix->envelope, e);
 }
 int lc_pouch_record_write_prefix(lc_pouch_record_io io, unsigned char type,
                                  const void *key, size_t key_bytes,
@@ -457,7 +479,7 @@ int lc_pouch_record_write_prefix(lc_pouch_record_io io, unsigned char type,
                                  unsigned long flags, lc_error *e) {
   record_prefix prefix;
   int rc = prepare_prefix(io, &prefix, type, key, key_bytes, meta, meta_bytes,
-                          payload, crc, flags, 1, e);
+                          payload, crc, flags, 1, 0, e);
   if (rc == LC_OK && !prefix.reserved)
     rc = lc_pouch_record_io_append(io, prefix.parts, 3, e);
   lc_free_with_allocator(NULL, prefix.heap);
@@ -479,7 +501,7 @@ int lc_pouch_record_finalize(lc_pouch_record_io io, uint64_t offset,
     return io_error(e, LC_ERR_INVALID,
                     "pouch record finalization exceeds range");
   rc = prepare_prefix(io, &prefix, type, key, key_bytes, meta, meta_bytes,
-                      payload, crc, 0, 0, e);
+                      payload, crc, 0, 0, offset, e);
   if (rc == LC_OK && (key_bytes || meta_bytes))
     rc = lc_pouch_record_io_patch(io, offset + sizeof(prefix.header),
                                   prefix.parts + 1, 2, e);

@@ -341,6 +341,44 @@ static void verify_slot(ps_space *space, ps_key slot, lc_error *e) {
   ps_reader_close(reader);
 }
 
+static void verify_checkpoint_control(const char *store, const char *secret,
+                                      lc_error *e) {
+  const unsigned char value[] = {1, 2, 3, 4, 5};
+  unsigned char recovered[sizeof(value)];
+  lc_pouch_crypto_open_options crypto_options = {0};
+  ps_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  ps_space *space = NULL;
+  ps_writer *writer = NULL;
+  ps_reader *reader = NULL;
+  ps_catalog_info created;
+  ps_key control = {0, 1, PS_NAMESPACE_CHECKPOINT};
+  ps_entry *entry;
+  crypto_options.key_string = secret;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &crypto, NULL, e), e);
+  options.metadata_crypto = crypto;
+  check(ps_open(store, 1, &options, &space, e), e);
+  check(ps_catalog_create_namespace(space, ns, strlen(ns), &created, e), e);
+  control.owner = created.id;
+  check(ps_begin(space, NULL, control, &writer, e), e);
+  check(ps_write(writer, value, sizeof(value), e), e);
+  check(ps_publish(writer, NULL, e), e);
+  ps_writer_close(writer);
+  check(ps_checkpoint(space, e), e);
+  entry = ps_internal_lookup(space, control);
+  require(entry && entry->checkpoint_ref.offset,
+          "Sealed checkpoint control needs an authenticated descriptor");
+  check(ps_close(space, e), e);
+  check(ps_open(store, 0, &options, &space, e), e);
+  check(ps_read_open(space, control, NULL, &reader, e), e);
+  check(ps_read_at(reader, 0, recovered, sizeof(recovered), e), e);
+  require(!memcmp(recovered, value, sizeof(value)),
+          "Checkpoint control changed across recovery");
+  ps_reader_close(reader);
+  check(ps_close(space, e), e);
+  lc_pouch_crypto_close(crypto);
+}
+
 typedef struct checkpoint_fault {
   int armed, bad_tag, hit;
 } checkpoint_fault;
@@ -756,10 +794,11 @@ int main(int argc, char **argv) {
   int torn = !strcmp(mode, "--checkpoint-torn");
   int bad_tag = !strcmp(mode, "--checkpoint-bad-tag");
   int convert = !strcmp(mode, "--compression-conversion");
+  int control = !strcmp(mode, "--checkpoint-control");
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || workspace ||
-              codec || torn || bad_tag || convert,
+              codec || torn || bad_tag || convert || control,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -775,13 +814,15 @@ int main(int argc, char **argv) {
   require(n > 0 && (size_t)n < sizeof(endpoint), "Fixture endpoint too long");
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
-  if (checkpoint || workspace || torn || bad_tag || convert) {
+  if (checkpoint || workspace || torn || bad_tag || convert || control) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (torn || bad_tag)
       verify_checkpoint_fault(store, crypto_key, bad_tag, &e);
     else if (convert)
       verify_compression_conversion(endpoint, crypto_key, &e);
+    else if (control)
+      verify_checkpoint_control(store, crypto_key, &e);
     else
       verify_checkpoint(store, crypto_key, shared, &e);
     lc_pouch_crypto_key_string_free(crypto_key);

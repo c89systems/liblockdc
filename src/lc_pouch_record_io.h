@@ -8,6 +8,7 @@
 
 typedef struct lc_pouch_record_protection {
   void *context;
+  uint64_t owner, stream, incarnation;
   int (*transform)(void *, int write, const unsigned char *, size_t,
                    const struct iovec *, size_t, unsigned char *, lc_error *);
   /* An owner can admit the logical prefix before it is sealed. */
@@ -60,9 +61,15 @@ int lc_pouch_record_check_protection(lc_pouch_record_io,
 /* Bound the extra wire bytes on a record with a key or metadata. The legacy
  * shape of an empty prefix remains unchanged. */
 size_t lc_pouch_record_metadata_extra(lc_pouch_record_io);
-int lc_pouch_record_metadata_open(lc_pouch_record_io, const unsigned char *,
-                                  const struct iovec *, size_t, unsigned char *,
-                                  lc_error *);
+/* Bind a canonical header to the logical stream incarnation and byte offset. */
+int lc_pouch_record_metadata_transform(const lc_pouch_record_protection *,
+                                       int write, uint64_t,
+                                       const unsigned char *,
+                                       const struct iovec *, size_t,
+                                       unsigned char *, lc_error *);
+int lc_pouch_record_metadata_open(lc_pouch_record_io, uint64_t,
+                                  const unsigned char *, const struct iovec *,
+                                  size_t, unsigned char *, lc_error *);
 
 /* Transitional native adapter for existing segmented Pouch owners. Borrows fd;
  * append uses its cursor, patch may move it, tail restores it to EOF. Discard

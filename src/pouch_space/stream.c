@@ -44,6 +44,8 @@ struct ps_stream_writer {
 struct ps_stream_window {
   ps_stream *stream;
   ps_space *space;
+  ps_key key;
+  uint64_t incarnation;
   uint64_t start, end;
   ps_owned_mapping *runs;
   size_t count;
@@ -54,14 +56,26 @@ struct ps_stream_reader {
   size_t at, used;
   unsigned char buffer[PS_CHUNK];
 };
-ps_space *ps_stream_space(ps_stream *stream) {
-  return stream ? stream->space : NULL;
+ps_space *ps_stream_identity(ps_stream *stream, ps_key *key,
+                             uint64_t *incarnation) {
+  if (!stream)
+    return NULL;
+  *key = stream->key;
+  *incarnation = stream->ref.incarnation;
+  return stream->space;
 }
-ps_space *ps_stream_reader_space(ps_stream_reader *reader) {
-  return reader ? reader->window.space : NULL;
+ps_space *ps_stream_window_identity(ps_stream_window *window, ps_key *key,
+                                    uint64_t *incarnation) {
+  if (!window)
+    return NULL;
+  *key = window->key;
+  *incarnation = window->incarnation;
+  return window->space;
 }
-ps_space *ps_stream_window_space(ps_stream_window *window) {
-  return window ? window->space : NULL;
+ps_space *ps_stream_reader_identity(ps_stream_reader *reader, ps_key *key,
+                                    uint64_t *incarnation) {
+  return ps_stream_window_identity(reader ? &reader->window : NULL, key,
+                                   incarnation);
 }
 static int stream_error(lc_error *e, int rc, const char *message) {
   return lc_error_set(e, rc, 0, message, NULL, NULL, "pouch-stream");
@@ -1256,6 +1270,8 @@ static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
   if (rc == LC_OK) {
     window->stream = s;
     window->space = s->space;
+    window->key = s->key;
+    window->incarnation = s->ref.incarnation;
     window->start = offset;
     window->end = offset + bytes;
     ++s->readers;
@@ -1339,6 +1355,8 @@ int ps_stream_window_pin_locked(ps_space *space, ps_key key, const ps_ref *ref,
                                &window->runs, &window->count, error);
   if (rc == LC_OK) {
     window->space = space;
+    window->key = key;
+    window->incarnation = ref->incarnation;
     window->start = start;
     window->end = end;
     *out = window;

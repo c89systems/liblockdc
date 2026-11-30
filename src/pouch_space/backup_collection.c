@@ -9,7 +9,9 @@
 #include "pouch_internal.h"
 #include "root_internal.h"
 #include "workspace_io.h"
+#include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 static int failure(lc_error *e, int code, const char *text) {
   return lc_error_set(e, code, 0, text, NULL,
@@ -196,6 +198,18 @@ int ps_backup_collection_workspace(const char *path, const lc_allocator *a,
   return rc;
 }
 
+int ps_backup_collection_workspace_close(const char *path, lc_pouch *pouch,
+                                         ps_namespace *ns, ps_io *io, int rc,
+                                         lc_error *e) {
+  ps_namespace_release(ns);
+  lc_pouch_close(pouch);
+  ps_workspace_io_close(io);
+  if (path && unlink(path) != 0 && errno != ENOENT && rc == LC_OK)
+    rc = failure(e, LC_ERR_TRANSPORT,
+                 "cannot remove private Pouch collection workspace");
+  return rc;
+}
+
 int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
                                  const char *name, lc_pouch_crypto *target,
                                  ps_space *source_metadata,
@@ -209,7 +223,7 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
   ps_backup_collection *original = NULL;
   char id[LC_XID_STRING_SIZE];
   ps_space *space = ns->root->space;
-  size_t length = strlen(name);
+  size_t length = strlen(name), i;
   int done = 0;
   int rc = ps_catalog_get(space, ns->identity.owner, PS_CATALOG_COLLECTION,
                           name, length, &binding, e);
@@ -240,6 +254,10 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
   ps_collection_conversion_close(work);
   if (rc == LC_OK)
     rc = capture_collection(space, name, length, &info, 0, out, e);
+  if (rc == LC_OK && *out)
+    for (i = 0; i < (*out)->count; ++i)
+      ps_collection_segment_metadata_scope((*out)->parts[i].view,
+                                           target_metadata);
   ps_catalog_view_close(binding);
   return rc;
 }

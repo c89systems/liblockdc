@@ -14,6 +14,7 @@
 #include "lc_pouch_storage.h"
 #include "root.h"
 #include "space_internal.h"
+#include "wire.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -186,6 +187,33 @@ static int recover(lc_pouch_record_io input, uint64_t checkpoint,
   *accepted = at;
   return LC_OK;
 }
+static void verify_sealed_prefix(ps_root *root, lc_pouch_record_io input,
+                                 ps_key key, const ps_ref *ref, uint64_t offset,
+                                 lc_error *e) {
+  unsigned char aad[LC_POUCH_RECORD_HEADER_BYTES + 32];
+  unsigned char metadata[1024], envelope[LC_POUCH_METADATA_ENVELOPE_BYTES];
+  lc_pouch_record_header header;
+  ps_metadata_codec *codec = NULL;
+  struct iovec part = {aad, LC_POUCH_RECORD_HEADER_BYTES}, parts[2];
+  ok(lc_pouch_record_io_read(input, offset, &part, 1, e), e);
+  ok(lc_pouch_record_header_decode(aad, &header, e), e);
+  REQUIRE((header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) != 0);
+  parts[0].iov_base = metadata;
+  parts[0].iov_len = header.key_len + header.meta_len;
+  REQUIRE(parts[0].iov_len && parts[0].iov_len <= sizeof(metadata));
+  parts[1].iov_base = envelope;
+  parts[1].iov_len = sizeof(envelope);
+  ok(lc_pouch_record_io_read(input, offset + part.iov_len, parts, 2, e), e);
+  ps_wire_put64(aad + part.iov_len, key.owner);
+  ps_wire_put64(aad + part.iov_len + 8, key.key);
+  ps_wire_put64(aad + part.iov_len + 16, ref->incarnation);
+  ps_wire_put64(aad + part.iov_len + 24, offset);
+  ok(ps_metadata_codec_open(ps_root_crypto(root), ref->container, &codec, e),
+     e);
+  ok(ps_metadata_unseal(codec, 6, aad, sizeof(aad), parts, 1, envelope, e), e);
+  ps_metadata_codec_close(codec);
+}
+
 static void canonical(const char *directory, const char *key, int codec,
                       int durable) {
   char path[1024], id[LC_XID_STRING_SIZE];
@@ -260,6 +288,9 @@ static void canonical(const char *directory, const char *key, int codec,
   ok(lc_pouch_collection_record_metadata(pouch, input, leaf, &written, 1, 2, 0,
                                          &metadata, &e),
      &e);
+  if (options.seal_metadata)
+    verify_sealed_prefix(root, input, segment_key, &status.ref,
+                         metadata.record_offset, &e);
   ok(lc_pouch_record_io_tail(input, &next, &e), &e);
   ok(lc_pouch_record_write_prefix(input, LC_POUCH_COLLECTION_EDIT_BODY, "next",
                                   4, NULL, 0, 0, 0,
