@@ -320,20 +320,7 @@ int ps_history_restore_open(ps_root *root, const char *ns, int create,
   return marker_store_open(root, ns, HISTORY_RESTORE_MARKER, create, out, e);
 }
 
-static int history_marker_present(void *context, const void *name,
-                                  size_t length, const ps_catalog_info *info,
-                                  lc_error *e) {
-  const unsigned char *bytes = name;
-  (void)info;
-  (void)e;
-  if (length && bytes[0] == HISTORY_MARKER + 1)
-    *(int *)context = 1;
-  return LC_OK;
-}
-
 int ps_history_markers_present(ps_namespace *ns, int *present, lc_error *e) {
-  *present = 0;
-  return ps_catalog_visit(ns->root->space, ns->identity.owner,
-                          PS_CATALOG_MARKER, history_marker_present, present,
-                          e);
+  return ps_catalog_marker_prefix_present(ns->root->space, ns->identity.owner,
+                                          HISTORY_MARKER + 1, present, e);
 }

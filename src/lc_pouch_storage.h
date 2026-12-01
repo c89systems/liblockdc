@@ -163,7 +163,8 @@ typedef struct lc_pouch_storage_metadata_result {
 /* Atomic canonical metadata, with no application producer or byte-stream
  * append. Prefixes are borrowed separately during begin and commit. Begin
  * admits key/metadata ceilings; commit receives their finalized generations.
- * Caller holds namespace mutation authority until close. */
+ * A successful begin with no plan requests a framed append for the batch.
+ * Caller holds namespace mutation authority through publication. */
 typedef struct lc_pouch_storage_metadata_ops {
   int (*begin)(void *, void *, enum lc_pouch_storage_append_mode,
                const lc_pouch_storage_batch *, uint64_t, void **, lc_error *);

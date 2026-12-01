@@ -2,6 +2,7 @@
 #define POUCH_SPACE_NAMESPACE_METADATA_H
 #include "checkpoint.h"
 typedef struct ps_namespace_metadata ps_namespace_metadata;
+/* With pinned history, returns LC_OK and leaves the plan unset. */
 int ps_namespace_metadata_begin(ps_namespace *, int,
                                 const lc_pouch_storage_batch *, uint64_t,
                                 ps_namespace_metadata **, lc_error *);

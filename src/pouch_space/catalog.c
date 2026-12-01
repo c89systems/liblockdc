@@ -670,6 +670,33 @@ void ps_catalog_view_close(ps_catalog_view *view) {
   pthread_mutex_unlock(&s->mutex);
   lc_free_with_allocator(NULL, view);
 }
+int ps_catalog_marker_prefix_present(ps_space *s, uint64_t owner,
+                                     unsigned char first, int *out,
+                                     lc_error *e) {
+  ps_coordination_guard *guard;
+  uint64_t prefix;
+  size_t i;
+  int rc;
+  *out = 0;
+  pthread_mutex_lock(&s->mutex);
+  rc = ps_internal_observe_begin(s, &guard, e);
+  prefix = __atomic_load_n(&s->durable_sequence, __ATOMIC_ACQUIRE);
+  for (i = 0; rc == LC_OK && !*out && i < s->catalogs.capacity; ++i) {
+    ps_entry *p;
+    for (p = s->catalogs.buckets[i]; p; p = p->catalog->next) {
+      const ps_catalog_record *record = p->catalog;
+      if (p->key.owner == owner && record->kind == PS_CATALOG_MARKER &&
+          record->length && record->name[0] == first &&
+          visible(p, prefix, s->peer_durable)) {
+        *out = 1;
+        break;
+      }
+    }
+  }
+  rc = ps_internal_capture_end(s, guard, rc, e);
+  pthread_mutex_unlock(&s->mutex);
+  return rc;
+}
 static ps_entry *visit_visible(ps_entry *p, uint64_t prefix, uint64_t peer,
                                int local_namespaces) {
   if (local_namespaces && p->catalog->deferred_identity && !p->deleted)

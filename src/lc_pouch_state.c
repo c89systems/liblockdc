@@ -7132,10 +7132,15 @@ static int lc_pouch_state_append_binary_records_locked(
           rc = LC_OK;
         }
       }
-      if (rc == LC_OK && !storage_append.handle)
+      if (rc == LC_OK && !storage_append.handle) {
         rc = pouch->storage.ops->metadata->begin(
             pouch->storage.context, cache->storage_namespace, storage_mode,
             &storage_batch, record_size, &metadata_plan, error);
+        if (rc == LC_OK && !metadata_plan)
+          rc = lc_pouch_state_storage_append_open(
+              pouch, cache, record_size, storage_mode, &storage_batch, manifest,
+              &storage_append, &segment_size, error);
+      }
     }
     if (rc == LC_OK && metadata_plan) {
       lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);

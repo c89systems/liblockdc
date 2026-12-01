@@ -88,6 +88,8 @@ int ps_catalog_view_info(const ps_catalog_view *, ps_catalog_info *,
 int ps_catalog_view_marker(const ps_catalog_view *, const unsigned char **,
                            size_t *, lc_error *);
 void ps_catalog_view_close(ps_catalog_view *);
+int ps_catalog_marker_prefix_present(ps_space *, uint64_t owner,
+                                     unsigned char prefix, int *, lc_error *);
 typedef int (*ps_catalog_visit_fn)(void *, const void *, size_t,
                                    const ps_catalog_info *, lc_error *);
 /* Captures matching bindings at one durable prefix. Callbacks run outside the

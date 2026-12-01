@@ -1240,6 +1240,198 @@ static void require_refused_history_upgrade(const char *store,
           "Unverifiable history replaced the legacy store");
 }
 
+static lc_client *open_history_store(const char *endpoint, const char *secret,
+                                     int durable, int shared, lc_error *e) {
+  lc_pouch_settings settings;
+  lc_client_config config;
+  lc_client *client = NULL;
+  lc_pouch_settings_init(&settings);
+  settings.set_mask = LC_POUCH_SETTING_DURABLE_SYNC |
+                      LC_POUCH_SETTING_SINGLE_WRITER |
+                      LC_POUCH_SETTING_BACKGROUND_COMPACTION;
+  settings.durable_sync = durable;
+  settings.single_writer = !shared;
+  settings.background_compaction_enabled = 0;
+  lc_client_config_init(&config);
+  config.pouch_settings = &settings;
+  config.endpoints = &endpoint;
+  config.endpoint_count = 1;
+  config.pouch_crypto_key = secret;
+  check(lc_client_open(&config, &client, e), e);
+  return client;
+}
+
+static const unsigned char pending_metadata[][12] = {"{\"phase\":1}",
+                                                     "{\"phase\":2}"};
+
+static void update_pinned_metadata(lc_pouch *pouch, unsigned int revision,
+                                   lc_index_seq sequence, lc_error *e) {
+  lc_pouch_state_write_options update = {0};
+  lc_pouch_state_write_result write = {0};
+  update.has_metadata = 1;
+  update.metadata = pending_metadata[revision];
+  update.metadata_length = sizeof(pending_metadata[0]) - 1;
+  check(
+      lc_pouch_state_update_metadata(pouch, "lagging", key, &update, &write, e),
+      e);
+  require(write.index_seq == sequence, "Metadata write changed the sequence");
+  lc_pouch_state_write_result_cleanup(&pouch->allocator, &write);
+}
+
+typedef struct pinned_metadata_history {
+  lc_pouch *pouch;
+  ps_namespace *bound;
+  unsigned int seen;
+} pinned_metadata_history;
+
+static int visit_pinned_metadata(void *arg, uint64_t id,
+                                 const lc_pouch_state_entry *entry,
+                                 lc_error *e) {
+  pinned_metadata_history *history = arg;
+  ps_namespace_window *window = NULL;
+  lc_sink *sink = NULL;
+  const void *bytes;
+  size_t size;
+  unsigned int kind, index;
+  uint64_t source;
+  (void)id;
+  if (!entry->key || strcmp(entry->key, key) || entry->index_seq <= 1)
+    return LC_OK;
+  require(entry->index_seq <= 4, "Unexpected pending sequence");
+  index = (unsigned int)entry->index_seq;
+  if (index == 4) {
+    require(!entry->found, "History lost the deletion");
+  } else {
+    require(entry->found &&
+                entry->metadata_length == sizeof(pending_metadata[0]) - 1 &&
+                !memcmp(entry->metadata, pending_metadata[index - 2],
+                        entry->metadata_length),
+            "History lost a distinct pending metadata revision");
+    require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
+                                           &kind, &source),
+            "History lost the metadata revision's body reference");
+    check(ps_namespace_read_open(history->bound, kind, source,
+                                 entry->payload_span.payload_offset,
+                                 entry->cipher_bytes, &window, e),
+          e);
+    check(lc_sink_to_memory(&sink, e), e);
+    check(lc_pouch_state_record_backup_body(
+              &history->pouch->allocator, history->pouch->crypto, "lagging",
+              ps_namespace_read_input(window), entry, sink, e),
+          e);
+    check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
+    require(size == 1 && *(const char *)bytes == 'x',
+            "History changed the metadata revision's body");
+    lc_sink_close(sink);
+    ps_namespace_read_close(window);
+  }
+  history->seen |= 1U << index;
+  return LC_OK;
+}
+
+static void verify_pinned_metadata(lc_client *client, lc_error *e) {
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer = history_consumer(client, "lagging", 0, e);
+  lc_history_consumer_position position;
+  pinned_metadata_history history = {0};
+  ps_namespace_view *view = NULL;
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == 1 &&
+              position.current_index_seq == 4,
+          "Backup or reopen changed the history consumer position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  history.pouch = runtime->pouch;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.bound, e),
+        e);
+  check(ps_namespace_history_view_open(history.bound, 1, &view, e), e);
+  check(ps_namespace_view_visit(view, 1, visit_pinned_metadata, &history, e),
+        e);
+  require(history.seen == 28,
+          "History must include both updates and the deletion");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history.bound);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+}
+
+static void preserve_pinned_metadata(const char *endpoint, const char *store,
+                                     const char *secret, int shared, int rotate,
+                                     lc_error *e) {
+  lc_client *writer = open_history_store(endpoint, secret, !rotate, shared, e);
+  lc_client *registrar = writer;
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer;
+  lc_pouch_state_write_result write = {0};
+  ps_namespace *bound = NULL;
+  ps_namespace_status status;
+  char archive[4096], restored[4120];
+  int length;
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
+  require(length > 0 && (size_t)length < sizeof(restored),
+          "Restore path too long");
+  check(lc_client_pin_current((lc_client_handle *)writer, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  if (shared)
+    registrar = open_history_store(endpoint, secret, 1, 1, e);
+  consumer = history_consumer(registrar, "lagging", 1, e);
+  if (rotate)
+    runtime->pouch->segment_target_bytes = 1;
+  update_pinned_metadata(runtime->pouch, 0, 2, e);
+  update_pinned_metadata(runtime->pouch, 1, 3, e);
+  check(lc_pouch_state_delete(runtime->pouch, "lagging", key, NULL, &write, e),
+        e);
+  require(write.index_seq == 4, "Deletion changed the pending sequence");
+  lc_pouch_state_write_result_cleanup(&runtime->allocator, &write);
+  if (rotate) {
+    ps_pouch_compaction_result result = {0};
+    check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                    "lagging", 0, &bound, e),
+          e);
+    check(ps_namespace_status_get(bound, &status, e), e);
+    require(status.bound_segments == 4,
+            "Pinned updates and deletion must survive rollover");
+    ps_namespace_release(bound);
+    check(ps_pouch_state_compact(runtime->pouch, "lagging", &result, e), e);
+  }
+  check(lc_client_pouch_backup(writer, archive, NULL, e), e);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  if (shared)
+    registrar->close(registrar);
+  writer->close(writer);
+
+  writer = open_history_store(endpoint, secret, !rotate, shared, e);
+  verify_pinned_metadata(writer, e);
+  if (!rotate && !shared) {
+    ps_namespace_status before;
+    consumer = history_consumer(writer, "lagging", 0, e);
+    check(lc_history_consumer_unregister(consumer, e), e);
+    lc_history_consumer_close(consumer);
+    check(lc_client_pin_current((lc_client_handle *)writer, &runtime, e), e);
+    write_history_value(runtime->pouch, "lagging", "x", 1, e);
+    check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                    "lagging", 0, &bound, e),
+          e);
+    check(ps_namespace_status_get(bound, &before, e), e);
+    update_pinned_metadata(runtime->pouch, 0, 6, e);
+    check(ps_namespace_status_get(bound, &status, e), e);
+    require(status.active_segment == before.active_segment &&
+                status.tail == before.tail,
+            "Removing the last pin must re-enable checkpoint-only metadata");
+    ps_namespace_release(bound);
+    lc_client_handle_release(runtime);
+  }
+  writer->close(writer);
+  writer = open_history_store(restored, secret, 1, 0, e);
+  check(lc_client_pouch_restore(writer, archive, NULL, NULL, e), e);
+  verify_pinned_metadata(writer, e);
+  writer->close(writer);
+}
+
 static void verify_intact_history(lc_client *client, lc_index_seq acknowledged,
                                   lc_index_seq current, lc_error *e) {
   static const unsigned char metadata[] = "{\"phase\":2}";
@@ -1611,6 +1803,7 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
   ps_pouch_compaction_result result = {0};
   ps_namespace_status before, compacted, staged;
   lc_history_consumer_position position;
+  lc_pouch_generation initial;
   int interleaved = mode == SPARSE_CHECKPOINT_INTERLEAVED;
   upgrade_history history = {.expected = interleaved ? 6 : 2 + rotate + mode,
                              .checkpoint = mode};
@@ -1638,10 +1831,8 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
                 compacted.runs < before.runs && compacted.runs,
             "Fixture must partially repack the active segment");
   }
-  consumer = history_consumer(
-      client, "lagging", missing ? 0 : LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
-  check(lc_history_consumer_get_position(consumer, &position, e), e);
-  history.ack = position.acknowledged_index_seq;
+  check(lc_pouch_state_index_seq(runtime->pouch, "lagging", &initial, e), e);
+  history.ack = missing ? 0 : initial;
   write_history_value(runtime->pouch, "lagging", "x", 1, e);
   write_history_value(runtime->pouch, "lagging", "y", 1, e);
   if (interleaved)
@@ -1668,8 +1859,7 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
       require(updated.active_segment == staged.active_segment &&
                   updated.tail == staged.tail &&
                   updated.covered_offset == staged.tail &&
-                  write.index_seq ==
-                      position.current_index_seq + 3 + interleaved + i,
+                  write.index_seq == initial + 3 + interleaved + i,
               "Fixture must persist the update solely in the checkpoint");
       lc_pouch_state_write_result_cleanup(&runtime->allocator, &write);
     }
@@ -1681,6 +1871,8 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
     runtime->pouch->segment_target_bytes = 65536;
     write_history_value(runtime->pouch, "lagging", "z", 1, e);
   }
+  /* Create the legacy pin after seeding checkpoint-only history. */
+  consumer = history_consumer(client, "lagging", history.ack, e);
   check(ps_namespace_checkpoint_flush(history.ns, e), e);
   check(ps_namespace_status_get(history.ns, &staged, e), e);
   require(staged.active_segment == compacted.active_segment + rotate &&
@@ -1874,6 +2066,10 @@ int main(int argc, char **argv) {
   int catalog_shared = !strcmp(mode, "--catalog-limits-shared");
   int catalog = catalog_shared || !strcmp(mode, "--catalog-limits");
   int catalog_upgrade = !strcmp(mode, "--upgrade-catalog-max");
+  int pinned_shared = !strcmp(mode, "--pinned-metadata-shared");
+  int pinned_rotate = !strcmp(mode, "--pinned-metadata-rollover");
+  int pinned_metadata = pinned_shared || pinned_rotate ||
+                        !strcmp(mode, "--pinned-metadata-durable");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -1887,7 +2083,8 @@ int main(int argc, char **argv) {
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
               checkpoint_history || sparse_history || pinned || workspace ||
               codec || torn || bad_tag || convert || control || certified ||
-              reclaimed || retention || intact || catalog || catalog_upgrade,
+              reclaimed || retention || intact || catalog || catalog_upgrade ||
+              pinned_metadata,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -1907,7 +2104,7 @@ int main(int argc, char **argv) {
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
       certified || reclaimed || retention || intact || catalog ||
-      catalog_upgrade) {
+      catalog_upgrade || pinned_metadata) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
@@ -1926,6 +2123,9 @@ int main(int argc, char **argv) {
       verify_catalog_limits(store, crypto_key, catalog_shared, &e);
     else if (catalog_upgrade)
       upgrade_catalog_max(endpoint, crypto_key, &e);
+    else if (pinned_metadata)
+      preserve_pinned_metadata(endpoint, store, crypto_key, pinned_shared,
+                               pinned_rotate, &e);
     else if (certified)
       verify_certified_checkpoints(store, crypto_key, &e);
     else if (retention)
