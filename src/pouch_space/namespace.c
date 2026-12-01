@@ -1370,10 +1370,11 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
   ps_budget_plan checkpoint = {0};
   int rc, exact = 0, pressured, early = 0;
   int nosync;
+  int importing = mode == PS_APPEND_IMPORT_PREFIX;
   int metadata = mode == PS_APPEND_METADATA;
   int complete =
       mode == PS_APPEND_COMPLETE || mode == PS_APPEND_MAINTENANCE || metadata;
-  int framed = complete || mode == PS_APPEND_FRAMED_PREFIX;
+  int framed = complete || mode == PS_APPEND_FRAMED_PREFIX || importing;
   int maintenance =
       mode == PS_APPEND_MAINTENANCE || mode == PS_APPEND_MAINTENANCE_PREFIX;
   if (out)
@@ -1382,8 +1383,7 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     return failure(e, LC_ERR_INVALID, "namespace append requires output");
   if (mode < PS_APPEND_PREFIX || mode > PS_APPEND_METADATA ||
       (mode != PS_APPEND_PREFIX && !minimum) ||
-      (batch &&
-       (mode == PS_APPEND_PREFIX || mode == PS_APPEND_FRAMED_PREFIX)) ||
+      (batch && !complete && mode != PS_APPEND_MAINTENANCE_PREFIX) ||
       ((mode == PS_APPEND_MAINTENANCE_PREFIX || metadata) && !batch))
     return failure(
         e, LC_ERR_INVALID,
@@ -1420,7 +1420,8 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     rc = failure(
         e, LC_ERR_PENDING,
         "canonical metadata needs ordinary space in the active segment");
-  if (rc == LC_OK && pressured)
+  /* Archive history can precede the markers that will pin these sources. */
+  if (rc == LC_OK && pressured && !importing)
     rc = ps_ns_reclaim_before_append(d, e);
   nosync = ps_internal_exclusive_nosync(ns->root->space);
   /* NoSync can retain funded changes until the existing byte limits.
@@ -1950,9 +1951,36 @@ static int replay_read(void *context, uint64_t offset,
   return LC_OK;
 }
 
-/* A raw run can begin in the body of an acknowledged record whose prefix
- * was repacked. Find a complete recovery unit using the normal record reader.
- * Replay then validates the remaining units against the committed tail. */
+static int validate_history_suffix(lc_pouch_record_io io, const captured *c,
+                                   const lc_allocator *allocator,
+                                   unsigned char **scratch,
+                                   lc_pouch_state_entry *record,
+                                   uint64_t cursor, lc_error *e) {
+  uint64_t next;
+  int rc, found, truncated;
+  ps_frame frame;
+  while (cursor < c->tail) {
+    rc = ps_frame_read(io, cursor, c->tail, scratch, &frame, e);
+    if (rc != LC_OK)
+      return rc;
+    cursor = frame.start;
+    do {
+      rc = lc_pouch_state_record_read(io, allocator, c->leaf, cursor, frame.end,
+                                      0, !frame.framed, scratch, record, &next,
+                                      &found, &truncated, e);
+      if (rc != LC_OK)
+        return rc;
+      if (!found)
+        return failure(e, LC_ERR_PROTOCOL,
+                       "namespace canonical prefix is incomplete");
+      cursor = next;
+    } while (frame.framed && cursor < frame.end);
+  }
+  return LC_OK;
+}
+
+/* A raw run can start inside a repacked record's body. A record-like byte
+ * sequence only establishes a boundary if complete units reach the tail. */
 static int find_history_start(lc_pouch_record_io io, const captured *c,
                               const lc_allocator *allocator,
                               unsigned char **scratch,
@@ -1960,10 +1988,9 @@ static int find_history_start(lc_pouch_record_io io, const captured *c,
                               lc_error *e) {
   unsigned char bytes[512 + sizeof(uint32_t) - 1];
   struct iovec part;
-  uint64_t at, stop, next;
+  uint64_t at, stop;
   size_t i;
-  int rc, found, truncated;
-  ps_frame frame;
+  int rc;
   part.iov_base = bytes;
   *start = c->tail;
   for (at = c->start; c->tail - at >= PS_FRAME_BYTES; at += i) {
@@ -1977,12 +2004,9 @@ static int find_history_start(lc_pouch_record_io io, const captured *c,
       lc_error probe = {0};
       if (ps_wire_get32(bytes + i) != LC_POUCH_RECORD_MAGIC)
         continue;
-      rc = ps_frame_read(io, at + i, c->tail, scratch, &frame, &probe);
-      if (rc == LC_OK)
-        rc = lc_pouch_state_record_read(
-            io, allocator, c->leaf, frame.start, frame.end, 0, !frame.framed,
-            scratch, record, &next, &found, &truncated, &probe);
-      if (rc == LC_OK && found) {
+      rc = validate_history_suffix(io, c, allocator, scratch, record, at + i,
+                                   &probe);
+      if (rc == LC_OK) {
         *start = at + i;
         lc_error_cleanup(&probe);
         return LC_OK;

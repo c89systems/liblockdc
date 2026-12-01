@@ -1911,6 +1911,91 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
   client->close(client);
 }
 
+static void backup_sparse_binary_history(const char *endpoint,
+                                         const char *store, lc_error *e) {
+  const size_t size = 768 * 1024;
+  const lc_allocator allocator = {0};
+  upgrade_history history = {.ack = 2, .expected = 2};
+  lc_history_consumer_position position;
+  ps_pouch_compaction_result result = {0};
+  ps_namespace_status before, compacted;
+  ps_namespace_view *view = NULL;
+  lc_client_handle *runtime = NULL;
+  lc_client *client = open_history_store(endpoint, NULL, 0, 0, e);
+  lc_history_consumer *consumer;
+  lc_pouch_record_io fixture;
+  unsigned char *binary = malloc(size);
+  char archive[4096], record[4096], restored[4120];
+  uint64_t bytes;
+  int fd, length;
+
+  require(binary != NULL, "Cannot allocate binary history fixture");
+  length = snprintf(record, sizeof(record), "%s.record", store);
+  require(length > 0 && (size_t)length < sizeof(record),
+          "Record path too long");
+  fd = open(record, O_RDWR | O_CREAT | O_EXCL, 0600);
+  require(fd >= 0 && !unlink(record), "Cannot create binary record fixture");
+  fixture = lc_pouch_record_file_io(fd);
+  check(lc_pouch_state_record_write_high_water(&allocator, fixture, 1, 1, e),
+        e);
+  check(lc_pouch_record_io_tail(fixture, &bytes, e), e);
+  memset(binary, 'a', size);
+  require(bytes <= 1024 && pread(fd, binary + size - 1024, (size_t)bytes, 0) ==
+                               (ssize_t)bytes,
+          "Cannot read binary record fixture");
+  require(!close(fd), "Cannot close binary record fixture");
+
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", binary, size, e);
+  free(binary);
+  write_history_value(runtime->pouch, "lagging", "s", 1, e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_status_get(history.ns, &before, e), e);
+  check(ps_pouch_state_compact(runtime->pouch, "lagging", &result, e), e);
+  check(ps_namespace_status_get(history.ns, &compacted, e), e);
+  require(compacted.active_segment == before.active_segment &&
+              compacted.runs < before.runs && compacted.runs,
+          "Fixture must partially repack the active segment");
+  consumer = history_consumer(client, "lagging", history.ack, e);
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  check(ps_namespace_checkpoint_flush(history.ns, e), e);
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  ps_namespace_release(history.ns);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+
+  length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
+  require(length > 0 && (size_t)length < sizeof(restored),
+          "Restore path too long");
+  client = open_history_store(restored, NULL, 1, 0, e);
+  check(lc_client_pouch_restore(client, archive, NULL, NULL, e), e);
+  consumer = history_consumer(client, "lagging", 0, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == history.ack &&
+              position.current_index_seq == history.ack + history.expected,
+          "Backup and restore must preserve the history position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  history.pouch = runtime->pouch;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
+  require(history.versions == 6, "Restore must retain both pending bodies");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history.ns);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+}
+
 enum { HISTORY_VERSIONS = 24, HISTORY_BODY_BYTES = 768 * 1024 };
 
 typedef struct pinned_fixture {
@@ -1989,21 +2074,25 @@ static void require_pinned_versions(lc_pouch *pouch, int checkpoint,
   ps_namespace_release(fixture.history);
 }
 
+static void write_pinned_versions(lc_pouch *pouch, lc_error *e) {
+  unsigned char *body = malloc(HISTORY_BODY_BYTES);
+  unsigned int version;
+  require(body != NULL, "Cannot allocate pinned history fixture");
+  for (version = 1; version <= HISTORY_VERSIONS; ++version) {
+    memset(body, (int)version, HISTORY_BODY_BYTES);
+    write_history_value(pouch, "pinned", body, HISTORY_BODY_BYTES, e);
+  }
+  free(body);
+}
+
 static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
                                  lc_error *e) {
   lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
   lc_history_consumer *consumer = history_consumer(client, "pinned", 0, e);
   lc_history_consumer_position position;
   lc_client_handle *runtime = NULL;
-  unsigned char *body = malloc(HISTORY_BODY_BYTES);
-  unsigned int version;
-  require(body != NULL, "Cannot allocate pinned history fixture");
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
-  for (version = 1; version <= HISTORY_VERSIONS; ++version) {
-    memset(body, (int)version, HISTORY_BODY_BYTES);
-    write_history_value(runtime->pouch, "pinned", body, HISTORY_BODY_BYTES, e);
-  }
-  free(body);
+  write_pinned_versions(runtime->pouch, e);
   require_pinned_versions(runtime->pouch, 1, e);
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
@@ -2018,6 +2107,56 @@ static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
           "Upgrade changed the pinned consumer position");
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   require_pinned_versions(runtime->pouch, 0, e);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+}
+
+static void restore_growing_history(const char *endpoint, const char *store,
+                                    const char *secret, lc_error *e) {
+  lc_client *client = open_history_store(endpoint, secret, 0, 0, e);
+  lc_history_consumer *consumer = history_consumer(client, "pinned", 0, e);
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer_position position;
+  char archive[4096], restored[4120];
+  ps_stats stats;
+  int length;
+
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  runtime->pouch->segment_target_bytes = HISTORY_BODY_BYTES;
+  check(ps_grow(ps_root_space(ps_pouch_state_root(runtime->pouch)), 16 * PS_MIB,
+                e),
+        e);
+  write_pinned_versions(runtime->pouch, e);
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+
+  length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
+  require(length > 0 && (size_t)length < sizeof(restored),
+          "Restore path too long");
+  client = open_history_store(restored, secret, 1, 0, e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  runtime->pouch->segment_target_bytes = HISTORY_BODY_BYTES;
+  lc_client_handle_release(runtime);
+  check(lc_client_pouch_restore(client, archive, NULL, NULL, e), e);
+  consumer = history_consumer(client, "pinned",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == 0 &&
+              position.current_index_seq == HISTORY_VERSIONS,
+          "Growing restore must preserve the history position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  check(
+      ps_status(ps_root_space(ps_pouch_state_root(runtime->pouch)), &stats, e),
+      e);
+  require_pinned_versions(runtime->pouch, 0, e);
+  require(stats.capacity > PS_DEFAULT_CAPACITY,
+          "Archive must outgrow the initial capacity");
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
   client->close(client);
@@ -2070,6 +2209,8 @@ int main(int argc, char **argv) {
   int pinned_rotate = !strcmp(mode, "--pinned-metadata-rollover");
   int pinned_metadata = pinned_shared || pinned_rotate ||
                         !strcmp(mode, "--pinned-metadata-durable");
+  int sparse_binary = !strcmp(mode, "--backup-sparse-binary-history");
+  int growing_history = !strcmp(mode, "--restore-growing-history");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -2084,7 +2225,7 @@ int main(int argc, char **argv) {
               checkpoint_history || sparse_history || pinned || workspace ||
               codec || torn || bad_tag || convert || control || certified ||
               reclaimed || retention || intact || catalog || catalog_upgrade ||
-              pinned_metadata,
+              pinned_metadata || sparse_binary || growing_history,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -2104,7 +2245,7 @@ int main(int argc, char **argv) {
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
       certified || reclaimed || retention || intact || catalog ||
-      catalog_upgrade || pinned_metadata) {
+      catalog_upgrade || pinned_metadata || sparse_binary || growing_history) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
@@ -2126,6 +2267,10 @@ int main(int argc, char **argv) {
     else if (pinned_metadata)
       preserve_pinned_metadata(endpoint, store, crypto_key, pinned_shared,
                                pinned_rotate, &e);
+    else if (sparse_binary)
+      backup_sparse_binary_history(endpoint, store, &e);
+    else if (growing_history)
+      restore_growing_history(endpoint, store, crypto_key, &e);
     else if (certified)
       verify_certified_checkpoints(store, crypto_key, &e);
     else if (retention)

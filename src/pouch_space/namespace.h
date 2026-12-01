@@ -22,6 +22,7 @@ enum ps_namespace_append_mode {
   PS_APPEND_MAINTENANCE,
   PS_APPEND_MAINTENANCE_PREFIX,
   PS_APPEND_FRAMED_PREFIX,
+  PS_APPEND_IMPORT_PREFIX,
   PS_APPEND_METADATA
 };
 typedef struct ps_namespace_status {

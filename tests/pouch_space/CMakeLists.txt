@@ -114,6 +114,7 @@ if(LOCKDC_BUILD_TESTS)
         upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
         upgrade-intact-history-retained
         catalog-limits catalog-limits-shared upgrade-catalog-max
+        backup-sparse-binary-history restore-growing-history
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       add_test(NAME pouch_space_metadata_${test_suffix}
@@ -275,6 +276,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
         upgrade-intact-history-retained
         catalog-limits catalog-limits-shared upgrade-catalog-max
+        backup-sparse-binary-history restore-growing-history
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       pouch_space_darwin_case(pouch_space_metadata_${test_suffix}

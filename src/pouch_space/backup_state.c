@@ -148,7 +148,7 @@ static int append_record(ps_backup_archive *archive,
     rc = ps_namespace_retention_hint_ensure(ns, e);
   if (rc == LC_OK)
     rc = ps_namespace_append_begin(ns, target->segment_target_bytes, bytes,
-                                   PS_APPEND_FRAMED_PREFIX, NULL, &append, e);
+                                   PS_APPEND_IMPORT_PREFIX, NULL, &append, e);
   if (rc == LC_OK && has_body && archive) {
     body.archive = archive;
     body.remaining = entry->bytes;
