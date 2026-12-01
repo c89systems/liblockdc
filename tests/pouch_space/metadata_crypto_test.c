@@ -887,6 +887,7 @@ typedef struct upgrade_history {
   ps_namespace *ns;
   lc_index_seq ack;
   unsigned int versions;
+  unsigned int expected;
 } upgrade_history;
 
 static int verify_history_value(void *arg, uint64_t id,
@@ -903,7 +904,7 @@ static int verify_history_value(void *arg, uint64_t id,
   if (!entry->key || strcmp(entry->key, key) || !entry->found)
     return LC_OK;
   require(entry->index_seq > history->ack &&
-              entry->index_seq <= history->ack + 2,
+              entry->index_seq <= history->ack + history->expected,
           "Unexpected history record after upgrade");
   require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
                                          &kind, &source),
@@ -919,7 +920,7 @@ static int verify_history_value(void *arg, uint64_t id,
         e);
   check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
   require(size == 1 && *(const char *)bytes ==
-                           (entry->index_seq == history->ack + 1 ? 'x' : 'y'),
+                           (char)('w' + entry->index_seq - history->ack),
           "Pinned historical value changed during upgrade");
   history->versions |= 1U << (entry->index_seq - history->ack);
   lc_sink_close(sink);
@@ -938,7 +939,7 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   lc_history_consumer_position positions[2], position;
   lc_client_handle *runtime = NULL;
   ps_namespace_view *view = NULL;
-  upgrade_history history = {0};
+  upgrade_history history = {.expected = 2};
   lc_client *client;
   lc_pouch *pouch = NULL;
   unsigned char current[4096], *old = malloc(old_size);
@@ -1035,6 +1036,98 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   ps_namespace_view_close(view);
   ps_namespace_release(history.ns);
   lc_client_handle_release(runtime);
+  client->close(client);
+}
+
+static void upgrade_sparse_history(const char *endpoint, const char *store,
+                                   const char *crypto_key, int rotate,
+                                   int missing, lc_error *e) {
+  const size_t size = 768 * 1024;
+  ps_pouch_compaction_result result = {0};
+  ps_namespace_status before, compacted, staged;
+  lc_history_consumer_position position;
+  upgrade_history history = {.expected = rotate ? 3 : 2};
+  lc_client_handle *runtime = NULL;
+  ps_namespace_view *view = NULL;
+  lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
+  lc_history_consumer *consumer;
+  unsigned char *body = malloc(size);
+  require(body != NULL, "Cannot allocate sparse history fixture");
+  memset(body, 'a', size);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", body, size, e);
+  write_history_value(runtime->pouch, "lagging", "s", 1, e);
+  free(body);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_status_get(history.ns, &before, e), e);
+  check(ps_pouch_state_compact(runtime->pouch, "lagging", &result, e), e);
+  check(ps_namespace_status_get(history.ns, &compacted, e), e);
+  require(compacted.active_segment == before.active_segment &&
+              compacted.runs < before.runs && compacted.runs,
+          "Fixture must partially repack the active segment");
+  consumer = history_consumer(
+      client, "lagging", missing ? 0 : LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  history.ack = position.acknowledged_index_seq;
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  check(ps_namespace_status_get(history.ns, &staged, e), e);
+  require(staged.active_segment == compacted.active_segment &&
+              staged.tail > compacted.tail,
+          "Pending versions must share the repacked segment");
+  if (rotate) {
+    runtime->pouch->segment_target_bytes = 65536;
+    write_history_value(runtime->pouch, "lagging", "z", 1, e);
+  }
+  check(ps_namespace_checkpoint_flush(history.ns, e), e);
+  check(ps_namespace_status_get(history.ns, &staged, e), e);
+  require(staged.active_segment == compacted.active_segment + rotate &&
+              staged.covered_offset == staged.tail,
+          "Fixture must checkpoint all pending records after compaction");
+  ps_namespace_release(history.ns);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+
+  if (missing) {
+    lc_pouch_open_options options = {0};
+    lc_pouch *opened = NULL;
+    struct stat original, current;
+    options.crypto_key = crypto_key;
+    require(stat(store, &original) == 0, "Cannot identify the legacy store");
+    require(ps_pouch_open_managed(store, NULL, &options, 0, &opened, e) ==
+                    LC_ERR_PROTOCOL &&
+                !opened && e->server_code &&
+                !strcmp(e->server_code, "pouch_history_unavailable"),
+            "Upgrade must reject unverifiable pending history");
+    lc_error_cleanup(e);
+    require(stat(store, &current) == 0 && original.st_ino == current.st_ino,
+            "Unverifiable history replaced the legacy store");
+    return;
+  }
+
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  consumer = history_consumer(client, "lagging",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == history.ack &&
+              position.current_index_seq == history.ack + history.expected,
+          "Upgrade changed the sparse history consumer position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  history.pouch = runtime->pouch;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
+  require(history.versions == (2U << history.expected) - 2,
+          "Upgrade lost pending versions from a partially repacked segment");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history.ns);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
   client->close(client);
 }
 
@@ -1165,6 +1258,10 @@ int main(int argc, char **argv) {
   int upgrade = !strcmp(mode, "--upgrade-format");
   int compacted = !strcmp(mode, "--upgrade-compacted");
   int checkpoint_history = !strcmp(mode, "--upgrade-compacted-checkpoint");
+  int rotated = !strcmp(mode, "--upgrade-sparse-history-rotated");
+  int missing_history = !strcmp(mode, "--upgrade-sparse-history-missing");
+  int sparse_history = rotated || missing_history ||
+                       !strcmp(mode, "--upgrade-sparse-history-active");
   int pinned = !strcmp(mode, "--upgrade-pinned");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
@@ -1175,8 +1272,8 @@ int main(int argc, char **argv) {
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
-              checkpoint_history || pinned || workspace || codec || torn ||
-              bad_tag || convert || control,
+              checkpoint_history || sparse_history || pinned || workspace ||
+              codec || torn || bad_tag || convert || control,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -1194,12 +1291,15 @@ int main(int argc, char **argv) {
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
-      compacted || checkpoint_history || pinned) {
+      compacted || checkpoint_history || sparse_history || pinned) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
       upgrade_compacted_store(endpoint, store, crypto_key, checkpoint_history,
                               &e);
+    else if (sparse_history)
+      upgrade_sparse_history(endpoint, store, crypto_key, rotated,
+                             missing_history, &e);
     else if (pinned)
       upgrade_pinned_store(endpoint, crypto_key, &e);
     else if (torn || bad_tag)

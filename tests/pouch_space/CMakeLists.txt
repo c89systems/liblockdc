@@ -95,6 +95,13 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_upgrade_pinned
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --upgrade-pinned)
+    foreach(state IN ITEMS active rotated missing)
+      add_test(NAME pouch_space_metadata_upgrade_sparse_history_${state}
+        COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+          --upgrade-sparse-history-${state})
+      set_tests_properties(pouch_space_metadata_upgrade_sparse_history_${state}
+        PROPERTIES TIMEOUT 30 LABELS "unit;local;pouch-space")
+    endforeach()
     add_test(NAME pouch_space_metadata_codec
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
     add_test(NAME pouch_space_metadata_checkpoint
@@ -235,6 +242,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_metadata_crypto_test 60 --upgrade-compacted-checkpoint)
     pouch_space_darwin_case(pouch_space_metadata_upgrade_pinned
       pouch_space_metadata_crypto_test 60 --upgrade-pinned)
+    foreach(state IN ITEMS active rotated missing)
+      pouch_space_darwin_case(pouch_space_metadata_upgrade_sparse_history_${state}
+        pouch_space_metadata_crypto_test 60 --upgrade-sparse-history-${state})
+    endforeach()
     pouch_space_darwin_case(pouch_space_metadata_workspace
       pouch_space_metadata_crypto_test 60 --workspace)
     foreach(mode lifecycle root-lifetime large-offsets threads faults processes)

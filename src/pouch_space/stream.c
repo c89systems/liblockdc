@@ -1230,6 +1230,7 @@ static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
   uint64_t cursor;
   int rc = LC_OK, direct;
   pthread_mutex_lock(&s->mutex);
+  window->start = offset;
   direct = bytes && (history || s->mappings != STREAM_FULL);
   if (!direct)
     rc = ps_owned_status_capture(s->head, &status, error);
@@ -1274,7 +1275,6 @@ static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
     window->space = s->space;
     window->key = s->key;
     window->incarnation = s->ref.incarnation;
-    window->start = offset;
     window->end = offset + bytes;
     ++s->readers;
   }
@@ -1320,9 +1320,12 @@ int ps_stream_window_open(ps_stream *s, uint64_t offset, uint64_t bytes,
                           ps_stream_window **out, lc_error *error) {
   return window_open(s, offset, bytes, 0, out, error);
 }
-int ps_stream_history_window_open(ps_stream *s, uint64_t bytes,
+int ps_stream_history_window_open(ps_stream *s, uint64_t bytes, uint64_t *start,
                                   ps_stream_window **out, lc_error *error) {
-  return window_open(s, 0, bytes, 1, out, error);
+  int rc = window_open(s, 0, bytes, 1, out, error);
+  if (rc == LC_OK)
+    *start = *out ? (*out)->start : bytes;
+  return rc;
 }
 static int window_geometry(ps_stream_window *window, uint64_t start,
                            uint64_t end, lc_error *error) {
@@ -1341,23 +1344,29 @@ static int window_geometry(ps_stream_window *window, uint64_t start,
                         "certified stream range is incomplete");
   return LC_OK;
 }
-static int window_has_raw_runs(const ps_stream_window *window) {
-  size_t i;
-  for (i = 0; i < window->count; ++i)
-    if (!ps_owned_run_mapped(window->runs[i].handle))
-      return 1;
-  return 0;
+static void window_history_suffix(ps_stream_window *window, uint64_t end) {
+  size_t i = window->count;
+  uint64_t start = end;
+  while (i) {
+    const ps_owned_mapping *run = &window->runs[i - 1];
+    if (run->base >= start || run->capacity < start - run->base ||
+        ps_owned_run_mapped(run->handle))
+      break;
+    start = run->base;
+    --i;
+  }
+  window->start = start;
+  if (start == end)
+    window_runs_close(window);
 }
 static int window_capture(ps_space *space, ps_key key, const ps_ref *ref,
                           uint64_t start, uint64_t end, int history,
                           ps_stream_window *window, lc_error *error) {
   int rc = ps_owned_runs_range(space, key, ref, start, end, &window->runs,
                                &window->count, error);
-  if (rc == LC_OK && history && !window_has_raw_runs(window)) {
-    window_runs_close(window);
-    return LC_OK;
-  }
-  if (rc == LC_OK)
+  if (rc == LC_OK && history)
+    window_history_suffix(window, end);
+  else if (rc == LC_OK)
     rc = window_geometry(window, start, end, error);
   if (rc != LC_OK)
     window_runs_close(window);

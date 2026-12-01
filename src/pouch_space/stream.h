@@ -154,9 +154,10 @@ int ps_stream_read_open(ps_stream *, uint64_t offset, uint64_t bytes,
  * many windows while sharing bounded scratch across the actual replay. */
 int ps_stream_window_open(ps_stream *, uint64_t offset, uint64_t bytes,
                           ps_stream_window **, lc_error *);
-/* A sealed predecessor can retain only compacted body ranges. For a nonempty
- * committed span, return a NULL window when no raw pieces remain. */
-int ps_stream_history_window_open(ps_stream *, uint64_t bytes,
+/* Capture the contiguous raw suffix of a committed span after repacking.
+ * Its start may fall inside an old record. With no raw suffix, returns a
+ * NULL window and sets start to the span's end. */
+int ps_stream_history_window_open(ps_stream *, uint64_t bytes, uint64_t *start,
                                   ps_stream_window **, lc_error *);
 /* Pin the selected window under the space mutex. Certify any provisional
  * pin and verify the window before the first read. */
