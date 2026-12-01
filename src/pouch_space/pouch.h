@@ -12,6 +12,7 @@ typedef struct ps_pouch_state_options {
   int grow_on_write;
   int defer_workers;
   int seal_metadata;
+  int disable_migration;
 } ps_pouch_state_options;
 
 /* Opens the private single-file storage owner for a Pouch runtime. The root

@@ -22,6 +22,7 @@
 
 typedef struct transform_handle {
   ps_collection_segment *segment;
+  lc_pouch_record_io input;
   lc_u64 id, used;
   unsigned int pins;
   int target;
@@ -29,7 +30,9 @@ typedef struct transform_handle {
 struct ps_collection_transform {
   ps_root *root;
   ps_space *space;
-  ps_space *source_meta, *target_meta;
+  ps_space *target_meta;
+  ps_collection_source_part_fn source_part;
+  const void *source_context;
   lc_pouch *pouch;
   lc_pouch_crypto *target;
   ps_collection_conversion *work;
@@ -140,10 +143,15 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
           c->scratch ? NULL : ps_collection_canonical_recover, leaf,
           &slot->segment, e);
   }
+  if (rc == LC_OK && c->scratch && target)
+    ps_collection_segment_metadata_scope(slot->segment, c->target_meta);
   if (rc == LC_OK) {
-    if (c->scratch)
-      ps_collection_segment_metadata_scope(
-          slot->segment, target ? c->target_meta : c->source_meta);
+    if (!target && c->source_part)
+      rc = c->source_part(c->source_context, id, &slot->input, e);
+    else
+      slot->input = ps_collection_segment_io(slot->segment);
+  }
+  if (rc == LC_OK) {
     slot->id = id;
     slot->target = target;
     slot->used = ++c->clock;
@@ -158,7 +166,7 @@ static int source_open(void *context, lc_u64 id, lc_pouch_record_io *io,
   int rc = handle_get(c, id, 0, 0, &h, e);
   if (rc == LC_OK) {
     ++h->pins;
-    *io = ps_collection_segment_io(h->segment);
+    *io = h->input;
     *pin = h;
   }
   return rc;
@@ -308,7 +316,7 @@ static int flush(ps_collection_transform *c, lc_error *e) {
 static int recode_record(ps_collection_transform *c, transform_handle *source,
                          lc_u64 offset, lc_u64 limit,
                          ps_collection_relocation *map, lc_error *e) {
-  lc_pouch_record_io input = ps_collection_segment_io(source->segment);
+  lc_pouch_record_io input = source->input;
   lc_collection_recode_links links;
   lc_collection_recode_tree tree;
   lc_collection_chunk_ref ref;
@@ -412,9 +420,9 @@ static int transform_token(ps_collection_transform *c,
                                          c->target, &c->codec, e);
     if (rc == LC_OK)
       rc = lc_collection_unit_recode_run(
-          c->codec, ps_collection_segment_io(source->segment), item->offset,
-          item->bytes, ps_collection_segment_io(c->output->segment),
-          &map->target_offset, &unit, e);
+          c->codec, source->input, item->offset, item->bytes,
+          ps_collection_segment_io(c->output->segment), &map->target_offset,
+          &unit, e);
     if (rc == LC_OK) {
       map->stored = unit.stored;
       map->units = 1U;
@@ -425,9 +433,9 @@ static int transform_token(ps_collection_transform *c,
     }
   } else if (rc == LC_OK && item->kind == LC_POUCH_COLLECTION_NODE) {
     rc = lc_collection_index_recode(
-        ps_collection_segment_io(source->segment), item->offset, item->bytes,
-        (unsigned int)item->height, resolve, c,
-        ps_collection_segment_io(c->output->segment), c->output->id, &tree, e);
+        source->input, item->offset, item->bytes, (unsigned int)item->height,
+        resolve, c, ps_collection_segment_io(c->output->segment), c->output->id,
+        &tree, e);
     if (rc == LC_OK) {
       map->target_offset = tree.root.offset;
       map->stored = tree.stored;
@@ -700,9 +708,10 @@ static int finish(ps_collection_transform *c, lc_error *e) {
 static int transform_open(ps_root *root, lc_pouch *pouch,
                           lc_pouch_crypto *target,
                           ps_collection_conversion *work, const char *id,
-                          lc_u64 target_bytes, int rekey, ps_space *source_meta,
-                          ps_space *target_meta, ps_collection_transform **out,
-                          lc_error *e) {
+                          lc_u64 target_bytes, int rekey,
+                          ps_collection_source_part_fn source_part,
+                          const void *source_context, ps_space *target_meta,
+                          ps_collection_transform **out, lc_error *e) {
   ps_collection_transform *c;
   ps_space *space;
   uint64_t collection, reclaimed, skipped;
@@ -725,7 +734,8 @@ static int transform_open(ps_root *root, lc_pouch *pouch,
   c->root = root;
   c->space = space;
   c->scratch = rekey;
-  c->source_meta = source_meta;
+  c->source_part = source_part;
+  c->source_context = source_context;
   c->target_meta = target_meta;
   c->collection = collection;
   c->pouch = pouch;
@@ -774,20 +784,19 @@ int ps_collection_transform_open(ps_root *root, lc_pouch *pouch,
                                  lc_u64 target_bytes,
                                  ps_collection_transform **out, lc_error *e) {
   return transform_open(root, pouch, target, work, id, target_bytes, 0, NULL,
-                        NULL, out, e);
+                        NULL, NULL, out, e);
 }
 
-int ps_collection_transform_rekey(ps_root *root, lc_pouch *pouch,
-                                  lc_pouch_crypto *target,
-                                  ps_collection_conversion *work,
-                                  const char *id, lc_u64 target_bytes,
-                                  ps_space *source_meta, ps_space *target_meta,
-                                  ps_collection_transform **out, lc_error *e) {
+int ps_collection_transform_rekey(
+    ps_root *root, lc_pouch *pouch, lc_pouch_crypto *target,
+    ps_collection_conversion *work, const char *id, lc_u64 target_bytes,
+    ps_collection_source_part_fn source_part, const void *source_context,
+    ps_space *target_meta, ps_collection_transform **out, lc_error *e) {
   if (!pouch || !pouch->single_writer)
     return failure(e, LC_ERR_INVALID,
                    "collection backup rekey requires an exclusive workspace");
   return transform_open(root, pouch, target, work, id, target_bytes, 1,
-                        source_meta, target_meta, out, e);
+                        source_part, source_context, target_meta, out, e);
 }
 int ps_collection_transform_step(ps_collection_transform *c, size_t limit,
                                  int *finished,

@@ -22,7 +22,7 @@ int ps_collection_import_workspace(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,
                                    ps_collection_import_parts_fn, void *,
-                                   ps_space *, lc_error *);
+                                   lc_error *);
 int ps_collection_import_candidate(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,

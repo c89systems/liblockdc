@@ -681,6 +681,14 @@ static int staging_sibling(const migration_path *paths, const char *prefix,
                         "cannot allocate pouch staging path", paths->root);
 }
 
+static int staging_lock_access(const char *path, lc_error *error) {
+  return failure(error, LC_ERR_TRANSPORT, "pouch_staging_lock_access",
+                 "stop all Pouch clients, then set the existing staging "
+                 "lock's owner to the service account and its mode to 0600 "
+                 "without replacing the file",
+                 path);
+}
+
 /* Keep the regular lock inode at its pathname after close. A waiter can still
  * hold it while another opener starts, and the destination itself may be
  * absent or replaced. The byte-range lock is visible to other NFS clients. */
@@ -695,14 +703,24 @@ static int lock_destination(const migration_path *paths, int *locked,
   if (rc != LC_OK)
     return rc;
   fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-  if (fd < 0 || fstat(fd, &held) != 0)
+  if (fd < 0) {
+    int reason = errno;
+    if ((reason == EACCES || reason == EPERM) && lstat(path, &held) == 0 &&
+        S_ISREG(held.st_mode) && held.st_nlink == 1 && held.st_size == 0)
+      rc = staging_lock_access(path, error);
+    else
+      rc = failure(error, LC_ERR_TRANSPORT, NULL,
+                   "cannot open pouch staging lock", strerror(reason));
+  } else if (fstat(fd, &held) != 0)
     rc = failure(error, LC_ERR_TRANSPORT, NULL,
                  "cannot open pouch staging lock", strerror(errno));
-  else if (!S_ISREG(held.st_mode) || held.st_uid != geteuid() ||
-           (held.st_mode & 0077) || held.st_nlink != 1 || held.st_size != 0)
+  else if (!S_ISREG(held.st_mode) || (held.st_mode & 0077) ||
+           held.st_nlink != 1 || held.st_size != 0)
     rc = failure(error, LC_ERR_INVALID, "pouch_staging_lock_layout",
                  "pouch staging lock must be a private empty regular file",
                  path);
+  else if (held.st_uid != geteuid() || (held.st_mode & 0600) != 0600)
+    rc = staging_lock_access(path, error);
   if (rc == LC_OK) {
     request.l_type = F_WRLCK;
     request.l_whence = SEEK_SET;
@@ -1314,6 +1332,7 @@ int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
   options.grow_on_write = 1;
   options.seal_metadata = 1;
   options.defer_workers = 1;
+  options.disable_migration = disable_migration;
   rc = ps_pouch_validate_open_options(logical, error);
   if (rc == LC_OK)
     rc = paths_open(&paths, allocator, path, error);
@@ -1370,17 +1389,11 @@ int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
   }
   if (rc == LC_OK && lc_pouch_crypto_enabled((*out)->crypto) &&
       !ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(*out)))) {
-    if (disable_migration)
-      rc = failure(error, LC_ERR_UNSUPPORTED, "pouch_migration_disabled",
-                   "encrypted Pouch metadata requires migration to open",
-                   paths.root);
-    else {
-      lc_pouch_close(*out);
-      *out = NULL;
-      rc = ps_pouch_metadata_upgrade(paths.root, allocator, &options, error);
-      if (rc == LC_OK)
-        rc = existing_root(paths.root, allocator, &options, out, error);
-    }
+    lc_pouch_close(*out);
+    *out = NULL;
+    rc = ps_pouch_metadata_upgrade(paths.root, allocator, &options, error);
+    if (rc == LC_OK)
+      rc = existing_root(paths.root, allocator, &options, out, error);
   } else if (rc == LC_OK && !create && !directory &&
              options.logical.compression &&
              strcmp(options.logical.compression, (*out)->compression)) {

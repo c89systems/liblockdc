@@ -124,7 +124,7 @@ static int import_parts(lc_pouch *source, lc_pouch *target, ps_namespace *ns,
                                       &scratch, &work_ns, e);
   if (rc == LC_OK)
     rc = ps_collection_import_workspace(scratch, work_ns, name, id, parts->head,
-                                        visit_parts, parts, NULL, e);
+                                        visit_parts, parts, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(scratch, work_ns, name, target->crypto,
                                       NULL, space, &sealed, e);

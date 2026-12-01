@@ -283,6 +283,12 @@ int ps_root_open(const char *path, int create, const ps_root_options *options,
   if (rc == LC_OK)
     rc = create ? ps_root_config_write(root, root->crypto, error)
                 : config_read(root, error);
+  if (rc == LC_OK && !create && options->disable_migration &&
+      lc_pouch_crypto_enabled(root->crypto) &&
+      !ps_space_metadata_sealed(root->space))
+    rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0,
+                      "encrypted Pouch metadata requires migration to open",
+                      path, "pouch_migration_disabled", "pouch");
   if (rc == LC_OK)
     rc = reserve_base(root, !create, error);
   if (rc == LC_OK && !create && shared)

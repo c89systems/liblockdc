@@ -89,6 +89,9 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_upgrade_compacted
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --upgrade-compacted)
+    add_test(NAME pouch_space_metadata_upgrade_pinned
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --upgrade-pinned)
     add_test(NAME pouch_space_metadata_codec
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
     add_test(NAME pouch_space_metadata_checkpoint
@@ -110,6 +113,7 @@ if(LOCKDC_BUILD_TESTS)
     set_tests_properties(pouch_space_metadata_crypto pouch_space_metadata_codec
       pouch_space_metadata_private_format
       pouch_space_metadata_upgrade_format pouch_space_metadata_upgrade_compacted
+      pouch_space_metadata_upgrade_pinned
       pouch_space_metadata_workspace
       pouch_space_metadata_checkpoint pouch_space_metadata_checkpoint_shared PROPERTIES
       TIMEOUT 30 LABELS "unit;local;pouch-space")
@@ -224,6 +228,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_metadata_crypto_test 60 --upgrade-format)
     pouch_space_darwin_case(pouch_space_metadata_upgrade_compacted
       pouch_space_metadata_crypto_test 60 --upgrade-compacted)
+    pouch_space_darwin_case(pouch_space_metadata_upgrade_pinned
+      pouch_space_metadata_crypto_test 60 --upgrade-pinned)
     pouch_space_darwin_case(pouch_space_metadata_workspace
       pouch_space_metadata_crypto_test 60 --workspace)
     foreach(mode lifecycle root-lifetime large-offsets threads faults processes)
@@ -1123,7 +1129,7 @@ if(LOCKDC_BUILD_TESTS)
   lc_configure_c_test_target(pouch_space_migration_restart_test)
   add_test(NAME pouch_space_migration_restart
     COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR})
-  foreach(mode IN ITEMS encrypted-exchange metadata-access)
+  foreach(mode IN ITEMS encrypted-exchange metadata-access metadata-optout)
     add_test(NAME pouch_space_migration_${mode}
       COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR} ${mode})
     set_tests_properties(pouch_space_migration_${mode} PROPERTIES

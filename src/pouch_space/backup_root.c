@@ -179,12 +179,14 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
                                       out->pouch->crypto, out->key, &io,
                                       &workspace, &ns, e);
   if (rc == LC_OK)
-    rc = ps_collection_import_workspace(
-        workspace, ns, source->name, source->id, &source->head,
-        ps_backup_collection_parts, source, source_space, e);
+    rc = ps_collection_import_workspace(workspace, ns, source->name, source->id,
+                                        &source->head,
+                                        ps_backup_collection_parts, source, e);
   if (rc == LC_OK)
-    rc = ps_backup_collection_rebuild(workspace, ns, source->name, out->key,
-                                      source_space, NULL, &converted, e);
+    rc = ps_backup_collection_rebuild(
+        workspace, ns, source->name, out->key,
+        ps_space_metadata_sealed(source_space) ? source : NULL, NULL,
+        &converted, e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = lc_collection_head_encode(&converted->head, head, e);
@@ -440,7 +442,7 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   part.archive = archive;
   if (rc == LC_OK)
     rc = ps_collection_import_workspace(workspace, work_ns, name, id, &head,
-                                        restore_parts, &part, NULL, e);
+                                        restore_parts, &part, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(
         workspace, work_ns, name, pouch->crypto, NULL,
@@ -610,11 +612,12 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
     if (rc == LC_OK)
       rc = ps_collection_import_workspace(
           workspace, ns, source->name, source->id, &head,
-          ps_backup_collection_parts, source, source_space, e);
+          ps_backup_collection_parts, source, e);
     if (rc == LC_OK)
-      rc = ps_backup_collection_rebuild(workspace, ns, source->name,
-                                        seed->target->crypto, source_space,
-                                        target_space, &converted, e);
+      rc = ps_backup_collection_rebuild(
+          workspace, ns, source->name, seed->target->crypto,
+          ps_space_metadata_sealed(source_space) ? source : NULL, target_space,
+          &converted, e);
     if (rc == LC_OK) {
       parts = converted;
       head = converted->head;
@@ -639,12 +642,13 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
                                      ps_backup_namespace_name(ns), 1,
                                      &seed->target_ns, e);
   seed->ns = ns;
+  /* History markers must be visible before append can reclaim old sources. */
+  if (rc == LC_OK)
+    rc = ps_backup_namespace_markers(ns, seed_marker, seed, e);
   if (rc == LC_OK)
     rc = ps_backup_namespace_history(ns, seed_record, seed, e);
   if (rc == LC_OK)
     rc = ps_backup_namespace_records(seed->source, ns, seed_record, seed, e);
-  if (rc == LC_OK)
-    rc = ps_backup_namespace_markers(ns, seed_marker, seed, e);
   if (rc == LC_OK && work->present)
     rc = ps_namespace_retention_hint_ensure(seed->target_ns, e);
   if (rc == LC_OK && work->phase != LC_POUCH_RETENTION_IDLE)

@@ -210,9 +210,22 @@ int ps_backup_collection_workspace_close(const char *path, lc_pouch *pouch,
   return rc;
 }
 
+static int source_part(const void *arg, lc_u64 id, lc_pouch_record_io *out,
+                       lc_error *e) {
+  const ps_backup_collection *source = arg;
+  size_t i;
+  for (i = 0; i < source->count; ++i)
+    if (source->parts[i].id == id) {
+      *out = ps_collection_segment_io(source->parts[i].view);
+      return LC_OK;
+    }
+  return failure(e, LC_ERR_PROTOCOL,
+                 "backup source collection part is missing");
+}
+
 int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
                                  const char *name, lc_pouch_crypto *target,
-                                 ps_space *source_metadata,
+                                 const ps_backup_collection *sealed_source,
                                  ps_space *target_metadata,
                                  ps_backup_collection **out, lc_error *e) {
   ps_collection_conversion *work = NULL;
@@ -246,7 +259,8 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
                                        &work, e);
   if (rc == LC_OK)
     rc = ps_collection_transform_rekey(ns->root, pouch, target, work, id, 65536,
-                                       source_metadata, target_metadata,
+                                       sealed_source ? source_part : NULL,
+                                       sealed_source, target_metadata,
                                        &transform, e);
   while (rc == LC_OK && !done)
     rc = ps_collection_transform_step(transform, 256, &done, &result, e);

@@ -36,7 +36,8 @@ int ps_backup_collection_workspace_close(const char *, lc_pouch *,
                                          ps_namespace *, ps_io *, int,
                                          lc_error *);
 int ps_backup_collection_rebuild(lc_pouch *, ps_namespace *, const char *,
-                                 lc_pouch_crypto *, ps_space *source_metadata,
+                                 lc_pouch_crypto *,
+                                 const ps_backup_collection *sealed_source,
                                  ps_space *target_metadata,
                                  ps_backup_collection **, lc_error *);
 

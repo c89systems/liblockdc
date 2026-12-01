@@ -75,6 +75,11 @@ the new SDK. The upgrade requires exclusive access, enough free space for a
 second store alongside the original, and a filesystem that supports atomic
 file replacement. Use the same endpoint and key after the upgrade.
 
+After a service-account change, `pouch_staging_lock_access` identifies the
+persistent staging lock by path. With all Pouch clients stopped, have an
+administrator set the existing lock's owner to the new account and its mode
+to `0600` in place. The inode coordinates processes using that destination.
+
 The rewrite preserves canonical state, history pinned by registered consumers,
 and collection positions and receipts. It copies the file owner, group,
 permissions, and access ACL before replacing the file. If it cannot preserve

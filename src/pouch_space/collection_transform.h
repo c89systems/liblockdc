@@ -22,10 +22,13 @@ int ps_collection_transform_open(ps_root *, lc_pouch *, lc_pouch_crypto *,
                                  ps_collection_transform **, lc_error *);
 /* Only for an unpublished scratch root that will be discarded. The selected
  * collection uses the target key while the scratch root config keeps its
- * original key. It cannot be reopened after the change. */
+ * original key. A sealed source supplies pinned canonical segment reads. */
+typedef int (*ps_collection_source_part_fn)(const void *, lc_u64,
+                                            lc_pouch_record_io *, lc_error *);
 int ps_collection_transform_rekey(ps_root *, lc_pouch *, lc_pouch_crypto *,
                                   ps_collection_conversion *, const char *,
-                                  lc_u64 target_bytes, ps_space *source_meta,
+                                  lc_u64 target_bytes,
+                                  ps_collection_source_part_fn, const void *,
                                   ps_space *target_meta,
                                   ps_collection_transform **, lc_error *);
 /* Visit at most limit plan tokens. Unit I/O is truly streaming. Checkpoint

@@ -152,15 +152,15 @@ enum {
   LC_POUCH_METADATA_ENVELOPE_BYTES
 };
 
-static int lc_cu_meta_protect(const lc_pouch_record_protection *protection,
-                              int write, const unsigned char prefix[32],
-                              unsigned char meta[LC_COLLECTION_UNIT_META],
-                              lc_error *e) {
+int lc_collection_unit_transform_meta(
+    const lc_pouch_record_protection *protection, int write, uint64_t offset,
+    const unsigned char *prefix, unsigned char *meta, lc_error *e) {
   struct iovec part;
   part.iov_base = meta;
   part.iov_len = LC_CU_SEALED_BYTES;
-  return protection->transform(protection->context, write, prefix, 32U, &part,
-                               1U, meta + LC_CU_SEALED_BYTES, e);
+  return lc_pouch_record_metadata_transform(protection, write, offset, prefix,
+                                            &part, 1U,
+                                            meta + LC_CU_SEALED_BYTES, e);
 }
 
 int lc_collection_unit_write_meta(lc_pouch_record_io output, lc_u64 offset,
@@ -205,7 +205,9 @@ int lc_collection_unit_write_meta(lc_pouch_record_io output, lc_u64 offset,
   part.iov_len = sizeof(meta);
   if (offset > (lc_u64)LC_I64_MAX - sizeof(prefix))
     return lc_cu_corrupt(error);
-  rc = sealed ? lc_cu_meta_protect(&protection, 1, prefix, meta, error) : LC_OK;
+  rc = sealed ? lc_collection_unit_transform_meta(&protection, 1, offset,
+                                                  prefix, meta, error)
+              : LC_OK;
   if (rc == LC_OK)
     rc = lc_pouch_record_io_patch(output, offset + sizeof(prefix), &part, 1,
                                   error);
@@ -218,7 +220,7 @@ int lc_collection_unit_write_meta(lc_pouch_record_io output, lc_u64 offset,
 }
 
 static int lc_cu_decode(lc_pouch_record_io io, unsigned char *encoded,
-                        lc_u64 stored, lc_collection_unit *out,
+                        lc_u64 offset, lc_u64 stored, lc_collection_unit *out,
                         lc_error *error) {
   static const unsigned char empty[LC_COLLECTION_UNIT_META] = {0};
   unsigned char *meta = encoded + 32U;
@@ -236,7 +238,8 @@ static int lc_cu_decode(lc_pouch_record_io io, unsigned char *encoded,
   sealed = lc_pouch_record_io_protection(io, &protection);
   limit = sealed ? LC_CU_SEALED_BYTES : LC_COLLECTION_UNIT_META - 8U;
   if (sealed) {
-    rc = lc_cu_meta_protect(&protection, 0, encoded, meta, error);
+    rc = lc_collection_unit_transform_meta(&protection, 0, offset, encoded,
+                                           meta, error);
     if (rc != LC_OK)
       return rc;
   } else if (lc_cu_get(meta + limit) != (lc_u64)crc32(0L, meta, (uInt)limit))
@@ -273,7 +276,8 @@ int lc_collection_unit_read(lc_pouch_record_io input, lc_u64 offset,
   part.iov_base = encoded;
   part.iov_len = sizeof(encoded);
   rc = lc_pouch_record_io_read(input, offset, &part, 1, error);
-  return rc == LC_OK ? lc_cu_decode(input, encoded, stored, out, error) : rc;
+  return rc == LC_OK ? lc_cu_decode(input, encoded, offset, stored, out, error)
+                     : rc;
 }
 
 /* Scatter the metadata and the consumer's first bounded input chunk in one
@@ -295,7 +299,8 @@ int lc_collection_unit_read_prefix(lc_pouch_record_io input, lc_u64 offset,
   parts[1].iov_base = prefix;
   parts[1].iov_len = length;
   rc = lc_pouch_record_io_read(input, offset, parts, 2, error);
-  return rc == LC_OK ? lc_cu_decode(input, encoded, stored, out, error) : rc;
+  return rc == LC_OK ? lc_cu_decode(input, encoded, offset, stored, out, error)
+                     : rc;
 }
 
 int lc_collection_unit_context(const char *base, lc_u64 ordinal, char out[256],

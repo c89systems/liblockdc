@@ -83,7 +83,9 @@ separately under metadata keys derived from the store key and root identity.
 Canonical streams in a sealed store require a sealed key and metadata prefix
 wherever a record carries logical metadata. The tag binds the prefix to its
 stream owner, stream ID, incarnation, and logical byte offset. Relocating a
-record to a different stream or logical offset reseals its prefix.
+record to a different stream or logical offset reseals its prefix. Collection
+chunk metadata uses the same binding with a fixed-size envelope in the chunk
+prefix.
 Physical routing fields remain available to the allocator, and bodies retain
 their existing streaming codec. Collection backup and restore protect the
 private collection workspace with a memory-only key scope when either

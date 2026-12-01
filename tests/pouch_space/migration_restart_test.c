@@ -6,6 +6,7 @@
 #include "migration.h"
 #include "pouch_internal.h"
 #include "root.h"
+#include "root_internal.h"
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -105,6 +106,16 @@ static void verify_staging_lock(const char *directory, const char *root,
   lc_pouch_close(pouch);
   REQUIRE(chmod(path, original.st_mode & 0777) == 0);
   require_same_entry(path, &original);
+
+  REQUIRE(chmod(path, 0000) == 0 && lstat(path, &changed) == 0);
+  REQUIRE(ps_backup_stage_open(root, NULL, &stage, e) == LC_ERR_TRANSPORT &&
+          !stage && e->server_code &&
+          !strcmp(e->server_code, "pouch_staging_lock_access") && e->detail &&
+          !strcmp(e->detail, path));
+  lc_error_cleanup(e);
+  require_same_entry(path, &changed);
+  REQUIRE(chmod(path, original.st_mode & 0777) == 0);
+  require_same_entry(path, &original);
 }
 
 static void creation_link_recovery(const char *base, lc_error *e) {
@@ -157,6 +168,74 @@ static void require_refusal(const char *root, const lc_pouch_open_options *opts,
   REQUIRE(!reason ||
           (error->server_code && !strcmp(error->server_code, reason)));
   lc_error_cleanup(error);
+}
+
+static int stop_conversion(void *arg, const char *phase, lc_error *e) {
+  (void)arg;
+  (void)e;
+  if (!strcmp(phase, "setup"))
+    _exit(88);
+  return LC_OK;
+}
+
+static int reject_conversion(void *arg, const char *phase, lc_error *e) {
+  (void)phase;
+  ++*(int *)arg;
+  return lc_error_set(e, LC_ERR_PROTOCOL, 0, "unexpected conversion", NULL,
+                      NULL, "pouch");
+}
+
+static void metadata_optout(const char *base, lc_error *e) {
+  char prefix[1024], pattern[1100], directory[1100], root[1200];
+  ps_pouch_state_options old = {0};
+  lc_pouch *pouch = NULL;
+  struct stat before;
+  char *secret = NULL;
+  pid_t child;
+  int status, attempts = 0;
+  REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-optout-", base) <
+          (int)sizeof(prefix));
+  REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+          (int)sizeof(pattern));
+  REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+  REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+          (int)sizeof(root));
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  old.logical.crypto_key = secret;
+  old.logical.compression = "none";
+  old.logical.durable_sync = 1;
+  old.grow_on_write = old.defer_workers = 1;
+  ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+  replace(pouch, "before codec conversion", e);
+  lc_pouch_close(pouch);
+  pouch = NULL;
+  child = fork();
+  REQUIRE(child >= 0);
+  if (!child) {
+    old.logical.compression = "zlib";
+    ps_root_conversion_test_hook = stop_conversion;
+    ok(ps_pouch_state_open(root, 0, NULL, &old, &pouch, e), e);
+    _exit(89);
+  }
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 88);
+  REQUIRE(lstat(root, &before) == 0);
+  old.logical.compression = NULL;
+  ps_root_conversion_test_context = &attempts;
+  ps_root_conversion_test_hook = reject_conversion;
+  REQUIRE(ps_pouch_open_managed(root, NULL, &old.logical, 1, &pouch, e) ==
+              LC_ERR_UNSUPPORTED &&
+          !pouch && e->server_code &&
+          !strcmp(e->server_code, "pouch_migration_disabled") && !attempts);
+  ps_root_conversion_test_hook = NULL;
+  ps_root_conversion_test_context = NULL;
+  lc_error_cleanup(e);
+  require_same_entry(root, &before);
+  ok(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e), e);
+  read_value(pouch, "before codec conversion", e);
+  lc_pouch_close(pouch);
+  lc_pouch_crypto_key_string_free(secret);
+  lc_test_tmp_cleanup_path(directory, prefix);
 }
 
 static void metadata_restart(const char *base, lc_error *e) {
@@ -418,6 +497,8 @@ int main(int argc, char **argv) {
   if (argc == 3) {
     if (!strcmp(argv[2], "encrypted-exchange"))
       encrypted_exchange(argv[1], &error);
+    else if (!strcmp(argv[2], "metadata-optout"))
+      metadata_optout(argv[1], &error);
     else {
       REQUIRE(!strcmp(argv[2], "metadata-access"));
       metadata_restart(argv[1], &error);

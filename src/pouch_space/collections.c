@@ -7,6 +7,7 @@
 #include "lc_collection_catalog_record.h"
 #include "lc_collection_internal.h"
 #include "lc_collection_query.h"
+#include "lc_collection_unit.h"
 #include "namespace_work.h"
 #include "pouch_internal.h"
 #include "query_index.h"
@@ -1478,7 +1479,6 @@ typedef struct collection_import {
   ps_collection_owner *owner;
   const lc_collection_disk_head *head;
   unsigned char *buffer;
-  ps_space *metadata;
   int workspace;
 } collection_import;
 
@@ -1507,8 +1507,8 @@ static int copy_sealed_part(lc_pouch_record_io input, lc_pouch_record_io output,
   unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
   struct iovec parts[2];
   lc_pouch_record_header header;
-  uint64_t offset = 0, bytes, payload;
-  int rc = LC_OK;
+  uint64_t offset = 0, bytes, payload, extra;
+  int chunk, rc = LC_OK;
   parts[0].iov_base = encoded;
   parts[0].iov_len = sizeof(encoded);
   parts[1].iov_base = buffer;
@@ -1522,30 +1522,37 @@ static int copy_sealed_part(lc_pouch_record_io input, lc_pouch_record_io output,
     if (rc != LC_OK)
       break;
     bytes = (uint64_t)header.key_len + header.meta_len;
-    if (header.flags == LC_POUCH_RECORD_FLAG_SEALED_META && bytes &&
-        bytes <= PS_CHUNK - LC_POUCH_METADATA_ENVELOPE_BYTES) {
-      parts[1].iov_len = (size_t)bytes + LC_POUCH_METADATA_ENVELOPE_BYTES;
+    chunk = header.type == LC_POUCH_COLLECTION_CHUNK && !header.flags &&
+            !header.key_len && header.meta_len == LC_COLLECTION_UNIT_META;
+    if (chunk || (header.flags == LC_POUCH_RECORD_FLAG_SEALED_META && bytes &&
+                  bytes <= PS_CHUNK - LC_POUCH_METADATA_ENVELOPE_BYTES)) {
+      extra = chunk ? 0 : LC_POUCH_METADATA_ENVELOPE_BYTES;
+      parts[1].iov_len = (size_t)(bytes + extra);
       if (parts[1].iov_len > end - offset - sizeof(encoded))
         return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
                        "protected collection prefix exceeds its part");
       rc = lc_pouch_record_io_read(input, offset + sizeof(encoded), parts + 1,
                                    1, e);
       parts[1].iov_len = (size_t)bytes;
-      if (rc == LC_OK)
+      if (rc == LC_OK && chunk)
+        rc = lc_collection_unit_transform_meta(source, 0, offset, encoded,
+                                               buffer, e);
+      else if (rc == LC_OK)
         rc = lc_pouch_record_metadata_transform(
             source, 0, offset, encoded, parts + 1, 1, buffer + bytes, e);
-      if (rc == LC_OK)
+      if (rc == LC_OK && chunk)
+        rc = lc_collection_unit_transform_meta(target, 1, offset, encoded,
+                                               buffer, e);
+      else if (rc == LC_OK)
         rc = lc_pouch_record_metadata_transform(
             target, 1, offset, encoded, parts + 1, 1, buffer + bytes, e);
-      parts[1].iov_len += LC_POUCH_METADATA_ENVELOPE_BYTES;
+      parts[1].iov_len += extra;
       if (rc == LC_OK)
         rc = lc_pouch_record_io_append(output, parts, 2, e);
       offset += sizeof(encoded) + parts[1].iov_len;
       payload = header.payload_len;
     } else if (!header.flags && !header.key_len &&
-               (header.type == LC_POUCH_COLLECTION_CHUNK ||
-                header.type == LC_POUCH_COLLECTION_NODE ||
-                header.type == LC_POUCH_COLLECTION_REGION) &&
+               header.type == LC_POUCH_COLLECTION_NODE &&
                header.meta_len <= end - offset - sizeof(encoded)) {
       rc = lc_pouch_record_io_append(output, parts, 1, e);
       offset += sizeof(encoded);
@@ -1578,12 +1585,14 @@ static int import_part(void *context, lc_u64 id, lc_pouch_record_io input,
   if (rc == LC_OK)
     rc = open_segment(work->owner, id, 1, 0, &part, e);
   if (rc == LC_OK) {
-    if (work->workspace)
-      ps_collection_segment_metadata_scope(part.segment, work->metadata);
     output = ps_collection_segment_io(part.segment);
     from_sealed = lc_pouch_record_io_protection(input, &source);
     to_sealed = lc_pouch_record_io_protection(output, &target);
-    if (from_sealed != to_sealed)
+    /* A scratch import preserves regions byte for byte. The rekey reader
+     * reads sealed records through the original, pinned segment capability. */
+    if (work->workspace)
+      rc = copy_part_bytes(input, output, work->buffer, 0, end, e);
+    else if (from_sealed != to_sealed)
       rc = failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
                    "collection import needs matching prefix formats");
     else if (from_sealed)
@@ -1604,8 +1613,7 @@ static int import_candidate(lc_pouch *target, ps_namespace *ns,
                             const char *name, const char *id,
                             const lc_collection_disk_head *head,
                             ps_collection_import_parts_fn parts, void *context,
-                            int replace, int verify, ps_space *metadata,
-                            lc_error *e) {
+                            int replace, int verify, lc_error *e) {
   ps_collection_owner *owner;
   collection_import work;
   ps_owned_status status;
@@ -1619,7 +1627,6 @@ static int import_candidate(lc_pouch *target, ps_namespace *ns,
     return e->code;
   work.owner = owner;
   work.head = head;
-  work.metadata = metadata;
   work.workspace = !verify;
   work.buffer = lc_alloc_with_allocator(&target->allocator, PS_CHUNK);
   rc = work.buffer ? LC_OK
@@ -1669,16 +1676,14 @@ int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
                                    ps_collection_import_parts_fn parts,
                                    void *context, int replace, lc_error *e) {
   return import_candidate(target, ns, name, id, head, parts, context, replace,
-                          1, NULL, e);
+                          1, e);
 }
 int ps_collection_import_workspace(lc_pouch *target, ps_namespace *ns,
                                    const char *name, const char *id,
                                    const lc_collection_disk_head *head,
                                    ps_collection_import_parts_fn parts,
-                                   void *context, ps_space *metadata,
-                                   lc_error *e) {
-  return import_candidate(target, ns, name, id, head, parts, context, 0, 0,
-                          metadata, e);
+                                   void *context, lc_error *e) {
+  return import_candidate(target, ns, name, id, head, parts, context, 0, 0, e);
 }
 
 int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,

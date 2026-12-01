@@ -259,6 +259,86 @@ static void verify_workspace(const char *path, const char *key_string,
   lc_pouch_crypto_close(crypto);
 }
 
+enum { UNIT_OFFSET = 37 };
+
+typedef struct unit_binding_fixture {
+  unsigned char bytes[UNIT_OFFSET + LC_COLLECTION_UNIT_HEADER + 1];
+  unsigned int sealed, opened;
+} unit_binding_fixture;
+
+static int unit_fixture_read(void *arg, uint64_t offset,
+                             const struct iovec *parts, int count,
+                             lc_error *e) {
+  unit_binding_fixture *fixture = arg;
+  int i;
+  (void)e;
+  for (i = 0; i < count; ++i) {
+    memcpy(parts[i].iov_base, fixture->bytes + offset, parts[i].iov_len);
+    offset += parts[i].iov_len;
+  }
+  return LC_OK;
+}
+
+static int unit_fixture_patch(void *arg, uint64_t offset,
+                              const struct iovec *parts, int count,
+                              lc_error *e) {
+  unit_binding_fixture *fixture = arg;
+  (void)e;
+  require(count == 1, "Expected one chunk metadata patch");
+  memcpy(fixture->bytes + offset, parts[0].iov_base, parts[0].iov_len);
+  return LC_OK;
+}
+
+static int unit_fixture_transform(void *arg, int write,
+                                  const unsigned char *aad, size_t length,
+                                  const struct iovec *parts, size_t count,
+                                  unsigned char *envelope, lc_error *e) {
+  unit_binding_fixture *fixture = arg;
+  const unsigned char *identity = aad + LC_POUCH_RECORD_HEADER_BYTES;
+  (void)parts;
+  (void)count;
+  (void)envelope;
+  (void)e;
+  require(length == LC_POUCH_RECORD_HEADER_BYTES + 32 &&
+              ps_wire_get64(identity) == 11 &&
+              ps_wire_get64(identity + 8) == 23 &&
+              ps_wire_get64(identity + 16) == 47 &&
+              ps_wire_get64(identity + 24) == UNIT_OFFSET,
+          "Chunk protection did not receive its canonical stream location");
+  if (write)
+    ++fixture->sealed;
+  else
+    ++fixture->opened;
+  return LC_OK;
+}
+
+static void unit_fixture_protect(void *arg, lc_pouch_record_protection *out) {
+  out->context = arg;
+  out->transform = unit_fixture_transform;
+  out->owner = 11;
+  out->stream = 23;
+  out->incarnation = 47;
+}
+
+static void verify_unit_binding(void) {
+  static const lc_pouch_record_io_ops ops = {
+      unit_fixture_read,   NULL, unit_fixture_patch, NULL, NULL,
+      unit_fixture_protect};
+  unit_binding_fixture fixture = {0};
+  lc_pouch_record_io io = {&ops, &fixture};
+  lc_collection_unit original = {.plain = 1, .stored = 1}, read;
+  unsigned char prefix;
+  lc_error e = {0};
+  check(lc_collection_unit_write_meta(io, UNIT_OFFSET, &original, &e), &e);
+  check(lc_collection_unit_read(io, UNIT_OFFSET, 1, &read, &e), &e);
+  check(
+      lc_collection_unit_read_prefix(io, UNIT_OFFSET, 1, &read, &prefix, 1, &e),
+      &e);
+  require(fixture.sealed == 1 && fixture.opened == 2,
+          "Every chunk I/O path must use location-bound metadata");
+  lc_error_cleanup(&e);
+}
+
 static void verify_codec(void) {
   unsigned char identity[16] = {1}, other[16] = {2};
   unsigned char envelope[PS_METADATA_ENVELOPE_BYTES];
@@ -476,7 +556,7 @@ static void verify_compression_conversion(const char *endpoint,
   ps_metadata_codec *held[METADATA_CODEC_SLOTS];
   ps_space *space;
   size_t i;
-  write_or_verify(client, 1, 0, e);
+  write_or_verify(client, 1, 1, e);
   client->close(client);
   lc_client_config_init(&config);
   config.endpoints = &endpoint;
@@ -494,7 +574,7 @@ static void verify_compression_conversion(const char *endpoint,
   for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
     check(ps_internal_metadata_borrow(space, &held[i], e), e);
   large_metadata(client, 1, e);
-  write_or_verify(client, 0, 0, e);
+  write_or_verify(client, 0, 1, e);
   for (i = 0; i < METADATA_CODEC_SLOTS; ++i)
     ps_internal_metadata_return(space, held[i]);
   lc_client_handle_release(runtime);
@@ -949,6 +1029,115 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   client->close(client);
 }
 
+enum { HISTORY_VERSIONS = 24, HISTORY_BODY_BYTES = 768 * 1024 };
+
+typedef struct pinned_fixture {
+  lc_pouch *pouch;
+  ps_namespace *history;
+  uint32_t seen;
+} pinned_fixture;
+
+typedef struct pinned_body {
+  unsigned char expected;
+  size_t bytes;
+} pinned_body;
+
+static int check_pinned_body(lc_sink *sink, const void *input, size_t count,
+                             lc_error *e) {
+  pinned_body *body = sink->impl;
+  const unsigned char *bytes = input;
+  size_t i;
+  (void)e;
+  for (i = 0; i < count; ++i)
+    require(bytes[i] == body->expected, "Upgrade changed a pending body");
+  body->bytes += count;
+  return 1;
+}
+
+static int count_pinned_versions(void *arg, uint64_t id,
+                                 const lc_pouch_state_entry *entry,
+                                 lc_error *e) {
+  pinned_fixture *fixture = arg;
+  ps_namespace_window *window = NULL;
+  pinned_body body = {0};
+  lc_sink sink = {.write = check_pinned_body, .impl = &body};
+  unsigned int kind;
+  uint64_t source;
+  (void)id;
+  if (entry->found && entry->key && !strcmp(entry->key, key)) {
+    require(entry->index_seq && entry->index_seq <= HISTORY_VERSIONS &&
+                entry->bytes == HISTORY_BODY_BYTES &&
+                entry->payload_span.present,
+            "Upgrade changed a pending history version");
+    require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
+                                           &kind, &source),
+            "Invalid pinned body source");
+    check(ps_namespace_read_open(fixture->history, kind, source,
+                                 entry->payload_span.payload_offset,
+                                 entry->cipher_bytes, &window, e),
+          e);
+    body.expected = (unsigned char)entry->index_seq;
+    check(lc_pouch_state_record_backup_body(
+              &fixture->pouch->allocator, fixture->pouch->crypto, "pinned",
+              ps_namespace_read_input(window), entry, &sink, e),
+          e);
+    require(body.bytes == HISTORY_BODY_BYTES,
+            "Upgrade truncated a pending body");
+    ps_namespace_read_close(window);
+    fixture->seen |= UINT32_C(1) << (entry->index_seq - 1);
+  }
+  return LC_OK;
+}
+
+static void require_pinned_versions(lc_pouch *pouch, lc_error *e) {
+  pinned_fixture fixture = {.pouch = pouch};
+  ps_namespace_view *view = NULL;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), "pinned", 0,
+                                  &fixture.history, e),
+        e);
+  check(ps_namespace_history_view_open(fixture.history, 0, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, count_pinned_versions, &fixture, e),
+        e);
+  require(fixture.seen == (UINT32_C(1) << HISTORY_VERSIONS) - 1,
+          "Pinned history must retain every pending version");
+  ps_namespace_view_close(view);
+  ps_namespace_release(fixture.history);
+}
+
+static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
+                                 lc_error *e) {
+  lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
+  lc_history_consumer *consumer = history_consumer(client, "pinned", 0, e);
+  lc_history_consumer_position position;
+  lc_client_handle *runtime = NULL;
+  unsigned char *body = malloc(HISTORY_BODY_BYTES);
+  unsigned int version;
+  require(body != NULL, "Cannot allocate pinned history fixture");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  for (version = 1; version <= HISTORY_VERSIONS; ++version) {
+    memset(body, (int)version, HISTORY_BODY_BYTES);
+    write_history_value(runtime->pouch, "pinned", body, HISTORY_BODY_BYTES, e);
+  }
+  free(body);
+  require_pinned_versions(runtime->pouch, e);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  consumer = history_consumer(client, "pinned",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == 0 &&
+              position.current_index_seq == HISTORY_VERSIONS,
+          "Upgrade changed the pinned consumer position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  require_pinned_versions(runtime->pouch, e);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+}
+
 int main(int argc, char **argv) {
   static const char *const markers[] = {
       ns, key, owner, collection_name, append_id, body, large_marker};
@@ -963,6 +1152,7 @@ int main(int argc, char **argv) {
   int private_format = !strcmp(mode, "--private-format");
   int upgrade = !strcmp(mode, "--upgrade-format");
   int compacted = !strcmp(mode, "--upgrade-compacted");
+  int pinned = !strcmp(mode, "--upgrade-pinned");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -972,10 +1162,12 @@ int main(int argc, char **argv) {
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
-              workspace || codec || torn || bad_tag || convert || control,
+              pinned || workspace || codec || torn || bad_tag || convert ||
+              control,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
+    verify_unit_binding();
     return 0;
   }
   n = snprintf(prefix, sizeof(prefix), "%s/metadata-crypto-", argv[1]);
@@ -989,11 +1181,13 @@ int main(int argc, char **argv) {
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
-      compacted) {
+      compacted || pinned) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted)
       upgrade_compacted_store(endpoint, store, crypto_key, &e);
+    else if (pinned)
+      upgrade_pinned_store(endpoint, crypto_key, &e);
     else if (torn || bad_tag)
       verify_checkpoint_fault(store, crypto_key, bad_tag, &e);
     else if (convert)
