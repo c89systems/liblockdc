@@ -29,6 +29,8 @@ Retry against the same absent archive path.
 The archive includes the selected state, objects, collection contents and retry
 receipts, queues, outbox state, transaction records, and history still retained
 for registered consumers. It omits rebuildable indexes and allocator capacity.
+If a pending sequence owed to a consumer is unavailable, backup returns
+`pouch_history_unavailable` before publishing an archive.
 The archive envelope has its own format version, lengths, payload checks, and
 an authenticated codec for encrypted files. A private sibling file is synced
 before publication. Collection compaction uses additional private workspace

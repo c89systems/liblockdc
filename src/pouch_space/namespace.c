@@ -38,6 +38,7 @@ typedef struct captured {
   uint64_t id, start, tail;
   char leaf[PS_NS_LEAF_BYTES];
   ps_stream_window *reader;
+  int sparse;
 } captured;
 struct ps_namespace_view {
   ps_namespace *ns;
@@ -51,7 +52,7 @@ struct ps_namespace_view {
   size_t matched_slots;
   lc_pouch_generation acknowledged;
   enum ps_checkpoint_capture_mode capture;
-  int suffix, registered, incremental, history, validate_history;
+  int suffix, registered, incremental, history;
 };
 typedef struct namespace_observation {
   lc_pouch_storage_namespace_info projection;
@@ -1788,10 +1789,6 @@ static int view_open(ps_namespace *ns,
     for (i = 0; i < d->count; ++i)
       if (history_segment(d->items[i], d->active, history_start))
         ++count;
-    /* A whole segment may already have been reclaimed before a consumer
-     * registered. An intact window on each remaining stream cannot prove
-     * that the missing segment contained only acknowledged records. */
-    view->validate_history = !history_start && count < d->active;
   } else if (expected) {
     if (rc == LC_OK && !same_projection(expected, &view->projection))
       rc = failure(e, LC_ERR_PENDING, "namespace replay boundary changed");
@@ -1857,8 +1854,7 @@ static int view_open(ps_namespace *ns,
       else if (history && !history_start) {
         rc = ps_stream_history_window_open(s->stream, c->tail, &c->start,
                                            &c->reader, e);
-        if (rc == LC_OK && c->start)
-          view->validate_history = 1;
+        c->sparse = c->start != 0;
       } else
         rc = ps_stream_window_open(s->stream, c->start, c->tail - c->start,
                                    &c->reader, e);
@@ -2056,7 +2052,7 @@ typedef struct history_replay {
   void *context;
   history_slot *slots;
   size_t count, next;
-  lc_pouch_generation seen;
+  lc_pouch_generation seen, watermark;
   int loaded;
 } history_replay;
 
@@ -2130,7 +2126,7 @@ static int visit_history_through(history_replay *history,
     ++history->next;
     if (slot->sequence <= history->seen)
       continue;
-    if (view->validate_history && slot->sequence - history->seen != 1)
+    if (slot->sequence - history->seen != 1)
       return history_unavailable(view, e);
     rc = read_history_slot(view->metadata, slot->position, &record, e);
     if (rc == LC_OK)
@@ -2138,7 +2134,7 @@ static int visit_history_through(history_replay *history,
     lc_pouch_state_entry_cleanup(NULL, &record);
     history->seen = slot->sequence;
   }
-  if (rc == LC_OK && view->validate_history && history->seen < limit)
+  if (rc == LC_OK && history->seen < limit)
     rc = history_unavailable(view, e);
   return rc;
 }
@@ -2162,11 +2158,12 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
   if (!view || !visit)
     return failure(e, LC_ERR_INVALID,
                    "namespace replay requires view and callback");
-  if (view->history && (view->metadata || view->validate_history)) {
+  if (view->history) {
     history.view = view;
     history.visit = visit;
     history.context = context;
     history.seen = view->acknowledged;
+    history.watermark = view->coverage.state_index;
   }
   memset(&input, 0, sizeof(input));
   io.ops = &ops;
@@ -2194,7 +2191,7 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
     input.end = c->tail;
     input.used = 0;
     cursor = c->start;
-    if (cursor && cursor < c->tail && view->validate_history)
+    if (c->sparse && cursor < c->tail)
       rc = find_history_start(io, c, &allocator, &scratch, &record, &cursor, e);
     while (rc == LC_OK && cursor < c->tail) {
       rc = ps_frame_read(io, cursor, c->tail, &scratch, &frame, e);
@@ -2207,8 +2204,14 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
           rc = failure(e, LC_ERR_PROTOCOL,
                        "namespace canonical prefix is incomplete");
         if (rc == LC_OK && history.view && record.index_seq > history.seen) {
-          rc = visit_history_through(&history, record.index_seq - 1, e);
-          history.seen = record.index_seq;
+          if (record.record_type == LC_POUCH_STATE_RECORD_HIGH_WATER) {
+            /* A copied projection can carry a watermark without the event. */
+            if (record.index_seq > history.watermark)
+              history.watermark = record.index_seq;
+          } else {
+            rc = visit_history_through(&history, record.index_seq - 1, e);
+            history.seen = record.index_seq;
+          }
         }
         if (rc == LC_OK)
           rc = visit(context, c->id, &record, e);
@@ -2223,7 +2226,7 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
     }
   }
   if (rc == LC_OK && history.view)
-    rc = visit_history_through(&history, view->coverage.state_index, e);
+    rc = visit_history_through(&history, history.watermark, e);
   lc_free_with_allocator(NULL, history.slots);
   lc_pouch_state_entry_cleanup(&allocator, &record);
   lc_free_with_allocator(NULL, scratch);

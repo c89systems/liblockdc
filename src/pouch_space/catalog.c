@@ -137,7 +137,8 @@ int ps_catalog_copy_record(ps_entry *p, const ps_entry *source, lc_error *e) {
   return rc;
 }
 size_t ps_catalog_record_bytes(const ps_entry *p) {
-  return 104 + p->catalog->length + p->catalog->value_length;
+  return PS_CATALOG_RECORD_HEADER + p->catalog->length +
+         p->catalog->value_length;
 }
 void ps_catalog_encode_record(unsigned char *wire, const ps_entry *p) {
   const ps_catalog_record *r = p->catalog;

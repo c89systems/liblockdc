@@ -18,6 +18,7 @@
 #include "pouch_internal.h"
 #include "revision.h"
 #include "space_internal.h"
+#include "stream.h"
 #include "wire.h"
 #include "workspace_io.h"
 #include <errno.h>
@@ -1212,7 +1213,7 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
                                   "lagging", 0, &history.ns, e),
         e);
-  check(ps_namespace_history_view_open(history.ns, 0, &view, e), e);
+  check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
   check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
   require(history.versions == 6, "Upgrade lost pending history versions");
   ps_namespace_view_close(view);
@@ -1237,6 +1238,307 @@ static void require_refused_history_upgrade(const char *store,
   require(stat(store, &current) == 0 && original.st_dev == current.st_dev &&
               original.st_ino == current.st_ino,
           "Unverifiable history replaced the legacy store");
+}
+
+static void verify_intact_history(lc_client *client, lc_index_seq acknowledged,
+                                  lc_index_seq current, lc_error *e) {
+  static const unsigned char metadata[] = "{\"phase\":2}";
+  lc_client_handle *runtime = NULL;
+  lc_pouch_state_read_result value = {0};
+  lc_history_consumer *consumer = history_consumer(client, "lagging", 0, e);
+  lc_history_consumer_position position;
+  char byte;
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == acknowledged &&
+              position.current_index_seq == current,
+          "Upgrade or restore changed the saved history position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  check(lc_pouch_state_read(runtime->pouch, "lagging", key, &value, e), e);
+  require(value.found && value.index_seq == 3 &&
+              value.metadata_length == sizeof(metadata) - 1 &&
+              !memcmp(value.metadata, metadata, sizeof(metadata) - 1) &&
+              value.body && lc_source_read(value.body, &byte, 1, e) == 1 &&
+              byte == 'x',
+          "Upgrade or restore lost the checkpoint-only state");
+  lc_pouch_state_read_result_cleanup(&runtime->allocator, &value);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+}
+
+static void upgrade_intact_history(const char *endpoint, const char *store,
+                                   const char *crypto_key, int ack_latest,
+                                   int later_record, lc_error *e) {
+  static const unsigned char updates[][12] = {"{\"phase\":1}", "{\"phase\":2}"};
+  lc_client *client = open_store_with_sync(endpoint, crypto_key, 2, 1, 1, e);
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer;
+  ps_namespace *bound = NULL;
+  ps_namespace_status before, after;
+  lc_pouch_state_write_options update = {0};
+  char archive[4096], restored[4120];
+  struct stat info;
+  int i, length;
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &bound, e),
+        e);
+  check(ps_namespace_status_get(bound, &before, e), e);
+  update.has_metadata = 1;
+  update.metadata_length = sizeof(updates[0]) - 1;
+  for (i = 0; i < 2; ++i) {
+    lc_pouch_state_write_result write = {0};
+    update.metadata = updates[i];
+    check(lc_pouch_state_update_metadata(runtime->pouch, "lagging", key,
+                                         &update, &write, e),
+          e);
+    check(ps_namespace_status_get(bound, &after, e), e);
+    require(after.active_segment == before.active_segment &&
+                after.tail == before.tail && after.bound_segments == 1 &&
+                write.index_seq == (lc_pouch_generation)(2 + i),
+            "Fixture must replace checkpoint metadata without an append");
+    lc_pouch_state_write_result_cleanup(&runtime->allocator, &write);
+  }
+  consumer = history_consumer(client, "lagging", ack_latest ? 2 : 1, e);
+  if (later_record)
+    write_history_key(runtime->pouch, "lagging", following_history_key, "z", 1,
+                      e);
+  lc_history_consumer_close(consumer);
+  ps_namespace_release(bound);
+  lc_client_handle_release(runtime);
+  if (ack_latest) {
+    check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  } else {
+    require(lc_client_pouch_backup(client, archive, NULL, e) ==
+                    LC_ERR_PROTOCOL &&
+                e->server_code &&
+                !strcmp(e->server_code, "pouch_history_unavailable"),
+            "Backup published incomplete pending history");
+    lc_error_cleanup(e);
+    require(stat(archive, &info) == -1 && errno == ENOENT,
+            "Backup left an archive with incomplete history");
+  }
+  client->close(client);
+  if (!ack_latest) {
+    require_refused_history_upgrade(store, crypto_key, e);
+    client = open_store(endpoint, crypto_key, 2, 0, e);
+    verify_intact_history(client, 1, later_record ? 4 : 3, e);
+    client->close(client);
+    return;
+  }
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  verify_intact_history(client, 2, 3, e);
+  client->close(client);
+  length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
+  require(length > 0 && (size_t)length < sizeof(restored),
+          "Restore path too long");
+  client = open_store(restored, crypto_key, 0, 1, e);
+  check(lc_client_pouch_restore(client, archive, NULL, NULL, e), e);
+  verify_intact_history(client, 2, 3, e);
+  require(unlink(archive) == 0, "Cannot remove fixture archive");
+  check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  client->close(client);
+}
+
+static void expect_catalog_binding(ps_space *space, uint64_t owner,
+                                   unsigned int kind, const char *name,
+                                   size_t size, const ps_catalog_info *expected,
+                                   const void *value, size_t length,
+                                   lc_error *e) {
+  ps_catalog_view *view = NULL;
+  ps_catalog_info actual;
+  check(ps_catalog_get(space, owner, kind, name, size, &view, e), e);
+  require(view != NULL, "Catalog name was lost");
+  check(ps_catalog_view_info(view, &actual, e), e);
+  require(actual.id == expected->id &&
+              actual.revision.incarnation == expected->revision.incarnation &&
+              actual.stream.owner == expected->stream.owner &&
+              actual.stream.key == expected->stream.key &&
+              actual.stream.kind == expected->stream.kind &&
+              actual.target.incarnation == expected->target.incarnation,
+          "Catalog binding changed during recovery");
+  if (value) {
+    const unsigned char *stored;
+    size_t count;
+    check(ps_catalog_view_marker(view, &stored, &count, e), e);
+    require(count == length && (!length || !memcmp(stored, value, length)),
+            "Catalog marker bytes changed during recovery");
+  }
+  ps_catalog_view_close(view);
+}
+
+static void verify_catalog_limits(const char *store, const char *crypto_key,
+                                  int shared, lc_error *e) {
+  static const size_t sizes[] = {PS_CATALOG_NAME_MAX - 29,
+                                 PS_CATALOG_NAME_MAX - 28,
+                                 PS_CATALOG_NAME_MAX - 27, PS_CATALOG_NAME_MAX};
+  const size_t marker_length = PS_CATALOG_NAME_MAX - PS_CATALOG_MARKER_MAX;
+  lc_pouch_crypto_open_options crypto_options = {.key_string = crypto_key};
+  ps_options options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  ps_space *writer = NULL, *peer = NULL;
+  ps_stream *stream = NULL;
+  ps_stream_info stream_info;
+  ps_catalog_info namespaces[sizeof(sizes) / sizeof(*sizes)], marker, binding;
+  ps_catalog_info empty, empty_marker;
+  ps_key target = {91, 13, PS_STREAM};
+  ps_stats stats;
+  char *name = malloc(PS_CATALOG_NAME_MAX + 1);
+  unsigned char *value = malloc(PS_CATALOG_MARKER_MAX);
+  size_t i;
+  require(name && value, "Cannot allocate catalog boundary fixture");
+  memset(name, 'n', PS_CATALOG_NAME_MAX + 1);
+  memset(value, 0x7d, PS_CATALOG_MARKER_MAX);
+  value[0] = 0;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &crypto, NULL, e), e);
+  options.metadata_crypto = crypto;
+  options.shared = shared;
+  check(ps_open(store, 1, &options, &writer, e), e);
+  if (shared)
+    check(ps_open(store, 0, &options, &peer, e), e);
+  require(ps_catalog_create_namespace(writer, name, PS_CATALOG_NAME_MAX + 1,
+                                      &binding, e) == LC_ERR_INVALID,
+          "Catalog accepted an oversized namespace");
+  lc_error_cleanup(e);
+  check(ps_catalog_create_namespace(writer, "", 0, &empty, e), e);
+  if (peer)
+    expect_catalog_binding(peer, 0, PS_CATALOG_NAMESPACE, "", 0, &empty, NULL,
+                           0, e);
+  for (i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i) {
+    check(
+        ps_catalog_create_namespace(writer, name, sizes[i], &namespaces[i], e),
+        e);
+    if (peer)
+      expect_catalog_binding(peer, 0, PS_CATALOG_NAMESPACE, name, sizes[i],
+                             &namespaces[i], NULL, 0, e);
+  }
+  check(ps_catalog_put_marker(writer, NULL, namespaces[0].id, name,
+                              marker_length, NULL, value, PS_CATALOG_MARKER_MAX,
+                              &marker, e),
+        e);
+  if (peer)
+    expect_catalog_binding(peer, namespaces[0].id, PS_CATALOG_MARKER, name,
+                           marker_length, &marker, value, PS_CATALOG_MARKER_MAX,
+                           e);
+  check(ps_catalog_put_marker(writer, NULL, namespaces[0].id, "empty", 5, NULL,
+                              NULL, 0, &empty_marker, e),
+        e);
+  if (peer)
+    expect_catalog_binding(peer, namespaces[0].id, PS_CATALOG_MARKER, "empty",
+                           5, &empty_marker, value, 0, e);
+  require(ps_catalog_put_marker(
+              writer, NULL, namespaces[0].id, name, marker_length + 1, NULL,
+              value, PS_CATALOG_MARKER_MAX, &binding, e) == LC_ERR_INVALID,
+          "Catalog accepted an oversized marker");
+  lc_error_cleanup(e);
+  check(ps_stream_open(writer, NULL, target, 1, NULL, NULL, NULL, &stream, e),
+        e);
+  check(ps_stream_status(stream, &stream_info, e), e);
+  check(ps_catalog_put(writer, NULL, namespaces[0].id, PS_CATALOG_COLLECTION,
+                       name, PS_CATALOG_NAME_MAX, NULL, target,
+                       &stream_info.ref, &binding, e),
+        e);
+  check(ps_status(writer, &stats, e), e);
+  require(stats.journal_bytes == PS_JOURNAL, "Fixture must fill the journal");
+  if (peer) {
+    expect_catalog_binding(peer, namespaces[0].id, PS_CATALOG_COLLECTION, name,
+                           PS_CATALOG_NAME_MAX, &binding, NULL, 0, e);
+    check(ps_close(peer, e), e);
+  }
+  check(ps_stream_close(stream, e), e);
+  check(ps_close(writer, e), e);
+  check(ps_open(store, 0, &options, &writer, e), e);
+  expect_catalog_binding(writer, 0, PS_CATALOG_NAMESPACE, "", 0, &empty, NULL,
+                         0, e);
+  for (i = 0; i < sizeof(sizes) / sizeof(*sizes); ++i)
+    expect_catalog_binding(writer, 0, PS_CATALOG_NAMESPACE, name, sizes[i],
+                           &namespaces[i], NULL, 0, e);
+  expect_catalog_binding(writer, namespaces[0].id, PS_CATALOG_MARKER, name,
+                         marker_length, &marker, value, PS_CATALOG_MARKER_MAX,
+                         e);
+  expect_catalog_binding(writer, namespaces[0].id, PS_CATALOG_MARKER, "empty",
+                         5, &empty_marker, value, 0, e);
+  expect_catalog_binding(writer, namespaces[0].id, PS_CATALOG_COLLECTION, name,
+                         PS_CATALOG_NAME_MAX, &binding, NULL, 0, e);
+  check(ps_catalog_remove(writer, namespaces[0].id, PS_CATALOG_COLLECTION, name,
+                          PS_CATALOG_NAME_MAX, &binding.revision, e),
+        e);
+  check(ps_checkpoint(writer, e), e);
+  check(ps_close(writer, e), e);
+  check(ps_open(store, 0, &options, &writer, e), e);
+  {
+    ps_catalog_view *removed = NULL;
+    check(ps_catalog_get(writer, namespaces[0].id, PS_CATALOG_COLLECTION, name,
+                         PS_CATALOG_NAME_MAX, &removed, e),
+          e);
+    require(!removed, "Removed boundary binding survived checkpoint");
+  }
+  expect_catalog_binding(writer, namespaces[0].id, PS_CATALOG_MARKER, name,
+                         marker_length, &marker, value, PS_CATALOG_MARKER_MAX,
+                         e);
+  check(ps_close(writer, e), e);
+  lc_pouch_crypto_close(crypto);
+  free(value);
+  free(name);
+}
+
+static void upgrade_catalog_max(const char *endpoint, const char *crypto_key,
+                                lc_error *e) {
+  static const char marker_name[] = "boundary-marker";
+  static const unsigned char marker_value[] = {7, 0, 9};
+  lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
+  lc_client_handle *runtime = NULL;
+  ps_namespace *bound = NULL;
+  ps_catalog_view *view = NULL;
+  ps_catalog_info owner_info, marker;
+  ps_space *space;
+  const unsigned char *stored;
+  size_t count;
+  char *name = malloc(PS_CATALOG_NAME_MAX + 1);
+  require(name != NULL, "Cannot allocate legacy namespace name");
+  memset(name, 'n', PS_CATALOG_NAME_MAX);
+  name[PS_CATALOG_NAME_MAX] = 0;
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch), name, 1,
+                                  &bound, e),
+        e);
+  ps_namespace_release(bound);
+  space = ps_root_space(ps_pouch_state_root(runtime->pouch));
+  check(ps_catalog_get(space, 0, PS_CATALOG_NAMESPACE, name,
+                       PS_CATALOG_NAME_MAX, &view, e),
+        e);
+  require(view != NULL, "Legacy namespace was not created");
+  check(ps_catalog_view_info(view, &owner_info, e), e);
+  ps_catalog_view_close(view);
+  check(ps_catalog_put_marker(space, NULL, owner_info.id, marker_name,
+                              sizeof(marker_name) - 1, NULL, marker_value,
+                              sizeof(marker_value), &marker, e),
+        e);
+  lc_client_handle_release(runtime);
+  client->close(client);
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  space = ps_root_space(ps_pouch_state_root(runtime->pouch));
+  check(ps_catalog_get(space, 0, PS_CATALOG_NAMESPACE, name,
+                       PS_CATALOG_NAME_MAX, &view, e),
+        e);
+  require(view != NULL, "Upgrade lost the maximum-length namespace");
+  check(ps_catalog_view_info(view, &owner_info, e), e);
+  ps_catalog_view_close(view);
+  check(ps_catalog_get(space, owner_info.id, PS_CATALOG_MARKER, marker_name,
+                       sizeof(marker_name) - 1, &view, e),
+        e);
+  require(view != NULL, "Upgrade lost the maximum-length namespace's marker");
+  check(ps_catalog_view_marker(view, &stored, &count, e), e);
+  require(count == sizeof(marker_value) && !memcmp(stored, marker_value, count),
+          "Upgrade changed the maximum-length namespace's marker");
+  ps_catalog_view_close(view);
+  lc_client_handle_release(runtime);
+  client->close(client);
+  free(name);
 }
 
 static void upgrade_reclaimed_history(const char *endpoint, const char *store,
@@ -1301,10 +1603,10 @@ static void upgrade_reclaimed_history(const char *endpoint, const char *store,
   client->close(client);
 }
 
-static void upgrade_sparse_history(const char *endpoint, const char *store,
-                                   const char *crypto_key, int rotate,
-                                   int missing, enum sparse_checkpoint mode,
-                                   lc_error *e) {
+static void upgrade_stream_history(const char *endpoint, const char *store,
+                                   const char *crypto_key, int repack,
+                                   int rotate, int missing,
+                                   enum sparse_checkpoint mode, lc_error *e) {
   const size_t size = 768 * 1024;
   ps_pouch_compaction_result result = {0};
   ps_namespace_status before, compacted, staged;
@@ -1328,11 +1630,14 @@ static void upgrade_sparse_history(const char *endpoint, const char *store,
                                   "lagging", 0, &history.ns, e),
         e);
   check(ps_namespace_status_get(history.ns, &before, e), e);
-  check(ps_pouch_state_compact(runtime->pouch, "lagging", &result, e), e);
-  check(ps_namespace_status_get(history.ns, &compacted, e), e);
-  require(compacted.active_segment == before.active_segment &&
-              compacted.runs < before.runs && compacted.runs,
-          "Fixture must partially repack the active segment");
+  compacted = before;
+  if (repack) {
+    check(ps_pouch_state_compact(runtime->pouch, "lagging", &result, e), e);
+    check(ps_namespace_status_get(history.ns, &compacted, e), e);
+    require(compacted.active_segment == before.active_segment &&
+                compacted.runs < before.runs && compacted.runs,
+            "Fixture must partially repack the active segment");
+  }
   consumer = history_consumer(
       client, "lagging", missing ? 0 : LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
   check(lc_history_consumer_get_position(consumer, &position, e), e);
@@ -1345,7 +1650,7 @@ static void upgrade_sparse_history(const char *endpoint, const char *store,
   check(ps_namespace_status_get(history.ns, &staged, e), e);
   require(staged.active_segment == compacted.active_segment &&
               staged.tail > compacted.tail,
-          "Pending versions must share the repacked segment");
+          "Pending versions must share the selected segment");
   if (mode != SPARSE_STREAM_ONLY) {
     lc_pouch_state_write_options update = {0};
     int i;
@@ -1406,7 +1711,7 @@ static void upgrade_sparse_history(const char *endpoint, const char *store,
   check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
   check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
   require(history.versions == (2U << history.expected) - 2,
-          "Upgrade lost pending versions from a partially repacked segment");
+          "Upgrade lost pending versions from the selected segment");
   ps_namespace_view_close(view);
   ps_namespace_release(history.ns);
   lc_client_handle_release(runtime);
@@ -1546,8 +1851,10 @@ int main(int argc, char **argv) {
       !strcmp(mode, "--upgrade-sparse-history-checkpoint-missing");
   int missing_history =
       checkpoint_missing || !strcmp(mode, "--upgrade-sparse-history-missing");
+  int intact_retained = !strcmp(mode, "--upgrade-intact-history-retained");
   enum sparse_checkpoint sparse_mode =
-      !strcmp(mode, "--upgrade-sparse-history-checkpoint-interleaved")
+      intact_retained ||
+              !strcmp(mode, "--upgrade-sparse-history-checkpoint-interleaved")
           ? SPARSE_CHECKPOINT_INTERLEAVED
       : checkpoint_missing ||
               !strcmp(mode, "--upgrade-sparse-history-checkpoint-tail")
@@ -1559,6 +1866,14 @@ int main(int argc, char **argv) {
   int reclaimed_missing = !strcmp(mode, "--upgrade-reclaimed-history-missing");
   int reclaimed = reclaimed_missing ||
                   !strcmp(mode, "--upgrade-reclaimed-history-acknowledged");
+  int intact_latest = !strcmp(mode, "--upgrade-intact-history-acknowledged");
+  int intact_interleaved =
+      !strcmp(mode, "--upgrade-intact-history-interleaved");
+  int intact = intact_latest || intact_interleaved ||
+               !strcmp(mode, "--upgrade-intact-history-tail");
+  int catalog_shared = !strcmp(mode, "--catalog-limits-shared");
+  int catalog = catalog_shared || !strcmp(mode, "--catalog-limits");
+  int catalog_upgrade = !strcmp(mode, "--upgrade-catalog-max");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -1572,7 +1887,7 @@ int main(int argc, char **argv) {
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
               checkpoint_history || sparse_history || pinned || workspace ||
               codec || torn || bad_tag || convert || control || certified ||
-              reclaimed || retention,
+              reclaimed || retention || intact || catalog || catalog_upgrade,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -1591,18 +1906,26 @@ int main(int argc, char **argv) {
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
-      certified || reclaimed || retention) {
+      certified || reclaimed || retention || intact || catalog ||
+      catalog_upgrade) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
       upgrade_compacted_store(endpoint, store, crypto_key, checkpoint_history,
                               &e);
     else if (sparse_history)
-      upgrade_sparse_history(endpoint, store, crypto_key, rotated,
-                             missing_history, sparse_mode, &e);
+      upgrade_stream_history(endpoint, store, crypto_key, !intact_retained,
+                             rotated, missing_history, sparse_mode, &e);
     else if (reclaimed)
       upgrade_reclaimed_history(endpoint, store, crypto_key, reclaimed_missing,
                                 &e);
+    else if (intact)
+      upgrade_intact_history(endpoint, store, crypto_key, intact_latest,
+                             intact_interleaved, &e);
+    else if (catalog)
+      verify_catalog_limits(store, crypto_key, catalog_shared, &e);
+    else if (catalog_upgrade)
+      upgrade_catalog_max(endpoint, crypto_key, &e);
     else if (certified)
       verify_certified_checkpoints(store, crypto_key, &e);
     else if (retention)

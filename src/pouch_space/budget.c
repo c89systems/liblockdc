@@ -353,7 +353,7 @@ int ps_budget_plan_add(ps_budget_plan *p, const ps_budget_plan *extra,
 int ps_budget_plan_catalog(ps_budget_plan *p, size_t bytes, lc_error *e) {
   if (bytes > PS_CATALOG_NAME_MAX)
     return invalid(e, "capacity plan catalog name exceeds format bounds");
-  return plan_add(p, 0, 104 + bytes, 1, e);
+  return plan_add(p, 0, PS_CATALOG_RECORD_HEADER + bytes, 1, e);
 }
 int ps_budget_plan_routing(ps_budget_plan *p, int create, lc_error *e) {
   if (create != 0 && create != 1)

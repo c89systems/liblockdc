@@ -82,12 +82,11 @@ to `0600` in place. The inode coordinates processes using that destination.
 
 The rewrite preserves canonical state, history pinned by registered consumers,
 and collection positions and receipts. History replay includes pending
-updates retained in the checkpoint. If earlier compaction removed part or
-all of a segment and replay cannot account for every pending sequence, the
-upgrade returns `pouch_history_unavailable` and leaves the original store in
-place. Before replacing the file, the upgrade preserves its owner, group,
-permissions, access ACL, and SELinux label on Linux. If it cannot preserve
-the access policy, the original stays in place.
+updates retained in the checkpoint. If replay cannot account for every
+pending sequence, the upgrade returns `pouch_history_unavailable` and leaves
+the original store in place. Before replacing the file, the upgrade preserves
+its owner, group, permissions, access ACL, and SELinux label on Linux. If it
+cannot preserve the access policy, the original stays in place.
 Already-current containers open without a rewrite.
 Set `disable_migration=true` to receive `pouch_migration_disabled` when an
 open requires the upgrade. A later open can retry an interrupted preparation
@@ -97,6 +96,8 @@ filesystem snapshots retain whatever bytes they captured before the upgrade.
 ## Backup and restore
 
 Single-file roots support a compact checkpoint archive through the C client.
+Backup returns `pouch_history_unavailable` before publishing an archive if
+replay cannot account for every pending sequence owed to a consumer.
 The archive uses its own format version. Restore validates a private candidate
 and publishes it atomically at the destination pathname. The destination key
 continues to govern the restored store. Open clients follow the published root

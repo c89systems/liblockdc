@@ -110,6 +110,16 @@ if(LOCKDC_BUILD_TESTS)
       set_tests_properties(pouch_space_metadata_upgrade_reclaimed_history_${state}
         PROPERTIES TIMEOUT 30 LABELS "unit;local;pouch-space")
     endforeach()
+    foreach(mode IN ITEMS upgrade-intact-history-tail
+        upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
+        upgrade-intact-history-retained
+        catalog-limits catalog-limits-shared upgrade-catalog-max)
+      string(REPLACE "-" "_" test_suffix "${mode}")
+      add_test(NAME pouch_space_metadata_${test_suffix}
+        COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --${mode})
+      set_tests_properties(pouch_space_metadata_${test_suffix} PROPERTIES
+        TIMEOUT 30 LABELS "unit;local;pouch-space")
+    endforeach()
     add_test(NAME pouch_space_metadata_codec
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
     add_test(NAME pouch_space_metadata_checkpoint
@@ -259,6 +269,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     foreach(state IN ITEMS acknowledged missing)
       pouch_space_darwin_case(pouch_space_metadata_upgrade_reclaimed_history_${state}
         pouch_space_metadata_crypto_test 60 --upgrade-reclaimed-history-${state})
+    endforeach()
+    foreach(mode IN ITEMS upgrade-intact-history-tail
+        upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
+        upgrade-intact-history-retained
+        catalog-limits catalog-limits-shared upgrade-catalog-max)
+      string(REPLACE "-" "_" test_suffix "${mode}")
+      pouch_space_darwin_case(pouch_space_metadata_${test_suffix}
+        pouch_space_metadata_crypto_test 60 --${mode})
     endforeach()
     pouch_space_darwin_case(pouch_space_metadata_checkpoint_certified
       pouch_space_metadata_crypto_test 60 --checkpoint-certified)

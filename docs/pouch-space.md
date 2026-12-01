@@ -80,6 +80,8 @@ Root authentication precedes journal recovery, including when a live shared
 client adopts a new checkpoint. The journal, packed descriptor
 pages, external metadata values, and canonical record prefixes authenticate
 separately under metadata keys derived from the store key and root identity.
+Sealed catalog publications use compact journal frames to preserve the
+catalog name and combined marker size limits.
 Canonical streams in a sealed store require a sealed key and metadata prefix
 wherever a record carries logical metadata. The tag binds the prefix to its
 stream owner, stream ID, incarnation, and logical byte offset. Relocating a

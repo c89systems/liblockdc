@@ -4492,11 +4492,78 @@ enum {
   JOURNAL_WORD_SAVINGS = 4,
   JOURNAL_CRC_SAVINGS = 4,
   JOURNAL_SAVINGS = JOURNAL_WORD_SAVINGS + JOURNAL_CRC_SAVINGS,
-  JOURNAL_SEALED_EXTRA = PS_METADATA_ENVELOPE_BYTES - JOURNAL_SAVINGS
+  JOURNAL_SEALED_EXTRA = PS_METADATA_ENVELOPE_BYTES - JOURNAL_SAVINGS,
+  CATALOG_JOURNAL_FLAG = 0x8000,
+  CATALOG_JOURNAL_PUBLIC_BYTES = 18,
+  CATALOG_JOURNAL_TARGET = 0x80,
+  CATALOG_JOURNAL_KEY_END = JOURNAL_PUBLIC_BYTES + 24
 };
 static uint32_t revision_checksum(const unsigned char *, size_t);
 static size_t journal_stored_bytes(const ps_space *s, size_t bytes) {
   return bytes + (s->sealed_metadata ? JOURNAL_SEALED_EXTRA : 0U);
+}
+/* The encrypted selector carries catalog kind and target presence. The
+ * frame length gives the name length for bindings. Only markers need a name
+ * length to divide the name and value. Omit the descriptor's empty extent
+ * fields and any absent target so even a maximum-size binding fits the ring. */
+static size_t catalog_journal_prefix(unsigned int kind, int target) {
+  return CATALOG_JOURNAL_KEY_END + (target                      ? 24U
+                                    : kind == PS_CATALOG_MARKER ? 4U
+                                                                : 0U);
+}
+static void encode_catalog_journal(unsigned char *wire, size_t stored,
+                                   const ps_entry *p, uint64_t sequence) {
+  const ps_catalog_record *record = p->catalog;
+  int target = record->stream.kind == PS_STREAM;
+  uint32_t selector = record->kind | (target ? CATALOG_JOURNAL_TARGET : 0U);
+  size_t prefix = catalog_journal_prefix(record->kind, target);
+  ps_wire_put32(wire, (uint32_t)EVENT_MAGIC);
+  ps_wire_put32(wire + 4, (uint32_t)stored);
+  ps_wire_put64(wire + 8, sequence);
+  ps_wire_put32(wire + 16,
+                PS_CATALOG | CATALOG_JOURNAL_FLAG | (selector << 16));
+  ps_wire_put64(wire + JOURNAL_PUBLIC_BYTES, p->key.owner);
+  ps_wire_put64(wire + JOURNAL_PUBLIC_BYTES + 8, p->key.key);
+  ps_wire_put64(wire + JOURNAL_PUBLIC_BYTES + 16, p->token);
+  if (target) {
+    ps_wire_put64(wire + CATALOG_JOURNAL_KEY_END, record->stream.owner);
+    ps_wire_put64(wire + CATALOG_JOURNAL_KEY_END + 8, record->stream.key);
+    ps_wire_put64(wire + CATALOG_JOURNAL_KEY_END + 16, record->token);
+  } else if (record->kind == PS_CATALOG_MARKER)
+    ps_wire_put32(wire + CATALOG_JOURNAL_KEY_END, (uint32_t)record->length);
+  if (record->length)
+    memcpy(wire + prefix, record->name, record->length);
+  if (record->value_length)
+    memcpy(wire + prefix + record->length, record->value, record->value_length);
+}
+static int expand_catalog_journal(unsigned char *wire, unsigned int selector,
+                                  size_t compact, size_t *bytes,
+                                  lc_error *error) {
+  unsigned int kind = selector & ~CATALOG_JOURNAL_TARGET;
+  int target = (selector & CATALOG_JOURNAL_TARGET) != 0;
+  size_t prefix = catalog_journal_prefix(kind, target);
+  size_t payload, name;
+  if (compact < prefix || compact - prefix > PS_CATALOG_NAME_MAX)
+    return err(error, LC_ERR_PROTOCOL, "invalid sealed catalog journal size");
+  payload = compact - prefix;
+  name = !target && kind == PS_CATALOG_MARKER
+             ? ps_wire_get32(wire + CATALOG_JOURNAL_KEY_END)
+             : payload;
+  if (name > payload)
+    return err(error, LC_ERR_PROTOCOL, "invalid sealed catalog name length");
+  memmove(wire + PS_CATALOG_RECORD_HEADER, wire + prefix, payload);
+  if (target)
+    memmove(wire + 80, wire + CATALOG_JOURNAL_KEY_END, 24);
+  else
+    memset(wire + 80, 0, 24);
+  memmove(wire + 24, wire + JOURNAL_PUBLIC_BYTES, 24);
+  memset(wire + 48, 0, 16);
+  ps_wire_put32(wire + 64, kind);
+  ps_wire_put32(wire + 68, (uint32_t)name);
+  ps_wire_put32(wire + 72, target ? PS_STREAM : 0U);
+  ps_wire_put32(wire + 76, (uint32_t)(payload - name));
+  *bytes = PS_CATALOG_RECORD_HEADER + payload;
+  return LC_OK;
 }
 /* The protected wire format packs the two small public selector fields in one
  * word and omits the redundant inner CRC. Recovery expands this header after
@@ -4506,22 +4573,36 @@ static uint32_t journal_first_field(const ps_space *s,
   uint32_t word = ps_wire_get32(frame + 16);
   return s->sealed_metadata ? word & UINT32_C(0xffff) : word;
 }
+static int packed_catalog_journal(const ps_space *s,
+                                  const unsigned char *frame) {
+  return s->sealed_metadata && ps_wire_get32(frame) == EVENT_MAGIC &&
+         journal_first_field(s, frame) == (PS_CATALOG | CATALOG_JOURNAL_FLAG);
+}
 static uint32_t journal_second_field(const ps_space *s,
                                      const unsigned char *frame) {
+  if (packed_catalog_journal(s, frame))
+    return PS_PUT;
   return s->sealed_metadata ? ps_wire_get32(frame + 16) >> 16
                             : ps_wire_get32(frame + 20);
 }
+static int seal_journal_payload(ps_space *s, unsigned char *wire, size_t header,
+                                size_t compact, lc_error *error) {
+  struct iovec tail;
+  int rc = metadata_codec_require(s, error);
+  if (rc != LC_OK)
+    return rc;
+  tail.iov_base = wire + header;
+  tail.iov_len = compact - header;
+  return ps_metadata_seal(s->metadata_codec, JOURNAL_FRAME_DOMAIN, wire, header,
+                          &tail, 1, wire + compact, error);
+}
 static int seal_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
                               lc_error *error) {
-  struct iovec tail;
   const size_t compact = bytes - JOURNAL_SAVINGS;
   const size_t crc = ps_wire_get32(wire) == REVISION_MAGIC
                          ? REVISION_HEADER_BYTES - JOURNAL_CRC_SAVINGS
                          : 60U;
   uint32_t first = ps_wire_get32(wire + 16), second = ps_wire_get32(wire + 20);
-  int rc = metadata_codec_require(s, error);
-  if (rc != LC_OK)
-    return rc;
   if (first > UINT32_C(0xffff) || second > UINT32_C(0xffff))
     return err(error, LC_ERR_INVALID, "journal selector exceeds packed width");
   ps_wire_put32(wire + 4, (uint32_t)journal_stored_bytes(s, bytes));
@@ -4529,26 +4610,28 @@ static int seal_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
   memmove(wire + JOURNAL_PUBLIC_BYTES, wire + 24, crc - 24);
   memmove(wire + crc - JOURNAL_WORD_SAVINGS, wire + crc + JOURNAL_CRC_SAVINGS,
           bytes - crc - JOURNAL_CRC_SAVINGS);
-  tail.iov_base = wire + JOURNAL_PUBLIC_BYTES;
-  tail.iov_len = compact - JOURNAL_PUBLIC_BYTES;
-  return ps_metadata_seal(s->metadata_codec, JOURNAL_FRAME_DOMAIN, wire,
-                          JOURNAL_PUBLIC_BYTES, &tail, 1, wire + compact,
-                          error);
+  return seal_journal_payload(s, wire, JOURNAL_PUBLIC_BYTES, compact, error);
 }
 /* Keep the observed journal image identical to disk. Decrypt into a bounded
  * scratch buffer that remains valid until this scope decodes the next frame. */
 static int open_journal_frame(ps_space *s, const unsigned char **wire,
                               size_t *length, lc_error *error) {
-  size_t compact, bytes, crc;
-  int revision;
+  size_t compact, bytes = 0, crc, header;
+  int revision, catalog;
   uint32_t first, second, check;
   struct iovec tail;
   int rc;
   if (!s->sealed_metadata)
     return LC_OK;
-  if (*length < 64U + JOURNAL_SEALED_EXTRA || *length > PS_JOURNAL)
+  if (*length < JOURNAL_PUBLIC_BYTES + PS_METADATA_ENVELOPE_BYTES ||
+      *length > PS_JOURNAL)
     return err(error, LC_ERR_PROTOCOL, "invalid sealed journal frame size");
   compact = *length - PS_METADATA_ENVELOPE_BYTES;
+  revision = ps_wire_get32(*wire) == REVISION_MAGIC;
+  catalog = packed_catalog_journal(s, *wire);
+  header = catalog ? CATALOG_JOURNAL_PUBLIC_BYTES : JOURNAL_PUBLIC_BYTES;
+  if (compact < (catalog ? CATALOG_JOURNAL_KEY_END : 64U - JOURNAL_SAVINGS))
+    return err(error, LC_ERR_PROTOCOL, "invalid sealed journal payload size");
   rc = metadata_codec_require(s, error);
   if (rc != LC_OK)
     return rc;
@@ -4557,32 +4640,43 @@ static int open_journal_frame(ps_space *s, const unsigned char **wire,
   if (!s->journal_plain)
     return err(error, LC_ERR_NOMEM, "cannot allocate journal plaintext buffer");
   memcpy(s->journal_plain, *wire, compact);
-  tail.iov_base = s->journal_plain + JOURNAL_PUBLIC_BYTES;
-  tail.iov_len = compact - JOURNAL_PUBLIC_BYTES;
+  tail.iov_base = s->journal_plain + header;
+  tail.iov_len = compact - header;
   rc = ps_metadata_unseal(s->metadata_codec, JOURNAL_FRAME_DOMAIN,
-                          s->journal_plain, JOURNAL_PUBLIC_BYTES, &tail, 1,
-                          *wire + compact, error);
-  if (rc == LC_OK) {
+                          s->journal_plain, header, &tail, 1, *wire + compact,
+                          error);
+  if (rc != LC_OK)
+    return rc;
+  crc = revision ? REVISION_HEADER_BYTES - JOURNAL_CRC_SAVINGS : 60U;
+  if (catalog) {
+    if (s->journal_plain[CATALOG_JOURNAL_PUBLIC_BYTES + 1])
+      return err(error, LC_ERR_PROTOCOL, "invalid sealed catalog selector");
+    rc = expand_catalog_journal(s->journal_plain,
+                                s->journal_plain[CATALOG_JOURNAL_PUBLIC_BYTES],
+                                compact, &bytes, error);
+    if (rc != LC_OK)
+      return rc;
+    first = PS_CATALOG;
+    second = PS_PUT;
+  } else {
     first = journal_first_field(s, *wire);
     second = journal_second_field(s, *wire);
-    revision = ps_wire_get32(*wire) == REVISION_MAGIC;
     bytes = compact + JOURNAL_SAVINGS;
-    crc = revision ? REVISION_HEADER_BYTES - JOURNAL_CRC_SAVINGS : 60U;
     memmove(s->journal_plain + crc + JOURNAL_CRC_SAVINGS,
             s->journal_plain + crc - JOURNAL_WORD_SAVINGS,
             bytes - crc - JOURNAL_CRC_SAVINGS);
     memmove(s->journal_plain + 24, s->journal_plain + JOURNAL_PUBLIC_BYTES,
             crc - 24);
-    ps_wire_put32(s->journal_plain + 4, (uint32_t)bytes);
-    ps_wire_put32(s->journal_plain + 16, first);
-    ps_wire_put32(s->journal_plain + 20, second);
-    check = revision ? revision_checksum(s->journal_plain, bytes)
-                     : entry_checksum(s->journal_plain, bytes);
-    ps_wire_put32(s->journal_plain + crc, check);
-    *wire = s->journal_plain;
-    *length = bytes;
   }
-  return rc;
+  ps_wire_put32(s->journal_plain + 4, (uint32_t)bytes);
+  ps_wire_put32(s->journal_plain + 16, first);
+  ps_wire_put32(s->journal_plain + 20, second);
+  check = revision ? revision_checksum(s->journal_plain, bytes)
+                   : entry_checksum(s->journal_plain, bytes);
+  ps_wire_put32(s->journal_plain + crc, check);
+  *wire = s->journal_plain;
+  *length = bytes;
+  return LC_OK;
 }
 /* The caller holds the container mutex and is about to mutate. A successor
  * to the checkpointed grant can share the deferred recovery barrier. */
@@ -4594,11 +4688,14 @@ static int prepare_recovery_write(ps_space *s, lc_error *error) {
   return LC_OK;
 }
 static int write_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
-                               lc_error *error) {
-  size_t stored = journal_stored_bytes(s, bytes), length = stored;
+                               size_t stored, int catalog, lc_error *error) {
+  size_t length = stored;
   int rc = prepare_recovery_write(s, error);
   if (rc == LC_OK && s->sealed_metadata)
-    rc = seal_journal_frame(s, wire, bytes, error);
+    rc = catalog
+             ? seal_journal_payload(s, wire, CATALOG_JOURNAL_PUBLIC_BYTES,
+                                    stored - PS_METADATA_ENVELOPE_BYTES, error)
+             : seal_journal_frame(s, wire, bytes, error);
   if (rc != LC_OK)
     return rc;
   if (s->journal_image) {
@@ -4616,7 +4713,14 @@ static int write_journal_frame(ps_space *s, unsigned char *wire, size_t bytes,
 static int append_event_locked(ps_space *s, ps_entry *p, int event,
                                lc_error *error) {
   size_t bytes = event_bytes(p, event);
-  size_t stored = journal_stored_bytes(s, bytes);
+  int catalog =
+      s->sealed_metadata && p->key.kind == PS_CATALOG && event == PS_PUT;
+  size_t stored =
+      catalog ? catalog_journal_prefix(p->catalog->kind,
+                                       p->catalog->stream.kind == PS_STREAM) +
+                    p->catalog->length + p->catalog->value_length +
+                    PS_METADATA_ENVELOPE_BYTES
+              : journal_stored_bytes(s, bytes);
   unsigned char small_frame[512];
   size_t allocated = stored + (s->journal_image ? 64 : 0);
   unsigned char *wire;
@@ -4640,8 +4744,11 @@ static int append_event_locked(ps_space *s, ps_entry *p, int event,
       s->keys.count == key_index_limit(s->keys.capacity) && !lookup(s, p->key))
     rc = key_index_reserve(s, 1, error);
   if (rc == LC_OK) {
-    encode_entry(wire, p, s->sequence + 1, event, !s->sealed_metadata);
-    rc = write_journal_frame(s, wire, bytes, error);
+    if (catalog)
+      encode_catalog_journal(wire, stored, p, s->sequence + 1);
+    else
+      encode_entry(wire, p, s->sequence + 1, event, !s->sealed_metadata);
+    rc = write_journal_frame(s, wire, bytes, stored, catalog, error);
   }
   if (wire != small_frame)
     lc_free_with_allocator(NULL, wire);
@@ -8582,7 +8689,7 @@ static int publish_revision(ps_writer *const *writers, size_t count,
     if (!s->sealed_metadata)
       ps_wire_put32(wire + REVISION_HEADER_BYTES - 4,
                     revision_checksum(wire, bytes));
-    rc = write_journal_frame(s, wire, bytes, error);
+    rc = write_journal_frame(s, wire, bytes, stored, 0, error);
   }
   if (rc == LC_OK) {
     s->sequence += count + retire_count;
