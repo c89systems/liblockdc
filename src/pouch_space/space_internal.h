@@ -29,7 +29,7 @@ int ps_internal_open(const char *, int create, const ps_options *,
 int ps_internal_sync_published_root(ps_space *, lc_error *);
 #endif
 typedef struct ps_catalog_index {
-  struct ps_entry **buckets;
+  struct ps_entry **buckets, **marker_buckets;
   size_t capacity, count;
 } ps_catalog_index;
 #define ROOT_MAGIC LC_U64_WORDS(0x0031544fUL, 0x4f525350UL)
@@ -317,6 +317,8 @@ typedef struct ps_catalog_record {
   uint64_t token, hash;
   ps_entry *target, *next;
   ps_entry **link;
+  ps_entry *marker_next;
+  ps_entry **marker_link;
 } ps_catalog_record;
 int ps_catalog_decode_record(ps_entry *, const unsigned char *, size_t,
                              lc_error *);

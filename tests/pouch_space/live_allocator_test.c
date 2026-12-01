@@ -7211,6 +7211,13 @@ static ps_catalog_view *expect_marker(ps_space *space,
     REQUIRE(!view);
   return view;
 }
+static void expect_marker_prefix(ps_space *space, uint64_t owner,
+                                 unsigned char first, int expected,
+                                 lc_error *e) {
+  int present;
+  ok(ps_catalog_marker_prefix_present(space, owner, first, &present, e), e);
+  REQUIRE(present == expected);
+}
 static void inline_catalog_markers(void) {
   lc_error e = {0};
   durable_gate gate = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
@@ -7238,9 +7245,13 @@ static void inline_catalog_markers(void) {
   REQUIRE(!pthread_create(&thread, NULL, publish_marker_edit, &edit));
   wait_catalog_sync(&gate);
   expect_marker(b, NULL, 0, &e);
+  expect_marker_prefix(b, 88, 'm', 0, &e);
   capture_put(b, 11, 65);
   finish_catalog_sync(&gate, thread);
   old = expect_marker(b, &one, 1, &e);
+  expect_marker_prefix(b, 88, 'm', 1, &e);
+  expect_marker_prefix(b, 88, 'n', 0, &e);
+  expect_marker_prefix(b, 89, 'm', 0, &e);
   ok(ps_catalog_view_info(old, &info, &e), &e);
   REQUIRE(info.id == edit.current.id && !info.stream.kind);
 
@@ -7252,6 +7263,7 @@ static void inline_catalog_markers(void) {
   REQUIRE(!pthread_create(&thread, NULL, publish_marker_edit, &edit));
   wait_catalog_sync(&gate);
   ps_catalog_view_close(expect_marker(a, &one, 1, &e));
+  expect_marker_prefix(a, 88, 'm', 1, &e);
   REQUIRE(ps_catalog_remove(a, 88, PS_CATALOG_MARKER, "marker", 6,
                             &info.revision, &e) == LC_ERR_INVALID);
   lc_error_cleanup(&e);
@@ -7261,6 +7273,7 @@ static void inline_catalog_markers(void) {
           info.revision.incarnation != edit.current.revision.incarnation);
   ok(ps_checkpoint(a, &e), &e);
   latest = expect_marker(b, large, PS_CATALOG_MARKER_MAX, &e);
+  expect_marker_prefix(b, 88, 'm', 1, &e);
   expect_marker_view(old, &one, 1, &e);
 
   gate.entered = gate.released = 0;
@@ -7270,11 +7283,14 @@ static void inline_catalog_markers(void) {
   REQUIRE(!pthread_create(&thread, NULL, publish_marker_edit, &edit));
   wait_catalog_sync(&gate);
   ps_catalog_view_close(expect_marker(b, large, PS_CATALOG_MARKER_MAX, &e));
+  expect_marker_prefix(b, 88, 'm', 1, &e);
   capture_put(b, 13, 65);
   finish_catalog_sync(&gate, thread);
   expect_marker(b, NULL, 0, &e);
+  expect_marker_prefix(b, 88, 'm', 0, &e);
   ok(ps_checkpoint(b, &e), &e);
   expect_marker(a, NULL, 0, &e);
+  expect_marker_prefix(a, 88, 'm', 0, &e);
   expect_marker_view(latest, large, PS_CATALOG_MARKER_MAX, &e);
   expect_marker_view(old, &one, 1, &e);
   ps_catalog_view_close(latest);
@@ -7287,6 +7303,7 @@ static void inline_catalog_markers(void) {
   ok(ps_close(b, &e), &e);
   ok(ps_open(path, 0, NULL, &a, &e), &e);
   ps_catalog_view_close(expect_marker(a, large, PS_CATALOG_MARKER_MAX, &e));
+  expect_marker_prefix(a, 88, 'm', 1, &e);
   expect_value(a, key(11), 65, 11);
   expect_value(a, key(12), 65, 12);
   expect_value(a, key(13), 65, 13);
@@ -7326,10 +7343,15 @@ static void catalog_workspace_with_peer_writer(void) {
                              value, PS_CATALOG_MARKER_MAX, &info, &e),
        &e);
   }
+  expect_marker_prefix(catalog, 88, 'o', 1, &e);
+  expect_marker_prefix(catalog, 88, 'm', 0, &e);
   ok(ps_catalog_put_marker(catalog, NULL, 88, "marker", 6, NULL, value,
                            PS_CATALOG_MARKER_MAX, &info, &e),
      &e);
   ok(ps_checkpoint(catalog, &e), &e);
+  expect_marker_prefix(writer, 88, 'o', 1, &e);
+  expect_marker_prefix(writer, 88, 'm', 1, &e);
+  expect_marker_prefix(writer, 89, 'm', 0, &e);
   for (ps_meta_page *page = catalog->pages; page; page = page->next) {
     overflow |= page->run.offset >= PS_DATA;
     REQUIRE(page->run.offset + PS_PAGE <= offset ||

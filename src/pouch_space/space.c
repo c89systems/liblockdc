@@ -7450,8 +7450,10 @@ static void projection_entries(ps_space *s, ps_space *v) {
       run->owned_prev = run->owned_next = NULL;
       run->owned_linked = 0;
     }
-    if (p->catalog)
+    if (p->catalog) {
       p->catalog->link = NULL;
+      p->catalog->marker_link = NULL;
+    }
     if (p->state != 0) {
       lc_free_with_allocator(NULL, p->deletion_reserve);
       p->deletion_reserve = NULL;
@@ -7527,6 +7529,8 @@ static void projection_entries(ps_space *s, ps_space *v) {
       record->writer = q->catalog->writer;
       record->target = projected(q->catalog->target);
       record->next = projected(q->catalog->next);
+      record->marker_next = projected(q->catalog->marker_next);
+      record->marker_link = NULL;
     }
     if (dest != q) {
       q->all_next = consumed;
@@ -7549,6 +7553,10 @@ static void projection_entries(ps_space *s, ps_space *v) {
     *link = projected(*link);
     for (; (p = *link) != NULL; link = &p->catalog->next)
       p->catalog->link = link;
+    link = &v->catalogs.marker_buckets[i];
+    *link = projected(*link);
+    for (; (p = *link) != NULL; link = &p->catalog->marker_next)
+      p->catalog->marker_link = link;
   }
   for (p = s->entries; p; p = p->all_next) {
     p->all_link = p == s->entries ? &s->entries : p->all_link;

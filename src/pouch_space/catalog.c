@@ -43,6 +43,11 @@ static ps_entry *named(ps_space *s, uint64_t owner, unsigned int kind,
       return p;
   return NULL;
 }
+static ps_entry **marker_bucket(ps_space *s, uint64_t owner,
+                                unsigned char first) {
+  uint64_t hash = name_hash(owner, PS_CATALOG_MARKER, &first, 1);
+  return &s->catalogs.marker_buckets[hash & (s->catalogs.capacity - 1)];
+}
 static void link_name(ps_space *s, ps_entry *p) {
   ps_catalog_record *r = p->catalog;
   ps_entry **bucket =
@@ -52,6 +57,14 @@ static void link_name(ps_space *s, ps_entry *p) {
   if (r->next)
     r->next->catalog->link = &r->next;
   *bucket = p;
+  if (r->kind == PS_CATALOG_MARKER) {
+    bucket = marker_bucket(s, p->key.owner, r->name[0]);
+    r->marker_next = *bucket;
+    r->marker_link = bucket;
+    if (r->marker_next)
+      r->marker_next->catalog->marker_link = &r->marker_next;
+    *bucket = p;
+  }
   ++s->catalogs.count;
 }
 void ps_catalog_unlink(ps_space *s, ps_entry *p) {
@@ -63,36 +76,37 @@ void ps_catalog_unlink(ps_space *s, ps_entry *p) {
     r->next->catalog->link = r->link;
   r->next = NULL;
   r->link = NULL;
+  if (r->marker_link) {
+    *r->marker_link = r->marker_next;
+    if (r->marker_next)
+      r->marker_next->catalog->marker_link = r->marker_link;
+    r->marker_next = NULL;
+    r->marker_link = NULL;
+  }
   --s->catalogs.count;
 }
 static int reserve_index(ps_space *s, lc_error *e) {
-  ps_entry **buckets, *p, *next;
+  ps_entry **buckets, **previous = s->catalogs.buckets, *p, *next;
   size_t capacity, i, old = s->catalogs.capacity;
   if (old && s->catalogs.count < old - old / 4)
     return LC_OK;
   capacity = old ? old * 2 : 16;
-  if (capacity < old || capacity > (size_t)-1 / sizeof(*buckets))
+  if (capacity < old || capacity > (size_t)-1 / sizeof(*buckets) / 2)
     return cat_error(e, LC_ERR_NOMEM, "catalog name index too large");
-  buckets = lc_calloc_with_allocator(NULL, capacity, sizeof(*buckets));
+  buckets = lc_calloc_with_allocator(NULL, 2 * capacity, sizeof(*buckets));
   if (!buckets)
     return cat_error(e, LC_ERR_NOMEM, "cannot grow catalog name index");
-  for (i = 0; i < old; ++i) {
-    for (p = s->catalogs.buckets[i]; p; p = next) {
-      next = p->catalog->next;
-      p->catalog->next = buckets[p->catalog->hash & (capacity - 1)];
-      buckets[p->catalog->hash & (capacity - 1)] = p;
-    }
-  }
-  lc_free_with_allocator(NULL, s->catalogs.buckets);
   s->catalogs.buckets = buckets;
+  s->catalogs.marker_buckets = buckets + capacity;
   s->catalogs.capacity = capacity;
-  for (i = 0; i < capacity; ++i) {
-    ps_entry **link = &buckets[i];
-    while (*link) {
-      (*link)->catalog->link = link;
-      link = &(*link)->catalog->next;
+  s->catalogs.count = 0;
+  for (i = 0; i < old; ++i) {
+    for (p = previous[i]; p; p = next) {
+      next = p->catalog->next;
+      link_name(s, p);
     }
   }
+  lc_free_with_allocator(NULL, previous);
   return LC_OK;
 }
 static int attach_record(ps_entry *p, unsigned int kind, const void *name,
@@ -674,25 +688,20 @@ int ps_catalog_marker_prefix_present(ps_space *s, uint64_t owner,
                                      unsigned char first, int *out,
                                      lc_error *e) {
   ps_coordination_guard *guard;
+  ps_entry *p;
   uint64_t prefix;
-  size_t i;
   int rc;
   *out = 0;
   pthread_mutex_lock(&s->mutex);
   rc = ps_internal_observe_begin(s, &guard, e);
   prefix = __atomic_load_n(&s->durable_sequence, __ATOMIC_ACQUIRE);
-  for (i = 0; rc == LC_OK && !*out && i < s->catalogs.capacity; ++i) {
-    ps_entry *p;
-    for (p = s->catalogs.buckets[i]; p; p = p->catalog->next) {
-      const ps_catalog_record *record = p->catalog;
-      if (p->key.owner == owner && record->kind == PS_CATALOG_MARKER &&
-          record->length && record->name[0] == first &&
+  if (rc == LC_OK && s->catalogs.capacity)
+    for (p = *marker_bucket(s, owner, first); p; p = p->catalog->marker_next)
+      if (p->key.owner == owner && p->catalog->name[0] == first &&
           visible(p, prefix, s->peer_durable)) {
         *out = 1;
         break;
       }
-    }
-  }
   rc = ps_internal_capture_end(s, guard, rc, e);
   pthread_mutex_unlock(&s->mutex);
   return rc;
