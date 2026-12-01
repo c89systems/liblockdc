@@ -51,7 +51,7 @@ struct ps_namespace_view {
   size_t matched_slots;
   lc_pouch_generation acknowledged;
   enum ps_checkpoint_capture_mode capture;
-  int suffix, registered, incremental, validate_history;
+  int suffix, registered, incremental, history, validate_history;
 };
 typedef struct namespace_observation {
   lc_pouch_storage_namespace_info projection;
@@ -1747,6 +1747,7 @@ static int view_open(ps_namespace *ns,
   view->capture = capture;
   view->refresh = refresh;
   view->suffix = expected != NULL || history;
+  view->history = history;
   ps_namespace_retain(ns);
   observed.view = view;
   observed.expected = expected;
@@ -1770,7 +1771,7 @@ static int view_open(ps_namespace *ns,
   if (rc == LC_OK) {
     if (expected || history)
       ps_key_checkpoint_info(d->checkpoint, &view->coverage);
-    else
+    if (!expected && (!history || view->coverage.state_index > *acknowledged))
       rc = ps_key_checkpoint_capture(d->checkpoint, capture, &view->metadata,
                                      &view->coverage, e);
   }
@@ -2016,20 +2017,25 @@ typedef struct checkpoint_visit {
   const lc_pouch_storage_state_refresh *refresh;
   void *context;
 } checkpoint_visit;
+static int read_checkpoint_slot(ps_key key, ps_reader *reader,
+                                const lc_allocator *allocator,
+                                lc_pouch_state_entry *record, lc_error *e) {
+  char leaf[PS_NS_LEAF_BYTES];
+  if (!lc_pouch_namespace_format_snapshot_leaf(key.key, leaf, sizeof(leaf)))
+    return failure(e, LC_ERR_PROTOCOL, "invalid checkpoint slot label");
+  return ps_checkpoint_record_read(reader, allocator, leaf, record, e);
+}
 static int visit_checkpoint_slot(void *context, ps_key key, ps_reader *reader,
                                  lc_error *e) {
   checkpoint_visit *selected = context;
   lc_allocator allocator = {0};
   lc_pouch_state_entry record = {0};
-  char leaf[PS_NS_LEAF_BYTES];
   int rc;
   if (key.kind == PS_NAMESPACE_CHECKPOINT ||
       (selected->capture == PS_CHECKPOINT_CAPTURE_STATE &&
        key.kind == PS_KEY_DECISION))
     return LC_OK;
-  if (!lc_pouch_namespace_format_snapshot_leaf(key.key, leaf, sizeof(leaf)))
-    return failure(e, LC_ERR_PROTOCOL, "invalid checkpoint slot label");
-  rc = ps_checkpoint_record_read(reader, &allocator, leaf, &record, e);
+  rc = read_checkpoint_slot(key, reader, &allocator, &record, e);
   if (rc == LC_OK) {
     if (selected->refresh)
       rc = selected->refresh->selected(selected->context, key.key, &record, e);
@@ -2039,6 +2045,104 @@ static int visit_checkpoint_slot(void *context, ps_key key, ps_reader *reader,
   lc_pouch_state_entry_cleanup(&allocator, &record);
   return rc;
 }
+
+typedef struct history_slot {
+  lc_pouch_generation sequence;
+  size_t position;
+} history_slot;
+typedef struct history_replay {
+  const ps_namespace_view *view;
+  ps_namespace_record_fn visit;
+  void *context;
+  history_slot *slots;
+  size_t count, next;
+  lc_pouch_generation seen;
+  int loaded;
+} history_replay;
+
+static int read_history_slot(const ps_values *values, size_t position,
+                             lc_pouch_state_entry *record, lc_error *e) {
+  lc_allocator allocator = {0};
+  ps_reader *reader = NULL;
+  ps_key key;
+  ps_ref ref;
+  uint64_t bytes;
+  int rc = ps_values_info(values, position, &key, &ref, &bytes, e);
+  if (rc != LC_OK || key.kind == PS_NAMESPACE_CHECKPOINT)
+    return rc;
+  rc = ps_values_read_open(values, position, &reader, e);
+  if (rc == LC_OK)
+    rc = read_checkpoint_slot(key, reader, &allocator, record, e);
+  ps_reader_close(reader);
+  return rc;
+}
+
+static int history_slot_order(const void *a, const void *b) {
+  const history_slot *left = a, *right = b;
+  return left->sequence < right->sequence ? -1
+                                          : left->sequence != right->sequence;
+}
+
+/* Intact stream history needs no checkpoint reads. On the first gap, keep
+ * only the order of eligible slots and reopen a record when it is emitted. */
+static int load_history_slots(history_replay *history, lc_error *e) {
+  const ps_namespace_view *view = history->view;
+  size_t i, count = ps_values_count(view->metadata);
+  int rc = LC_OK;
+  history->loaded = 1;
+  if (!count)
+    return LC_OK;
+  history->slots =
+      lc_calloc_with_allocator(NULL, count, sizeof(*history->slots));
+  if (!history->slots)
+    return failure(e, LC_ERR_NOMEM, "cannot order checkpoint history slots");
+  for (i = 0; rc == LC_OK && i < count; ++i) {
+    lc_pouch_state_entry record = {0};
+    rc = read_history_slot(view->metadata, i, &record, e);
+    if (rc == LC_OK && record.index_seq > history->seen &&
+        record.index_seq <= view->coverage.state_index &&
+        record.record_type != LC_POUCH_STATE_RECORD_HIGH_WATER) {
+      history_slot *slot = &history->slots[history->count++];
+      slot->sequence = record.index_seq;
+      slot->position = i;
+    }
+    lc_pouch_state_entry_cleanup(NULL, &record);
+  }
+  if (rc == LC_OK && history->count > 1)
+    qsort(history->slots, history->count, sizeof(*history->slots),
+          history_slot_order);
+  return rc;
+}
+
+static int visit_history_through(history_replay *history,
+                                 lc_pouch_generation limit, lc_error *e) {
+  const ps_namespace_view *view = history->view;
+  int rc = LC_OK;
+  if (limit <= history->seen)
+    return LC_OK;
+  if (!history->loaded)
+    rc = load_history_slots(history, e);
+  while (rc == LC_OK && history->next < history->count) {
+    const history_slot *slot = &history->slots[history->next];
+    lc_pouch_state_entry record = {0};
+    if (slot->sequence > limit)
+      break;
+    ++history->next;
+    if (slot->sequence <= history->seen)
+      continue;
+    if (view->validate_history && slot->sequence - history->seen != 1)
+      return history_unavailable(view, e);
+    rc = read_history_slot(view->metadata, slot->position, &record, e);
+    if (rc == LC_OK)
+      rc = history->visit(history->context, 0, &record, e);
+    lc_pouch_state_entry_cleanup(NULL, &record);
+    history->seen = slot->sequence;
+  }
+  if (rc == LC_OK && view->validate_history && history->seen < limit)
+    rc = history_unavailable(view, e);
+  return rc;
+}
+
 static int view_visit(ps_namespace_view *view, int verify, int selected,
                       ps_namespace_record_fn visit, void *context,
                       lc_error *e) {
@@ -2048,7 +2152,7 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
   uint64_t cursor, inner, next;
   ps_frame frame;
   size_t i;
-  lc_pouch_generation seen;
+  history_replay history = {0};
   int rc = LC_OK, found, truncated;
   static const lc_pouch_record_io_ops ops = {
       replay_read, NULL, NULL, NULL, NULL, namespace_replay_protection};
@@ -2058,7 +2162,12 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
   if (!view || !visit)
     return failure(e, LC_ERR_INVALID,
                    "namespace replay requires view and callback");
-  seen = view->acknowledged;
+  if (view->history && (view->metadata || view->validate_history)) {
+    history.view = view;
+    history.visit = visit;
+    history.context = context;
+    history.seen = view->acknowledged;
+  }
   memset(&input, 0, sizeof(input));
   io.ops = &ops;
   io.context = &input;
@@ -2097,12 +2206,9 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         if (rc == LC_OK && !found)
           rc = failure(e, LC_ERR_PROTOCOL,
                        "namespace canonical prefix is incomplete");
-        /* Prove coverage when compaction removed any canonical history. */
-        if (rc == LC_OK && view->validate_history && record.index_seq > seen) {
-          if (record.index_seq - seen != 1)
-            rc = history_unavailable(view, e);
-          else
-            seen = record.index_seq;
+        if (rc == LC_OK && history.view && record.index_seq > history.seen) {
+          rc = visit_history_through(&history, record.index_seq - 1, e);
+          history.seen = record.index_seq;
         }
         if (rc == LC_OK)
           rc = visit(context, c->id, &record, e);
@@ -2116,9 +2222,9 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         cursor = inner;
     }
   }
-  if (rc == LC_OK && view->validate_history &&
-      seen < view->coverage.state_index)
-    rc = history_unavailable(view, e);
+  if (rc == LC_OK && history.view)
+    rc = visit_history_through(&history, view->coverage.state_index, e);
+  lc_free_with_allocator(NULL, history.slots);
   lc_pouch_state_entry_cleanup(&allocator, &record);
   lc_free_with_allocator(NULL, scratch);
   lc_free_with_allocator(NULL, input.buffer);

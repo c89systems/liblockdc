@@ -53,7 +53,7 @@ static void check(int rc, lc_error *e) {
 }
 
 typedef struct private_open {
-  int create, sealed;
+  int create, sealed, durable;
 } private_open;
 
 static int private_store(void *arg, const char *path, const lc_allocator *a,
@@ -62,13 +62,17 @@ static int private_store(void *arg, const char *path, const lc_allocator *a,
   const private_open *open = arg;
   ps_pouch_state_options options = {0};
   options.logical = *logical;
+  if (open->durable)
+    options.logical.durable_sync = 1;
   options.seal_metadata = open->sealed;
   options.grow_on_write = 1;
   return ps_pouch_state_open(path, open->create, a, &options, out, e);
 }
 
-static lc_client *open_store(const char *endpoint, const char *crypto_key,
-                             int private_format, int create, lc_error *e) {
+static lc_client *open_store_with_sync(const char *endpoint,
+                                       const char *crypto_key,
+                                       int private_format, int create,
+                                       int durable, lc_error *e) {
   lc_client_config config;
   lc_client *client = NULL;
   private_open open = {0};
@@ -79,6 +83,7 @@ static lc_client *open_store(const char *endpoint, const char *crypto_key,
   config.pouch_crypto_key = crypto_key;
   open.create = create;
   open.sealed = private_format == 1;
+  open.durable = durable;
   if (private_format)
     check(lc_client_open_with_pouch_factory(&config, private_store, &open,
                                             &client, e),
@@ -86,6 +91,12 @@ static lc_client *open_store(const char *endpoint, const char *crypto_key,
   else
     check(lc_client_open(&config, &client, e), e);
   return client;
+}
+
+static lc_client *open_store(const char *endpoint, const char *crypto_key,
+                             int private_format, int create, lc_error *e) {
+  return open_store_with_sync(endpoint, crypto_key, private_format, create, 0,
+                              e);
 }
 
 static void write_or_verify(lc_client *client, int write, int staged,
@@ -980,14 +991,21 @@ static void upgrade_store(const char *endpoint, const char *store,
           "Repeated upgrade replaced a current-format store");
 }
 
-static void write_history_value(lc_pouch *pouch, const char *name,
-                                const void *value, size_t size, lc_error *e) {
+static void write_history_key(lc_pouch *pouch, const char *name,
+                              const char *state_key, const void *value,
+                              size_t size, lc_error *e) {
   lc_pouch_state_write_result result = {0};
   lc_source *source = NULL;
   check(lc_source_from_memory(value, size, &source, e), e);
-  check(lc_pouch_state_write(pouch, name, key, source, NULL, &result, e), e);
+  check(lc_pouch_state_write(pouch, name, state_key, source, NULL, &result, e),
+        e);
   lc_pouch_state_write_result_cleanup(&pouch->allocator, &result);
   lc_source_close(source);
+}
+
+static void write_history_value(lc_pouch *pouch, const char *name,
+                                const void *value, size_t size, lc_error *e) {
+  write_history_key(pouch, name, key, value, size, e);
 }
 
 static lc_history_consumer *history_consumer(lc_client *client,
@@ -1004,13 +1022,24 @@ static lc_history_consumer *history_consumer(lc_client *client,
   return consumer;
 }
 
+enum sparse_checkpoint {
+  SPARSE_STREAM_ONLY,
+  SPARSE_CHECKPOINT_TAIL,
+  SPARSE_CHECKPOINT_INTERLEAVED
+};
+
 typedef struct upgrade_history {
   lc_pouch *pouch;
   ps_namespace *ns;
   lc_index_seq ack;
   unsigned int versions;
   unsigned int expected;
+  enum sparse_checkpoint checkpoint;
 } upgrade_history;
+
+static const char checkpoint_history_key[] = "checkpoint-history-key";
+static const char following_history_key[] = "following-history-key";
+static const unsigned char history_metadata[] = "{\"phase\":\"checkpoint\"}";
 
 static int verify_history_value(void *arg, uint64_t id,
                                 const lc_pouch_state_entry *entry,
@@ -1020,14 +1049,46 @@ static int verify_history_value(void *arg, uint64_t id,
   lc_sink *sink = NULL;
   const void *bytes;
   size_t size;
-  unsigned int kind;
+  unsigned int kind, ordinal, bit;
+  int checkpoint_metadata = 0;
+  char expected_body;
   uint64_t source;
   (void)id;
-  if (!entry->key || strcmp(entry->key, key) || !entry->found)
+  if (!entry->key || !entry->found ||
+      (strcmp(entry->key, key) &&
+       (history->checkpoint != SPARSE_CHECKPOINT_INTERLEAVED ||
+        (strcmp(entry->key, checkpoint_history_key) &&
+         strcmp(entry->key, following_history_key)))))
     return LC_OK;
   require(entry->index_seq > history->ack &&
               entry->index_seq <= history->ack + history->expected,
           "Unexpected history record after upgrade");
+  ordinal = (unsigned int)(entry->index_seq - history->ack);
+  bit = 1U << ordinal;
+  if (history->checkpoint && !(history->versions & bit))
+    require(history->versions == bit - 2,
+            "Upgrade changed the order of pending history");
+  expected_body = (char)('w' + ordinal);
+  if (history->checkpoint == SPARSE_CHECKPOINT_TAIL && ordinal == 3) {
+    checkpoint_metadata = 1;
+    expected_body = 'y';
+  } else if (history->checkpoint == SPARSE_CHECKPOINT_INTERLEAVED) {
+    static const char *const keys[] = {key,
+                                       key,
+                                       checkpoint_history_key,
+                                       checkpoint_history_key,
+                                       key,
+                                       following_history_key};
+    require(!strcmp(entry->key, keys[ordinal - 1]),
+            "Upgrade changed the key for a pending sequence");
+    checkpoint_metadata = ordinal == 4 || ordinal == 5;
+    expected_body = "xyqqyz"[ordinal - 1];
+  }
+  if (checkpoint_metadata)
+    require(entry->metadata_length == sizeof(history_metadata) - 1 &&
+                !memcmp(entry->metadata, history_metadata,
+                        sizeof(history_metadata) - 1),
+            "Upgrade lost the checkpoint-only metadata");
   require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
                                          &kind, &source),
           "Invalid migrated history body source");
@@ -1041,10 +1102,9 @@ static int verify_history_value(void *arg, uint64_t id,
             ps_namespace_read_input(window), entry, sink, e),
         e);
   check(lc_sink_memory_bytes(sink, &bytes, &size, e), e);
-  require(size == 1 && *(const char *)bytes ==
-                           (char)('w' + entry->index_seq - history->ack),
+  require(size == 1 && *(const char *)bytes == expected_body,
           "Pinned historical value changed during upgrade");
-  history->versions |= 1U << (entry->index_seq - history->ack);
+  history->versions |= bit;
   lc_sink_close(sink);
   ps_namespace_read_close(window);
   return LC_OK;
@@ -1243,15 +1303,19 @@ static void upgrade_reclaimed_history(const char *endpoint, const char *store,
 
 static void upgrade_sparse_history(const char *endpoint, const char *store,
                                    const char *crypto_key, int rotate,
-                                   int missing, lc_error *e) {
+                                   int missing, enum sparse_checkpoint mode,
+                                   lc_error *e) {
   const size_t size = 768 * 1024;
   ps_pouch_compaction_result result = {0};
   ps_namespace_status before, compacted, staged;
   lc_history_consumer_position position;
-  upgrade_history history = {.expected = rotate ? 3 : 2};
+  int interleaved = mode == SPARSE_CHECKPOINT_INTERLEAVED;
+  upgrade_history history = {.expected = interleaved ? 6 : 2 + rotate + mode,
+                             .checkpoint = mode};
   lc_client_handle *runtime = NULL;
   ps_namespace_view *view = NULL;
-  lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
+  lc_client *client = open_store_with_sync(endpoint, crypto_key, 2, 1,
+                                           mode != SPARSE_STREAM_ONLY, e);
   lc_history_consumer *consumer;
   unsigned char *body = malloc(size);
   require(body != NULL, "Cannot allocate sparse history fixture");
@@ -1275,10 +1339,39 @@ static void upgrade_sparse_history(const char *endpoint, const char *store,
   history.ack = position.acknowledged_index_seq;
   write_history_value(runtime->pouch, "lagging", "x", 1, e);
   write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  if (interleaved)
+    write_history_key(runtime->pouch, "lagging", checkpoint_history_key, "q", 1,
+                      e);
   check(ps_namespace_status_get(history.ns, &staged, e), e);
   require(staged.active_segment == compacted.active_segment &&
               staged.tail > compacted.tail,
           "Pending versions must share the repacked segment");
+  if (mode != SPARSE_STREAM_ONLY) {
+    lc_pouch_state_write_options update = {0};
+    int i;
+    update.has_metadata = 1;
+    update.metadata = history_metadata;
+    update.metadata_length = sizeof(history_metadata) - 1;
+    for (i = 0; i <= interleaved; ++i) {
+      lc_pouch_state_write_result write = {0};
+      ps_namespace_status updated;
+      const char *state_key = interleaved && !i ? checkpoint_history_key : key;
+      check(lc_pouch_state_update_metadata(runtime->pouch, "lagging", state_key,
+                                           &update, &write, e),
+            e);
+      check(ps_namespace_status_get(history.ns, &updated, e), e);
+      require(updated.active_segment == staged.active_segment &&
+                  updated.tail == staged.tail &&
+                  updated.covered_offset == staged.tail &&
+                  write.index_seq ==
+                      position.current_index_seq + 3 + interleaved + i,
+              "Fixture must persist the update solely in the checkpoint");
+      lc_pouch_state_write_result_cleanup(&runtime->allocator, &write);
+    }
+    if (interleaved)
+      write_history_key(runtime->pouch, "lagging", following_history_key, "z",
+                        1, e);
+  }
   if (rotate) {
     runtime->pouch->segment_target_bytes = 65536;
     write_history_value(runtime->pouch, "lagging", "z", 1, e);
@@ -1449,8 +1542,18 @@ int main(int argc, char **argv) {
   int compacted = !strcmp(mode, "--upgrade-compacted");
   int checkpoint_history = !strcmp(mode, "--upgrade-compacted-checkpoint");
   int rotated = !strcmp(mode, "--upgrade-sparse-history-rotated");
-  int missing_history = !strcmp(mode, "--upgrade-sparse-history-missing");
-  int sparse_history = rotated || missing_history ||
+  int checkpoint_missing =
+      !strcmp(mode, "--upgrade-sparse-history-checkpoint-missing");
+  int missing_history =
+      checkpoint_missing || !strcmp(mode, "--upgrade-sparse-history-missing");
+  enum sparse_checkpoint sparse_mode =
+      !strcmp(mode, "--upgrade-sparse-history-checkpoint-interleaved")
+          ? SPARSE_CHECKPOINT_INTERLEAVED
+      : checkpoint_missing ||
+              !strcmp(mode, "--upgrade-sparse-history-checkpoint-tail")
+          ? SPARSE_CHECKPOINT_TAIL
+          : SPARSE_STREAM_ONLY;
+  int sparse_history = rotated || missing_history || sparse_mode ||
                        !strcmp(mode, "--upgrade-sparse-history-active");
   int pinned = !strcmp(mode, "--upgrade-pinned");
   int reclaimed_missing = !strcmp(mode, "--upgrade-reclaimed-history-missing");
@@ -1496,7 +1599,7 @@ int main(int argc, char **argv) {
                               &e);
     else if (sparse_history)
       upgrade_sparse_history(endpoint, store, crypto_key, rotated,
-                             missing_history, &e);
+                             missing_history, sparse_mode, &e);
     else if (reclaimed)
       upgrade_reclaimed_history(endpoint, store, crypto_key, reclaimed_missing,
                                 &e);

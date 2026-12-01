@@ -81,7 +81,8 @@ administrator set the existing lock's owner to the new account and its mode
 to `0600` in place. The inode coordinates processes using that destination.
 
 The rewrite preserves canonical state, history pinned by registered consumers,
-and collection positions and receipts. If earlier compaction removed part or
+and collection positions and receipts. History replay includes pending
+updates retained in the checkpoint. If earlier compaction removed part or
 all of a segment and replay cannot account for every pending sequence, the
 upgrade returns `pouch_history_unavailable` and leaves the original store in
 place. Before replacing the file, the upgrade preserves its owner, group,

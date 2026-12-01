@@ -187,7 +187,8 @@ void ps_namespace_read_close(ps_namespace_window *);
  * starts at the captured beginning again. */
 int ps_namespace_view_open(ps_namespace *, ps_namespace_view **, lc_error *);
 /* Retained canonical ranges for a registered history reader. An acknowledged
- * checkpoint can bound the start. Visits exclude checkpoint slots. */
+ * checkpoint can bound the start. Retained checkpoint records fill pending
+ * gaps in the stream sequence and use segment zero. */
 int ps_namespace_history_view_open(ps_namespace *,
                                    lc_pouch_generation acknowledged,
                                    ps_namespace_view **, lc_error *);

@@ -95,7 +95,8 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_upgrade_pinned
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --upgrade-pinned)
-    foreach(state IN ITEMS active rotated missing)
+    foreach(state IN ITEMS active rotated missing
+        checkpoint-tail checkpoint-interleaved checkpoint-missing)
       add_test(NAME pouch_space_metadata_upgrade_sparse_history_${state}
         COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
           --upgrade-sparse-history-${state})
@@ -250,7 +251,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_metadata_crypto_test 60 --upgrade-compacted-checkpoint)
     pouch_space_darwin_case(pouch_space_metadata_upgrade_pinned
       pouch_space_metadata_crypto_test 60 --upgrade-pinned)
-    foreach(state IN ITEMS active rotated missing)
+    foreach(state IN ITEMS active rotated missing
+        checkpoint-tail checkpoint-interleaved checkpoint-missing)
       pouch_space_darwin_case(pouch_space_metadata_upgrade_sparse_history_${state}
         pouch_space_metadata_crypto_test 60 --upgrade-sparse-history-${state})
     endforeach()
