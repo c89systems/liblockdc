@@ -102,6 +102,13 @@ if(LOCKDC_BUILD_TESTS)
       set_tests_properties(pouch_space_metadata_upgrade_sparse_history_${state}
         PROPERTIES TIMEOUT 30 LABELS "unit;local;pouch-space")
     endforeach()
+    foreach(state IN ITEMS acknowledged missing)
+      add_test(NAME pouch_space_metadata_upgrade_reclaimed_history_${state}
+        COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+          --upgrade-reclaimed-history-${state})
+      set_tests_properties(pouch_space_metadata_upgrade_reclaimed_history_${state}
+        PROPERTIES TIMEOUT 30 LABELS "unit;local;pouch-space")
+    endforeach()
     add_test(NAME pouch_space_metadata_codec
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
     add_test(NAME pouch_space_metadata_checkpoint
@@ -110,7 +117,8 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_checkpoint_shared
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --checkpoint-shared)
-    foreach(mode IN ITEMS checkpoint-torn checkpoint-bad-tag checkpoint-control compression-conversion)
+    foreach(mode IN ITEMS checkpoint-torn checkpoint-bad-tag checkpoint-control
+        checkpoint-certified compression-conversion retention-progress)
       string(REPLACE "-" "_" test_suffix "${mode}")
       add_test(NAME pouch_space_metadata_${test_suffix}
         COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --${mode})
@@ -246,6 +254,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_darwin_case(pouch_space_metadata_upgrade_sparse_history_${state}
         pouch_space_metadata_crypto_test 60 --upgrade-sparse-history-${state})
     endforeach()
+    foreach(state IN ITEMS acknowledged missing)
+      pouch_space_darwin_case(pouch_space_metadata_upgrade_reclaimed_history_${state}
+        pouch_space_metadata_crypto_test 60 --upgrade-reclaimed-history-${state})
+    endforeach()
+    pouch_space_darwin_case(pouch_space_metadata_checkpoint_certified
+      pouch_space_metadata_crypto_test 60 --checkpoint-certified)
+    pouch_space_darwin_case(pouch_space_metadata_retention_progress
+      pouch_space_metadata_crypto_test 60 --retention-progress)
     pouch_space_darwin_case(pouch_space_metadata_workspace
       pouch_space_metadata_crypto_test 60 --workspace)
     foreach(mode lifecycle root-lifetime large-offsets threads faults processes)
@@ -1143,6 +1159,13 @@ if(LOCKDC_BUILD_TESTS)
   target_compile_definitions(pouch_space_migration_restart_test PRIVATE LOCKDC_TEST_BUILD=1)
   target_link_libraries(pouch_space_migration_restart_test PRIVATE pouch_space_test_support)
   lc_configure_c_test_target(pouch_space_migration_restart_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    lc_wrap_unit_symbols(pouch_space_migration_restart_test fgetxattr fsetxattr)
+    add_test(NAME pouch_space_migration_metadata-selinux
+      COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR} metadata-selinux)
+    set_tests_properties(pouch_space_migration_metadata-selinux PROPERTIES
+      TIMEOUT 120 LABELS "unit;local;pouch-space")
+  endif()
   add_test(NAME pouch_space_migration_restart
     COMMAND pouch_space_migration_restart_test ${CMAKE_CURRENT_BINARY_DIR})
   foreach(mode IN ITEMS encrypted-exchange metadata-access metadata-optout)

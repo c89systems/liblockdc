@@ -1066,9 +1066,10 @@ static int access_failure(lc_error *e) {
 }
 
 #ifdef __linux__
-static int read_access_acl(int fd, const char *name, unsigned char **bytes,
-                           size_t *length, lc_error *e) {
-  ssize_t size = fgetxattr(fd, name, NULL, 0);
+static int read_access_attribute(int fd, const char *name,
+                                 unsigned char **bytes, size_t *length,
+                                 lc_error *e) {
+  ssize_t actual, size = fgetxattr(fd, name, NULL, 0);
   *length = 0;
   *bytes = NULL;
   if (size < 0)
@@ -1079,19 +1080,23 @@ static int read_access_acl(int fd, const char *name, unsigned char **bytes,
   if (!*bytes)
     return failure(e, LC_ERR_NOMEM, "pouch_upgrade_access",
                    "cannot allocate Pouch store access policy", NULL);
-  if (fgetxattr(fd, name, *bytes, (size_t)size) != size)
+  actual = fgetxattr(fd, name, *bytes, (size_t)size);
+  if (actual != size) {
+    if (actual >= 0)
+      errno = EIO;
     return access_failure(e);
+  }
   *length = (size_t)size;
   return LC_OK;
 }
 
-static int copy_access_acl(int source, int target, const char *name,
-                           lc_error *e) {
+static int copy_access_attribute(int source, int target, const char *name,
+                                 lc_error *e) {
   unsigned char *original = NULL, *actual = NULL;
   size_t bytes = 0, current = 0;
-  int rc = read_access_acl(source, name, &original, &bytes, e);
+  int rc = read_access_attribute(source, name, &original, &bytes, e);
   if (rc == LC_OK)
-    rc = read_access_acl(target, name, &actual, &current, e);
+    rc = read_access_attribute(target, name, &actual, &current, e);
   if (rc == LC_OK &&
       (bytes != current || (bytes && memcmp(original, actual, bytes)))) {
     if ((bytes ? fsetxattr(target, name, original, bytes, 0)
@@ -1100,7 +1105,7 @@ static int copy_access_acl(int source, int target, const char *name,
     lc_free_with_allocator(NULL, actual);
     actual = NULL;
     if (rc == LC_OK)
-      rc = read_access_acl(target, name, &actual, &current, e);
+      rc = read_access_attribute(target, name, &actual, &current, e);
     if (rc == LC_OK &&
         (bytes != current || (bytes && memcmp(original, actual, bytes)))) {
       errno = EIO;
@@ -1148,9 +1153,11 @@ static int preserve_access(int source, const struct stat *original,
     rc = access_failure(e);
 #ifdef __linux__
   if (rc == LC_OK)
-    rc = copy_access_acl(source, target, "system.posix_acl_access", e);
+    rc = copy_access_attribute(source, target, "system.posix_acl_access", e);
   if (rc == LC_OK)
-    rc = copy_access_acl(source, target, "system.nfs4_acl", e);
+    rc = copy_access_attribute(source, target, "system.nfs4_acl", e);
+  if (rc == LC_OK)
+    rc = copy_access_attribute(source, target, "security.selinux", e);
 #elif defined(__APPLE__)
   if (rc == LC_OK)
     rc = copy_extended_acl(source, target, e);

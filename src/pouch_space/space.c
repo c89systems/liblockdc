@@ -7824,14 +7824,14 @@ static int canonical_refresh(ps_space *s, checkpoint_preview *preview,
    * it.
    */
   if (rc == LC_OK &&
-      memcmp(roots + (1 - selected) * PS_ROOT_BYTES, zero, sizeof(zero))) {
+      memcmp(roots + (1 - selected) * bytes, zero, sizeof(zero))) {
     ps_readiness_begin(s, PS_READINESS_ROOT);
     rc = transfer(s, zero, sizeof(zero), (uint64_t)(1 - selected) * PS_PAGE, 1,
                   error);
   }
   if (rc == LC_OK &&
       (!s->readiness || certificate.root < v->generation ||
-       memcmp(roots + (1 - selected) * PS_ROOT_BYTES, zero, sizeof(zero)))) {
+       memcmp(roots + (1 - selected) * bytes, zero, sizeof(zero)))) {
     int fence_journal = retiring_journal && root_selects_on_retire(root);
     uint64_t prepared = ps_readiness_issued_tickets(s);
     if (fence_journal)

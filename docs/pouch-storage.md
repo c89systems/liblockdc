@@ -81,11 +81,12 @@ administrator set the existing lock's owner to the new account and its mode
 to `0600` in place. The inode coordinates processes using that destination.
 
 The rewrite preserves canonical state, history pinned by registered consumers,
-and collection positions and receipts. If replay cannot account for every
-pending sequence after omitting a repacked prefix, the upgrade returns
-`pouch_history_unavailable` and leaves the original store in place. It copies
-the file owner, group, permissions, and access ACL before replacing the file.
-If it cannot preserve the access policy, the original stays in place.
+and collection positions and receipts. If earlier compaction removed part or
+all of a segment and replay cannot account for every pending sequence, the
+upgrade returns `pouch_history_unavailable` and leaves the original store in
+place. Before replacing the file, the upgrade preserves its owner, group,
+permissions, access ACL, and SELinux label on Linux. If it cannot preserve
+the access policy, the original stays in place.
 Already-current containers open without a rewrite.
 Set `disable_migration=true` to receive `pouch_migration_disabled` when an
 open requires the upgrade. A later open can retry an interrupted preparation

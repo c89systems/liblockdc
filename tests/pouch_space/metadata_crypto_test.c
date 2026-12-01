@@ -461,6 +461,128 @@ static void verify_checkpoint_control(const char *store, const char *secret,
   lc_pouch_crypto_close(crypto);
 }
 
+typedef struct checkpoint_operations {
+  unsigned int writes, syncs;
+} checkpoint_operations;
+
+static ssize_t count_checkpoint_write(void *arg, int fd, const void *bytes,
+                                      size_t count, off_t offset) {
+  checkpoint_operations *operations = arg;
+  ++operations->writes;
+  return ps_native_io.write(NULL, fd, bytes, count, offset);
+}
+
+static int count_checkpoint_sync(void *arg, int fd) {
+  checkpoint_operations *operations = arg;
+  ++operations->syncs;
+  return ps_native_io.sync(NULL, fd);
+}
+
+static void verify_certified_checkpoints(const char *store,
+                                         const char *crypto_key, lc_error *e) {
+  lc_pouch_crypto_open_options crypto_options = {.key_string = crypto_key};
+  lc_pouch_crypto *crypto = NULL;
+  ps_options options = {.shared = 1};
+  ps_space *writer = NULL, *peer = NULL;
+  ps_catalog_info created;
+  checkpoint_operations operations;
+  ps_io observer = ps_native_io;
+  unsigned int i, slots = 0;
+  check(lc_pouch_crypto_open(NULL, &crypto_options, &crypto, NULL, e), e);
+  options.metadata_crypto = crypto;
+  check(ps_open(store, 1, &options, &writer, e), e);
+  observer.context = &operations;
+  observer.write = count_checkpoint_write;
+  observer.sync = count_checkpoint_sync;
+  memset(&operations, 0, sizeof(operations));
+  options.io = &observer;
+  check(ps_open(store, 0, &options, &peer, e), e);
+  for (i = 0; i < 4; ++i) {
+    char name[] = "checkpoint-0";
+    ps_catalog_view *view = NULL;
+    name[sizeof(name) - 2] += (char)i;
+    check(ps_catalog_create_namespace(writer, name, strlen(name), &created, e),
+          e);
+    check(ps_checkpoint(writer, e), e);
+    memset(&operations, 0, sizeof(operations));
+    check(ps_refresh(peer, e), e);
+    check(ps_catalog_get(peer, 0, PS_CATALOG_NAMESPACE, name, strlen(name),
+                         &view, e),
+          e);
+    require(view && peer->generation == writer->generation &&
+                peer->root == writer->root,
+            "Peer did not adopt the certified checkpoint");
+    require(!operations.writes && !operations.syncs,
+            "Certified checkpoint adoption must not write or sync");
+    slots |= 1U << peer->root;
+    ps_catalog_view_close(view);
+  }
+  require(slots == 3, "Certified adoption must cover both root slots");
+  check(ps_close(peer, e), e);
+  check(ps_close(writer, e), e);
+  lc_pouch_crypto_close(crypto);
+}
+
+static void require_retention_work(lc_pouch *pouch, ps_namespace *bound,
+                                   const lc_pouch_retention_work *expected,
+                                   lc_error *e) {
+  lc_pouch_retention_work work = {0};
+  check(ps_namespace_retention_work_load(bound, &pouch->allocator, &work, e),
+        e);
+  require(work.present && work.phase == expected->phase &&
+              work.fencing_token == expected->fencing_token &&
+              work.state_version == expected->state_version &&
+              !strcmp(work.txn_id, expected->txn_id) &&
+              !strcmp(work.key, expected->key),
+          "Retention identity or progress changed");
+  lc_pouch_retention_work_cleanup(pouch, &work);
+}
+
+static void verify_retention_progress(const char *store, const char *crypto_key,
+                                      lc_error *e) {
+  ps_pouch_state_options options = {
+      .seal_metadata = 1, .grow_on_write = 1, .defer_workers = 1};
+  lc_pouch_retention_work work = {.present = 1,
+                                  .phase = LC_POUCH_RETENTION_ACTIVE,
+                                  .key = (char *)key,
+                                  .txn_id = "00000000000000000010"};
+  lc_pouch *pouch = NULL;
+  ps_namespace *bound = NULL;
+  options.logical.crypto_key = crypto_key;
+  options.logical.durable_sync = 1;
+  check(ps_pouch_state_open(store, 1, NULL, &options, &pouch, e), e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), ns, 1, &bound, e),
+        e);
+  check(ps_namespace_retention_hint_ensure(bound, e), e);
+  check(ps_namespace_retention_work_store(bound, &work, e), e);
+  work.fencing_token = UINT64_C(0x1122334455667788);
+  work.state_version = UINT64_C(0x1234567890abcdef);
+  check(ps_namespace_retention_work_store(bound, &work, e), e);
+  require_retention_work(pouch, bound, &work, e);
+  check(ps_checkpoint(ps_root_space(ps_pouch_state_root(pouch)), e), e);
+  ps_namespace_release(bound);
+  lc_pouch_close(pouch);
+  require(!contains(store, "LCPSRTPR"),
+          "Encrypted checkpoint contains plaintext retention progress");
+
+  check(ps_pouch_state_open(store, 0, NULL, &options, &pouch, e), e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), ns, 0, &bound, e),
+        e);
+  require_retention_work(pouch, bound, &work, e);
+  work.phase = LC_POUCH_RETENTION_FINISHED;
+  check(ps_namespace_retention_work_store(bound, &work, e), e);
+  require_retention_work(pouch, bound, &work, e);
+  ps_namespace_release(bound);
+  lc_pouch_close(pouch);
+
+  check(ps_pouch_state_open(store, 0, NULL, &options, &pouch, e), e);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), ns, 0, &bound, e),
+        e);
+  require_retention_work(pouch, bound, &work, e);
+  ps_namespace_release(bound);
+  lc_pouch_close(pouch);
+}
+
 typedef struct checkpoint_fault {
   int armed, bad_tag, hit;
 } checkpoint_fault;
@@ -1039,6 +1161,86 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   client->close(client);
 }
 
+static void require_refused_history_upgrade(const char *store,
+                                            const char *crypto_key,
+                                            lc_error *e) {
+  lc_pouch_open_options options = {.crypto_key = crypto_key};
+  lc_pouch *opened = NULL;
+  struct stat original, current;
+  require(stat(store, &original) == 0, "Cannot identify the legacy store");
+  require(ps_pouch_open_managed(store, NULL, &options, 0, &opened, e) ==
+                  LC_ERR_PROTOCOL &&
+              !opened && e->server_code &&
+              !strcmp(e->server_code, "pouch_history_unavailable"),
+          "Upgrade must reject unverifiable pending history");
+  lc_error_cleanup(e);
+  require(stat(store, &current) == 0 && original.st_dev == current.st_dev &&
+              original.st_ino == current.st_ino,
+          "Unverifiable history replaced the legacy store");
+}
+
+static void upgrade_reclaimed_history(const char *endpoint, const char *store,
+                                      const char *crypto_key, int missing,
+                                      lc_error *e) {
+  const size_t size = 256 * 1024;
+  upgrade_history history = {.ack = 1, .expected = 2};
+  lc_client *client = open_store(endpoint, crypto_key, 2, 1, e);
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer;
+  lc_history_consumer_position position;
+  ps_namespace_view *view = NULL;
+  ps_namespace_status status;
+  unsigned char *body = malloc(size);
+  require(body != NULL, "Cannot allocate reclaimed history fixture");
+  memset(body, 'a', size);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  runtime->pouch->segment_target_bytes = 65536;
+  write_history_value(runtime->pouch, "lagging", body, size, e);
+  write_history_value(runtime->pouch, "lagging", "x", 1, e);
+  free(body);
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_reclaim(history.ns, PS_CATALOG_SEGMENT, 1, e), e);
+  consumer = history_consumer(client, "lagging", missing ? 0 : history.ack, e);
+  write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  check(ps_namespace_checkpoint_flush(history.ns, e), e);
+  check(ps_namespace_status_get(history.ns, &status, e), e);
+  require(status.bound_segments == 1 && status.active_segment == 2 &&
+              status.covered_segment == 2 &&
+              status.covered_offset == status.tail,
+          "Fixture must retire the entire first segment");
+  ps_namespace_release(history.ns);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+
+  if (missing) {
+    require_refused_history_upgrade(store, crypto_key, e);
+    return;
+  }
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  consumer = history_consumer(client, "lagging", 0, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == history.ack &&
+              position.current_index_seq == history.ack + history.expected,
+          "Upgrade changed the reclaimed history position");
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  history.pouch = runtime->pouch;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history.ns, e),
+        e);
+  check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
+  require(history.versions == 6,
+          "Upgrade lost history after acknowledged reclaim");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history.ns);
+  lc_client_handle_release(runtime);
+  lc_history_consumer_close(consumer);
+  client->close(client);
+}
+
 static void upgrade_sparse_history(const char *endpoint, const char *store,
                                    const char *crypto_key, int rotate,
                                    int missing, lc_error *e) {
@@ -1092,19 +1294,7 @@ static void upgrade_sparse_history(const char *endpoint, const char *store,
   client->close(client);
 
   if (missing) {
-    lc_pouch_open_options options = {0};
-    lc_pouch *opened = NULL;
-    struct stat original, current;
-    options.crypto_key = crypto_key;
-    require(stat(store, &original) == 0, "Cannot identify the legacy store");
-    require(ps_pouch_open_managed(store, NULL, &options, 0, &opened, e) ==
-                    LC_ERR_PROTOCOL &&
-                !opened && e->server_code &&
-                !strcmp(e->server_code, "pouch_history_unavailable"),
-            "Upgrade must reject unverifiable pending history");
-    lc_error_cleanup(e);
-    require(stat(store, &current) == 0 && original.st_ino == current.st_ino,
-            "Unverifiable history replaced the legacy store");
+    require_refused_history_upgrade(store, crypto_key, e);
     return;
   }
 
@@ -1263,17 +1453,23 @@ int main(int argc, char **argv) {
   int sparse_history = rotated || missing_history ||
                        !strcmp(mode, "--upgrade-sparse-history-active");
   int pinned = !strcmp(mode, "--upgrade-pinned");
+  int reclaimed_missing = !strcmp(mode, "--upgrade-reclaimed-history-missing");
+  int reclaimed = reclaimed_missing ||
+                  !strcmp(mode, "--upgrade-reclaimed-history-acknowledged");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
   int bad_tag = !strcmp(mode, "--checkpoint-bad-tag");
   int convert = !strcmp(mode, "--compression-conversion");
   int control = !strcmp(mode, "--checkpoint-control");
+  int certified = !strcmp(mode, "--checkpoint-certified");
+  int retention = !strcmp(mode, "--retention-progress");
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
               checkpoint_history || sparse_history || pinned || workspace ||
-              codec || torn || bad_tag || convert || control,
+              codec || torn || bad_tag || convert || control || certified ||
+              reclaimed || retention,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -1291,7 +1487,8 @@ int main(int argc, char **argv) {
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
-      compacted || checkpoint_history || sparse_history || pinned) {
+      compacted || checkpoint_history || sparse_history || pinned ||
+      certified || reclaimed || retention) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
@@ -1300,6 +1497,13 @@ int main(int argc, char **argv) {
     else if (sparse_history)
       upgrade_sparse_history(endpoint, store, crypto_key, rotated,
                              missing_history, &e);
+    else if (reclaimed)
+      upgrade_reclaimed_history(endpoint, store, crypto_key, reclaimed_missing,
+                                &e);
+    else if (certified)
+      verify_certified_checkpoints(store, crypto_key, &e);
+    else if (retention)
+      verify_retention_progress(store, crypto_key, &e);
     else if (pinned)
       upgrade_pinned_store(endpoint, crypto_key, &e);
     else if (torn || bad_tag)

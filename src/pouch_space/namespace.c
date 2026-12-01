@@ -51,7 +51,7 @@ struct ps_namespace_view {
   size_t matched_slots;
   lc_pouch_generation acknowledged;
   enum ps_checkpoint_capture_mode capture;
-  int suffix, registered, incremental, recover_history;
+  int suffix, registered, incremental, validate_history;
 };
 typedef struct namespace_observation {
   lc_pouch_storage_namespace_info projection;
@@ -1787,6 +1787,10 @@ static int view_open(ps_namespace *ns,
     for (i = 0; i < d->count; ++i)
       if (history_segment(d->items[i], d->active, history_start))
         ++count;
+    /* A whole segment may already have been reclaimed before a consumer
+     * registered. An intact window on each remaining stream cannot prove
+     * that the missing segment contained only acknowledged records. */
+    view->validate_history = !history_start && count < d->active;
   } else if (expected) {
     if (rc == LC_OK && !same_projection(expected, &view->projection))
       rc = failure(e, LC_ERR_PENDING, "namespace replay boundary changed");
@@ -1853,7 +1857,7 @@ static int view_open(ps_namespace *ns,
         rc = ps_stream_history_window_open(s->stream, c->tail, &c->start,
                                            &c->reader, e);
         if (rc == LC_OK && c->start)
-          view->recover_history = 1;
+          view->validate_history = 1;
       } else
         rc = ps_stream_window_open(s->stream, c->start, c->tail - c->start,
                                    &c->reader, e);
@@ -2002,8 +2006,8 @@ static int find_history_start(lc_pouch_record_io io, const captured *c,
 
 static int history_unavailable(const ps_namespace_view *view, lc_error *e) {
   return lc_error_set(e, LC_ERR_PROTOCOL, 0,
-                      "cannot verify all pending Pouch history after repack",
-                      view->ns->name, "pouch_history_unavailable", "pouch");
+                      "cannot verify all pending Pouch history", view->ns->name,
+                      "pouch_history_unavailable", "pouch");
 }
 
 typedef struct checkpoint_visit {
@@ -2081,7 +2085,7 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
     input.end = c->tail;
     input.used = 0;
     cursor = c->start;
-    if (cursor && cursor < c->tail && view->recover_history)
+    if (cursor && cursor < c->tail && view->validate_history)
       rc = find_history_start(io, c, &allocator, &scratch, &record, &cursor, e);
     while (rc == LC_OK && cursor < c->tail) {
       rc = ps_frame_read(io, cursor, c->tail, &scratch, &frame, e);
@@ -2093,9 +2097,8 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         if (rc == LC_OK && !found)
           rc = failure(e, LC_ERR_PROTOCOL,
                        "namespace canonical prefix is incomplete");
-        /* When we omitted any repacked prefix, prove pending sequence
-         * coverage before the backup or upgrade can publish. */
-        if (rc == LC_OK && view->recover_history && record.index_seq > seen) {
+        /* Prove coverage when compaction removed any canonical history. */
+        if (rc == LC_OK && view->validate_history && record.index_seq > seen) {
           if (record.index_seq - seen != 1)
             rc = history_unavailable(view, e);
           else
@@ -2113,7 +2116,8 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         cursor = inner;
     }
   }
-  if (rc == LC_OK && view->recover_history && seen < view->coverage.state_index)
+  if (rc == LC_OK && view->validate_history &&
+      seen < view->coverage.state_index)
     rc = history_unavailable(view, e);
   lc_pouch_state_entry_cleanup(&allocator, &record);
   lc_free_with_allocator(NULL, scratch);

@@ -86,6 +86,104 @@ static void require_same_entry(const char *path, const struct stat *before) {
           after.st_dev == before->st_dev && after.st_ino == before->st_ino);
 }
 
+#ifdef __linux__
+static const char selinux_name[] = "security.selinux";
+static const char original_label[] = "system_u:object_r:pouch_custom_t:s0";
+static const char staging_label[] = "system_u:object_r:var_lib_t:s0";
+static struct {
+  int active, deny, copied;
+  unsigned int writes;
+  struct stat original, labelled;
+} selinux_fixture;
+
+ssize_t __real_fgetxattr(int, const char *, void *, size_t);
+int __real_fsetxattr(int, const char *, const void *, size_t, int);
+ssize_t __wrap_fgetxattr(int fd, const char *name, void *value, size_t size) {
+  struct stat info;
+  const char *label;
+  size_t bytes;
+  if (!selinux_fixture.active || strcmp(name, selinux_name))
+    return __real_fgetxattr(fd, name, value, size);
+  REQUIRE(fstat(fd, &info) == 0);
+  label = (info.st_ino == selinux_fixture.original.st_ino &&
+           info.st_dev == selinux_fixture.original.st_dev) ||
+                  (selinux_fixture.copied &&
+                   info.st_ino == selinux_fixture.labelled.st_ino &&
+                   info.st_dev == selinux_fixture.labelled.st_dev)
+              ? original_label
+              : staging_label;
+  bytes = strlen(label) + 1;
+  if (value) {
+    REQUIRE(size >= bytes);
+    memcpy(value, label, bytes);
+  }
+  return (ssize_t)bytes;
+}
+
+int __wrap_fsetxattr(int fd, const char *name, const void *value, size_t size,
+                     int flags) {
+  struct stat info;
+  if (!selinux_fixture.active || strcmp(name, selinux_name))
+    return __real_fsetxattr(fd, name, value, size, flags);
+  REQUIRE(fstat(fd, &info) == 0);
+  REQUIRE(info.st_ino != selinux_fixture.original.st_ino ||
+          info.st_dev != selinux_fixture.original.st_dev);
+  REQUIRE(size == sizeof(original_label) &&
+          !memcmp(value, original_label, size));
+  ++selinux_fixture.writes;
+  if (selinux_fixture.deny) {
+    errno = EACCES;
+    return -1;
+  }
+  selinux_fixture.labelled = info;
+  selinux_fixture.copied = 1;
+  return 0;
+}
+
+static void metadata_selinux(const char *base, lc_error *e) {
+  char prefix[1024], pattern[1100], directory[1100], root[1200];
+  ps_pouch_state_options old = {.grow_on_write = 1, .defer_workers = 1};
+  lc_pouch *pouch = NULL;
+  char *secret = NULL;
+  REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-selinux-", base) <
+          (int)sizeof(prefix));
+  REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+          (int)sizeof(pattern));
+  REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+  REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+          (int)sizeof(root));
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  old.logical.crypto_key = secret;
+  old.logical.background_compaction_enabled_set = 1;
+  old.logical.query_indexing_enabled_set = 1;
+  ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+  replace(pouch, "labelled data", e);
+  lc_pouch_close(pouch);
+  pouch = NULL;
+  REQUIRE(lstat(root, &selinux_fixture.original) == 0);
+  selinux_fixture.active = 1;
+  selinux_fixture.deny = 1;
+  REQUIRE(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e) ==
+              LC_ERR_TRANSPORT &&
+          !pouch && e->server_code &&
+          !strcmp(e->server_code, "pouch_upgrade_access"));
+  lc_error_cleanup(e);
+  REQUIRE(selinux_fixture.writes == 1 && !selinux_fixture.copied);
+  require_same_entry(root, &selinux_fixture.original);
+
+  selinux_fixture.deny = 0;
+  ok(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e), e);
+  REQUIRE(selinux_fixture.writes == 2 && selinux_fixture.copied);
+  require_same_entry(root, &selinux_fixture.labelled);
+  read_value(pouch, "labelled data", e);
+  lc_pouch_close(pouch);
+  selinux_fixture.active = 0;
+  REQUIRE(lc_test_pouch_inventory(directory, 0));
+  lc_test_tmp_cleanup_path(directory, prefix);
+  lc_pouch_crypto_key_string_free(secret);
+}
+#endif
+
 static void verify_staging_lock(const char *directory, const char *root,
                                 const lc_pouch_open_options *options,
                                 lc_error *e) {
@@ -499,6 +597,10 @@ int main(int argc, char **argv) {
       encrypted_exchange(argv[1], &error);
     else if (!strcmp(argv[2], "metadata-optout"))
       metadata_optout(argv[1], &error);
+#ifdef __linux__
+    else if (!strcmp(argv[2], "metadata-selinux"))
+      metadata_selinux(argv[1], &error);
+#endif
     else {
       REQUIRE(!strcmp(argv[2], "metadata-access"));
       metadata_restart(argv[1], &error);
