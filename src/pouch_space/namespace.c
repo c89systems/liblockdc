@@ -1850,7 +1850,13 @@ static int view_open(ps_namespace *ns,
       if (c->tail > info.tail || c->start > c->tail)
         rc = failure(e, LC_ERR_PROTOCOL,
                      "namespace capture exceeds selected stream range");
-      else
+      else if (history && !history_start && info.sealed) {
+        /* Repacking preserves live body ranges, which the state view copies
+         * separately. A body-only predecessor has no canonical prefixes. */
+        rc = ps_stream_history_window_open(s->stream, c->tail, &c->reader, e);
+        if (rc == LC_OK && !c->reader)
+          c->start = c->tail;
+      } else
         rc = ps_stream_window_open(s->stream, c->start, c->tail - c->start,
                                    &c->reader, e);
     }

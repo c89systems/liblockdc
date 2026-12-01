@@ -1087,6 +1087,7 @@ static void stream_repack(int durable) {
   ps_space *s;
   ps_stream *stream;
   ps_stream_reader *old = NULL;
+  ps_stream_window *history = NULL;
   ps_stream_piece_info piece;
   ps_stream_info info;
   ps_owned_range keep;
@@ -1105,6 +1106,10 @@ static void stream_repack(int durable) {
   OK(canonical_append(stream, a, length, 317, 1, &first, &error));
   OK(canonical_append(stream, b, length, 317, 2, &second, &error));
   OK(ps_stream_seal(stream, &error));
+  OK(ps_stream_status(stream, &info, &error));
+  OK(ps_stream_history_window_open(stream, info.tail, &history, &error));
+  CHECK(history);
+  ps_stream_window_close(history);
   OK(ps_stream_read_open(stream, first + 43, length, &old, &error));
   OK(ps_status(s, &before, &error));
   for (;;) {
@@ -1143,10 +1148,14 @@ static void stream_repack(int durable) {
   CHECK(!old);
   OK(ps_stream_status(stream, &info, &error));
   CHECK(retained >= 2 && info.runs == retained && info.sealed);
+  OK(ps_stream_history_window_open(stream, info.tail, &history, &error));
+  CHECK(!history);
   OK(ps_stream_close(stream, &error));
   OK(ps_close(s, &error));
   s = piece_reopen(durable, NULL);
   stream = stream_open(s, 1, 0, &info.ref, NULL);
+  OK(ps_stream_history_window_open(stream, info.tail, &history, &error));
+  CHECK(!history);
   OK(ps_stream_read_open(stream, second + 43, length, &old, &error));
   OK(ps_stream_read(old, got, length, &n, &error));
   CHECK(n == length && !memcmp(got, b, n));

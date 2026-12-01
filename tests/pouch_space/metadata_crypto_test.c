@@ -928,7 +928,8 @@ static int verify_history_value(void *arg, uint64_t id,
 }
 
 static void upgrade_compacted_store(const char *endpoint, const char *store,
-                                    const char *crypto_key, lc_error *e) {
+                                    const char *crypto_key, int checkpoint,
+                                    lc_error *e) {
   static const char *const names[] = {"unpinned", "caught-up", "lagging"};
   static const unsigned char metadata[] = "retained metadata";
   const size_t old_size = 256 * 1024;
@@ -989,6 +990,14 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   write_history_value(runtime->pouch, "lagging", "x", 1, e);
   write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  if (checkpoint) {
+    ps_namespace *pending = NULL;
+    check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                    "lagging", 0, &pending, e),
+          e);
+    check(ps_namespace_checkpoint_flush(pending, e), e);
+    ps_namespace_release(pending);
+  }
   lc_client_handle_release(runtime);
   client->close(client);
 
@@ -1089,12 +1098,15 @@ static int count_pinned_versions(void *arg, uint64_t id,
   return LC_OK;
 }
 
-static void require_pinned_versions(lc_pouch *pouch, lc_error *e) {
+static void require_pinned_versions(lc_pouch *pouch, int checkpoint,
+                                    lc_error *e) {
   pinned_fixture fixture = {.pouch = pouch};
   ps_namespace_view *view = NULL;
   check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), "pinned", 0,
                                   &fixture.history, e),
         e);
+  if (checkpoint)
+    check(ps_namespace_checkpoint_flush(fixture.history, e), e);
   check(ps_namespace_history_view_open(fixture.history, 0, &view, e), e);
   check(ps_namespace_view_visit(view, 0, count_pinned_versions, &fixture, e),
         e);
@@ -1119,7 +1131,7 @@ static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
     write_history_value(runtime->pouch, "pinned", body, HISTORY_BODY_BYTES, e);
   }
   free(body);
-  require_pinned_versions(runtime->pouch, e);
+  require_pinned_versions(runtime->pouch, 1, e);
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
   client->close(client);
@@ -1132,7 +1144,7 @@ static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
               position.current_index_seq == HISTORY_VERSIONS,
           "Upgrade changed the pinned consumer position");
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
-  require_pinned_versions(runtime->pouch, e);
+  require_pinned_versions(runtime->pouch, 0, e);
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
   client->close(client);
@@ -1152,6 +1164,7 @@ int main(int argc, char **argv) {
   int private_format = !strcmp(mode, "--private-format");
   int upgrade = !strcmp(mode, "--upgrade-format");
   int compacted = !strcmp(mode, "--upgrade-compacted");
+  int checkpoint_history = !strcmp(mode, "--upgrade-compacted-checkpoint");
   int pinned = !strcmp(mode, "--upgrade-pinned");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
@@ -1162,8 +1175,8 @@ int main(int argc, char **argv) {
   int workspace = !strcmp(mode, "--workspace");
   int codec = !strcmp(mode, "--codec");
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
-              pinned || workspace || codec || torn || bad_tag || convert ||
-              control,
+              checkpoint_history || pinned || workspace || codec || torn ||
+              bad_tag || convert || control,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -1181,11 +1194,12 @@ int main(int argc, char **argv) {
   store = endpoint + sizeof("pouch://") - 1;
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
-      compacted || pinned) {
+      compacted || checkpoint_history || pinned) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
-    else if (compacted)
-      upgrade_compacted_store(endpoint, store, crypto_key, &e);
+    else if (compacted || checkpoint_history)
+      upgrade_compacted_store(endpoint, store, crypto_key, checkpoint_history,
+                              &e);
     else if (pinned)
       upgrade_pinned_store(endpoint, crypto_key, &e);
     else if (torn || bad_tag)

@@ -1220,15 +1220,17 @@ void ps_stream_writer_close(ps_stream_writer *w) {
   lc_free_with_allocator(NULL, w);
 }
 static int window_capture(ps_space *, ps_key, const ps_ref *, uint64_t,
-                          uint64_t, ps_stream_window *, lc_error *);
+                          uint64_t, int history, ps_stream_window *,
+                          lc_error *);
 static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
-                        ps_stream_window *window, lc_error *error) {
+                        int history, ps_stream_window *window,
+                        lc_error *error) {
   ps_owned_status status;
   size_t first, last, i;
   uint64_t cursor;
   int rc = LC_OK, direct;
   pthread_mutex_lock(&s->mutex);
-  direct = bytes && s->mappings != STREAM_FULL;
+  direct = bytes && (history || s->mappings != STREAM_FULL);
   if (!direct)
     rc = ps_owned_status_capture(s->head, &status, error);
   if (rc == LC_OK &&
@@ -1238,7 +1240,7 @@ static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
                       "stream read outside committed prefix");
   if (rc == LC_OK && direct)
     rc = window_capture(s->space, s->key, &s->ref, offset, offset + bytes,
-                        window, error);
+                        history, window, error);
   else if (rc == LC_OK && bytes) {
     first = mapping_lower(s->runs, s->count, offset);
     last = first;
@@ -1267,7 +1269,7 @@ static int window_admit(ps_stream *s, uint64_t offset, uint64_t bytes,
       }
     }
   }
-  if (rc == LC_OK) {
+  if (rc == LC_OK && !(history && direct && !window->count)) {
     window->stream = s;
     window->space = s->space;
     window->key = s->key;
@@ -1295,8 +1297,8 @@ static void window_release(ps_stream_window *window) {
   if (destroy)
     stream_destroy(window->stream);
 }
-int ps_stream_window_open(ps_stream *s, uint64_t offset, uint64_t bytes,
-                          ps_stream_window **out, lc_error *error) {
+static int window_open(ps_stream *s, uint64_t offset, uint64_t bytes,
+                       int history, ps_stream_window **out, lc_error *error) {
   ps_stream_window *window;
   int rc;
   if (out)
@@ -1307,12 +1309,20 @@ int ps_stream_window_open(ps_stream *s, uint64_t offset, uint64_t bytes,
   window = lc_calloc_with_allocator(NULL, 1, sizeof(*window));
   if (!window)
     return stream_error(error, LC_ERR_NOMEM, "cannot allocate stream window");
-  rc = window_admit(s, offset, bytes, window, error);
-  if (rc == LC_OK)
+  rc = window_admit(s, offset, bytes, history, window, error);
+  if (rc == LC_OK && window->stream)
     *out = window;
   else
     lc_free_with_allocator(NULL, window);
   return rc;
+}
+int ps_stream_window_open(ps_stream *s, uint64_t offset, uint64_t bytes,
+                          ps_stream_window **out, lc_error *error) {
+  return window_open(s, offset, bytes, 0, out, error);
+}
+int ps_stream_history_window_open(ps_stream *s, uint64_t bytes,
+                                  ps_stream_window **out, lc_error *error) {
+  return window_open(s, 0, bytes, 1, out, error);
 }
 static int window_geometry(ps_stream_window *window, uint64_t start,
                            uint64_t end, lc_error *error) {
@@ -1331,11 +1341,22 @@ static int window_geometry(ps_stream_window *window, uint64_t start,
                         "certified stream range is incomplete");
   return LC_OK;
 }
+static int window_has_raw_runs(const ps_stream_window *window) {
+  size_t i;
+  for (i = 0; i < window->count; ++i)
+    if (!ps_owned_run_mapped(window->runs[i].handle))
+      return 1;
+  return 0;
+}
 static int window_capture(ps_space *space, ps_key key, const ps_ref *ref,
-                          uint64_t start, uint64_t end,
+                          uint64_t start, uint64_t end, int history,
                           ps_stream_window *window, lc_error *error) {
   int rc = ps_owned_runs_range(space, key, ref, start, end, &window->runs,
                                &window->count, error);
+  if (rc == LC_OK && history && !window_has_raw_runs(window)) {
+    window_runs_close(window);
+    return LC_OK;
+  }
   if (rc == LC_OK)
     rc = window_geometry(window, start, end, error);
   if (rc != LC_OK)
@@ -1424,7 +1445,7 @@ int ps_stream_read_open(ps_stream *s, uint64_t offset, uint64_t bytes,
   if (!reader)
     return stream_error(error, LC_ERR_NOMEM,
                         "cannot allocate bounded stream reader");
-  rc = window_admit(s, offset, bytes, &reader->window, error);
+  rc = window_admit(s, offset, bytes, 0, &reader->window, error);
   if (rc == LC_OK) {
     reader->offset = offset;
     *out = reader;
