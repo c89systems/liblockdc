@@ -1,6 +1,43 @@
 #include "lc_api_internal.h"
+#include "lc_intcompat.h"
 #include "namespace_internal.h"
+#include "wire.h"
 #include <string.h>
+
+#define HISTORY_CUT_BYTES 16U
+static const char history_cut_marker[] = PS_NAMESPACE_HISTORY_CUT_MARKER;
+
+int ps_ns_history_cut_load(ps_namespace *ns, ps_history_cut *cut, ps_ref *ref,
+                           lc_error *e) {
+  ps_catalog_view *view = NULL;
+  ps_catalog_info info;
+  const unsigned char *bytes;
+  size_t length;
+  int rc;
+  memset(cut, 0, sizeof(*cut));
+  rc = ps_catalog_get(ns->root->space, ns->identity.owner, PS_CATALOG_MARKER,
+                      history_cut_marker, sizeof(history_cut_marker) - 1, &view,
+                      e);
+  if (rc == LC_OK && view) {
+    rc = ps_catalog_view_marker(view, &bytes, &length, e);
+    if (rc == LC_OK && (length != HISTORY_CUT_BYTES || !ps_wire_get64(bytes) ||
+                        !ps_wire_get64(bytes + 8) ||
+                        ps_wire_get64(bytes + 8) > (uint64_t)LC_I64_MAX))
+      rc = lc_error_set(e, LC_ERR_PROTOCOL, 0, "invalid namespace history cut",
+                        NULL, "pouch_namespace_corrupt", "pouch");
+    if (rc == LC_OK) {
+      cut->segment = ps_wire_get64(bytes);
+      cut->offset = ps_wire_get64(bytes + 8);
+      if (ref) {
+        rc = ps_catalog_view_info(view, &info, e);
+        if (rc == LC_OK)
+          *ref = info.revision;
+      }
+    }
+  }
+  ps_catalog_view_close(view);
+  return rc;
+}
 
 typedef struct repack_selection {
   struct ps_namespace_data *data;
@@ -8,10 +45,12 @@ typedef struct repack_selection {
   uint64_t epoch;
   uint64_t tail;
   ps_budget *budget;
+  ps_history_cut cut;
+  ps_ref cut_ref;
   ps_piece_select_fn gate;
   void *context, *publication;
   ps_piece_publish_fn publish;
-  int unused, sealed;
+  int unused, sealed, cut_loaded, cut_needed, cut_staged;
 } repack_selection;
 static int unchanged(void *context, lc_error *e) {
   (void)context;
@@ -31,6 +70,31 @@ static int current_source(struct ps_namespace_data *d, ps_ns_resource *r,
                             "namespace repack source changed", NULL, NULL,
                             "pouch");
 }
+static int publish_piece(void *context, lc_error *e) {
+  repack_selection *s = context;
+  ps_namespace *ns = s->data->ns;
+  unsigned char bytes[HISTORY_CUT_BYTES];
+  ps_catalog_info selected;
+  int rc = LC_OK;
+
+  if (s->cut_needed) {
+    ps_wire_put64(bytes, s->cut.segment);
+    ps_wire_put64(bytes + 8, s->cut.offset);
+    /* A checkpoint certified this offset before any mapping in its prefix
+     * was changed. The mapping publication's wait also certifies this marker.
+     */
+    rc = ps_catalog_stage_marker(ns->root->space, s->budget, ns->identity.owner,
+                                 history_cut_marker,
+                                 sizeof(history_cut_marker) - 1,
+                                 s->cut_ref.incarnation ? &s->cut_ref : NULL,
+                                 bytes, sizeof(bytes), &selected, e);
+    if (rc == LC_OK)
+      s->cut_staged = 1;
+  }
+  if (rc == LC_OK)
+    s->cut_needed = 0;
+  return rc == LC_OK ? s->publish(s->publication, e) : rc;
+}
 static int select_guarded(void *context, lc_error *e) {
   repack_selection *s = context;
   struct ps_namespace_data *d = s->data;
@@ -48,8 +112,8 @@ static int select_guarded(void *context, lc_error *e) {
       r->id != d->active)
     rc = busy(e); /* Retry a newly inactive source after sealing its tail. */
   if (rc == LC_OK)
-    rc = ps_key_checkpoint_ranges_select(
-        d->checkpoint, r->kind, r->id, s->epoch, s->publish, s->publication, e);
+    rc = ps_key_checkpoint_ranges_select(d->checkpoint, r->kind, r->id,
+                                         s->epoch, publish_piece, s, e);
   if (rc == LC_OK && !s->sealed)
     r->sparse = 1;
   pthread_mutex_unlock(&d->mutex);
@@ -155,7 +219,7 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
   ps_checkpoint_ranges live = {0};
   ps_budget_plan plan;
   ps_budget *budget = NULL;
-  repack_selection selection;
+  repack_selection selection = {0};
   uint64_t cursor = 0, cover = 0, encoded, table, footprint;
   int rc, found = 0, matches = 0, partial, unused, shared, inactive = 0;
   if (!out || !limit || !id ||
@@ -280,15 +344,32 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
       memset(&plan, 0, sizeof(plan));
       plan.maintenance = 1;
       rc = ps_budget_plan_piece(&plan, piece.bytes, live.count, live.bytes, e);
+      /* Only a source that stays appendable can later accrue records beyond
+       * this cut. The checkpoint already covers sources whose tail is final. */
+      if (rc == LC_OK && !selection.cut_loaded && !info.sealed && !partial &&
+          !inactive && kind == PS_CATALOG_SEGMENT) {
+        ps_history_cut prior;
+        rc = ps_ns_history_cut_load(ns, &prior, &selection.cut_ref, e);
+        if (rc == LC_OK) {
+          selection.cut_loaded = 1;
+          selection.cut_needed = id > prior.segment ||
+                                 (id == prior.segment && cover > prior.offset);
+          selection.cut.segment = id;
+          selection.cut.offset = cover;
+        }
+      }
+      if (rc == LC_OK && selection.cut_needed)
+        rc = ps_budget_plan_catalog(
+            &plan, sizeof(history_cut_marker) - 1 + HISTORY_CUT_BYTES, e);
       if (rc == LC_OK && !info.sealed && (partial || inactive))
         rc = plan_tail(&selection, &plan, e);
       if (rc == LC_OK &&
           (plan.payload_bytes || plan.metadata_bytes || plan.entries))
         rc = ps_budget_open(ns->root->space, &plan, &budget, e);
+      selection.budget = budget;
       /* Active full pieces can become sparse behind their checkpoint.
        * An inactive source needs a final tail before it can gain holes. */
       if (rc == LC_OK && !info.sealed && (partial || inactive)) {
-        selection.budget = budget;
         rc = gate ? gate(context, finish_tail, &selection, e)
                   : finish_tail(&selection, e);
         if (rc == LC_OK) {
@@ -300,6 +381,9 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
       if (rc == LC_OK)
         rc = ps_stream_piece_repack(r->stream, piece.base, budget, live.ranges,
                                     live.count, select_piece, &selection, e);
+      if (rc != LC_OK && selection.cut_staged)
+        (void)ps_flush(ns->root->space, NULL);
+      selection.cut_staged = 0;
       if (rc == LC_OK) {
         ++out->replaced;
         out->body_bytes += live.bytes;

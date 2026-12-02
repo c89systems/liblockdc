@@ -4878,6 +4878,13 @@ static int token_range(ps_space *s, int *staged, lc_error *error) {
 int ps_internal_token_range(ps_space *s, lc_error *error) {
   return token_range(s, NULL, error);
 }
+int ps_internal_token_after(ps_space *s, uint64_t previous, lc_error *error) {
+  /* Shared owners can hold disjoint grants on either side of the revision
+   * being replaced. The catalog requires a strictly increasing incarnation. */
+  if (s->readiness && s->token_next <= previous)
+    s->token_end = 0;
+  return token_range(s, NULL, error);
+}
 int ps_internal_namespace_token_prepare(ps_space *s, int *staged,
                                         lc_error *error) {
   *staged = 0;

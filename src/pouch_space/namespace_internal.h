@@ -11,6 +11,9 @@ typedef struct ps_ns_label {
   struct ps_ns_label *next;
   char value[PS_NS_LEAF_BYTES];
 } ps_ns_label;
+typedef struct ps_history_cut {
+  uint64_t segment, offset;
+} ps_history_cut;
 typedef struct ps_ns_resource {
   uint64_t id, covered, covered_checkpoint, reclaim_cursor;
   unsigned int kind;
@@ -85,6 +88,8 @@ int ps_ns_seal_predecessor(struct ps_namespace_data *, uint64_t, lc_error *);
 int ps_ns_finish_seal(struct ps_namespace_data *, lc_error *);
 int ps_ns_stabilize_cut(struct ps_namespace_data *, uint64_t coverage,
                         lc_error *);
+int ps_ns_history_cut_load(ps_namespace *, ps_history_cut *, ps_ref *,
+                           lc_error *);
 int ps_ns_reclaim_before_append(struct ps_namespace_data *, lc_error *);
 int ps_ns_rotation_plan(struct ps_namespace_data *, ps_budget_plan *,
                         lc_error *);

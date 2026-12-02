@@ -366,6 +366,7 @@ enum catalog_publication {
   CATALOG_BOUND,
   CATALOG_IDENTITY,
   CATALOG_STAGED_SEGMENT,
+  CATALOG_STAGED_MARKER,
   CATALOG_STAGED_IDENTITY
 };
 static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
@@ -379,9 +380,10 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
   ps_catalog_info info;
   uint64_t sequence = 0, growth = 0, added = 0, prior, next;
   int marker = kind == PS_CATALOG_MARKER;
+  int staged_marker = publication == CATALOG_STAGED_MARKER;
   int identity =
       publication == CATALOG_IDENTITY || publication == CATALOG_STAGED_IDENTITY;
-  int defer = publication == CATALOG_STAGED_SEGMENT ||
+  int defer = publication == CATALOG_STAGED_SEGMENT || staged_marker ||
               publication == CATALOG_STAGED_IDENTITY;
   int rc, installed = 0, staged = 0;
   if (out)
@@ -409,10 +411,11 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
     old = named(s, owner, kind, name, length);
     head = target ? ps_internal_lookup(s, stream) : NULL;
     if (rc == LC_OK && pending(s, old))
-      rc = cat_error(e, LC_ERR_INVALID, "catalog change in flight; retry");
+      rc = cat_error(e, staged_marker ? LC_ERR_PENDING : LC_ERR_INVALID,
+                     "catalog change in flight; retry");
     if (rc == LC_OK &&
         (expected ? !ref_matches(s, old, expected) : old && !old->deleted))
-      rc = cat_error(e, LC_ERR_INVALID,
+      rc = cat_error(e, staged_marker ? LC_ERR_PENDING : LC_ERR_INVALID,
                      "catalog revision changed; reload binding");
     if (rc == LC_OK && target &&
         (!ref_matches(s, head, target) || head->stream.head->orphan_claimed))
@@ -421,9 +424,14 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
     if (rc == LC_OK && old && !old->deleted && !old->catalog->stream.kind &&
         old->catalog->kind == PS_CATALOG_NAMESPACE)
       rc = cat_error(e, LC_ERR_INVALID, "namespace ownership is immutable");
-    if (rc == LC_OK)
-      rc = identity ? ps_internal_namespace_token_prepare(s, &staged, e)
-                    : ps_internal_token_range(s, e);
+    if (rc == LC_OK) {
+      if (identity)
+        rc = ps_internal_namespace_token_prepare(s, &staged, e);
+      else if (staged_marker && old && !old->deleted)
+        rc = ps_internal_token_after(s, old->token, e);
+      else
+        rc = ps_internal_token_range(s, e);
+    }
     if (rc == LC_OK && head && !head->stream.head->catalog_refs &&
         !head->stream.head->claim)
       rc = ps_internal_stream_claim(s, head->token, &claim, e);
@@ -506,6 +514,16 @@ int ps_catalog_put_marker(ps_space *s, ps_budget *budget, uint64_t owner,
   return catalog_put(s, budget, owner, PS_CATALOG_MARKER, name, length,
                      expected, stream, NULL, value, value_length, out,
                      CATALOG_BOUND, e);
+}
+int ps_catalog_stage_marker(ps_space *s, ps_budget *budget, uint64_t owner,
+                            const void *name, size_t length,
+                            const ps_ref *expected, const void *value,
+                            size_t value_length, ps_catalog_info *out,
+                            lc_error *e) {
+  ps_key stream = {0};
+  return catalog_put(s, budget, owner, PS_CATALOG_MARKER, name, length,
+                     expected, stream, NULL, value, value_length, out,
+                     CATALOG_STAGED_MARKER, e);
 }
 int ps_catalog_create_namespace(ps_space *s, const void *name, size_t length,
                                 ps_catalog_info *out, lc_error *e) {

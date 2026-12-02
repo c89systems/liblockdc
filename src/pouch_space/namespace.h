@@ -31,6 +31,10 @@ typedef struct ps_namespace_status {
   uint64_t checkpoint_keys, pending_keys, pending_metadata_bytes;
   uint64_t bound_segments, bound_bodies, pending_retirements;
 } ps_namespace_status;
+/* Physical replay metadata is local to this container. */
+#define PS_NAMESPACE_HISTORY_CUT_MARKER                                        \
+  "\xff"                                                                       \
+  "history-cut"
 typedef struct ps_namespace_source {
   const char *leaf;
   unsigned int kind;

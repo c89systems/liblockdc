@@ -85,6 +85,10 @@ int ps_catalog_get_segment_for_edit(ps_space *, uint64_t owner, const void *,
                                     size_t, ps_catalog_view **, lc_error *);
 int ps_catalog_view_info(const ps_catalog_view *, ps_catalog_info *,
                          lc_error *);
+/* The next structural publication must finish durability of this marker. */
+int ps_catalog_stage_marker(ps_space *, ps_budget *, uint64_t owner,
+                            const void *, size_t, const ps_ref *, const void *,
+                            size_t, ps_catalog_info *, lc_error *);
 int ps_catalog_view_marker(const ps_catalog_view *, const unsigned char **,
                            size_t *, lc_error *);
 void ps_catalog_view_close(ps_catalog_view *);

@@ -38,7 +38,6 @@ typedef struct captured {
   uint64_t id, start, tail;
   char leaf[PS_NS_LEAF_BYTES];
   ps_stream_window *reader;
-  int sparse;
 } captured;
 struct ps_namespace_view {
   ps_namespace *ns;
@@ -73,6 +72,7 @@ static int failure(lc_error *e, int rc, const char *message) {
                       "pouch");
 }
 static int checkpoint_ready(struct ps_namespace_data *, lc_error *);
+static int history_unavailable(const ps_namespace_view *, lc_error *);
 static int lock_current(struct ps_namespace_data *, int *, lc_error *);
 static void unlock_current(struct ps_namespace_data *, int);
 static ps_key head_key(uint64_t owner) {
@@ -1732,9 +1732,10 @@ static int view_open(ps_namespace *ns,
   const ps_checkpoint_info *history_start = NULL;
   ps_coordination *coordination;
   ps_stream_info info;
+  ps_history_cut history_cut;
   size_t i, part = 0;
   uint64_t first, count;
-  int rc, entered, history = acknowledged != NULL;
+  int rc, entered, cut_loaded = 0, history = acknowledged != NULL;
   if (out)
     *out = NULL;
   if (!out)
@@ -1855,7 +1856,28 @@ static int view_open(ps_namespace *ns,
       else if (history && !history_start) {
         rc = ps_stream_history_window_open(s->stream, c->tail, &c->start,
                                            &c->reader, e);
-        c->sparse = c->start != 0;
+        if (rc == LC_OK && c->start && c->start < c->tail) {
+          if (!cut_loaded) {
+            rc = ps_ns_history_cut_load(ns, &history_cut, NULL, e);
+            cut_loaded = rc == LC_OK;
+          }
+          if (rc != LC_OK)
+            break;
+          /* A run boundary may land inside a body. Only a recorded cut can
+           * start replay. The current checkpoint also certifies its suffix
+           * on older stores without a cut, and supplies any covered slots. */
+          if (c->id == history_cut.segment && history_cut.offset >= c->start &&
+              history_cut.offset <= c->tail)
+            c->start = history_cut.offset;
+          else if (c->id < view->coverage.segment)
+            c->start = c->tail;
+          else if (c->id == view->coverage.segment &&
+                   view->coverage.offset >= c->start &&
+                   view->coverage.offset <= c->tail)
+            c->start = view->coverage.offset;
+          else
+            rc = history_unavailable(view, e);
+        }
       } else
         rc = ps_stream_window_open(s->stream, c->start, c->tail - c->start,
                                    &c->reader, e);
@@ -1946,80 +1968,6 @@ static int replay_read(void *context, uint64_t offset,
       p += take;
       offset += take;
       left -= take;
-    }
-  }
-  return LC_OK;
-}
-
-static int validate_history_suffix(lc_pouch_record_io io, const captured *c,
-                                   const lc_allocator *allocator,
-                                   unsigned char **scratch,
-                                   lc_pouch_state_entry *record,
-                                   uint64_t cursor, lc_error *e) {
-  uint64_t next;
-  int rc, found, truncated;
-  ps_frame frame;
-  while (cursor < c->tail) {
-    rc = ps_frame_read(io, cursor, c->tail, scratch, &frame, e);
-    if (rc != LC_OK)
-      return rc;
-    cursor = frame.start;
-    do {
-      rc = lc_pouch_state_record_read(io, allocator, c->leaf, cursor, frame.end,
-                                      0, !frame.framed, scratch, record, &next,
-                                      &found, &truncated, e);
-      if (rc != LC_OK)
-        return rc;
-      if (!found)
-        return failure(e, LC_ERR_PROTOCOL,
-                       "namespace canonical prefix is incomplete");
-      cursor = next;
-    } while (frame.framed && cursor < frame.end);
-  }
-  return LC_OK;
-}
-
-/* A raw run can start inside a repacked record's body. A record-like byte
- * sequence only establishes a boundary if complete units reach the tail. */
-static int find_history_start(lc_pouch_record_io io, const captured *c,
-                              const lc_allocator *allocator,
-                              unsigned char **scratch,
-                              lc_pouch_state_entry *record, uint64_t *start,
-                              lc_error *e) {
-  unsigned char bytes[512 + sizeof(uint32_t) - 1];
-  struct iovec part;
-  uint64_t at, stop;
-  size_t i;
-  int rc;
-  part.iov_base = bytes;
-  *start = c->tail;
-  for (at = c->start; c->tail - at >= PS_FRAME_BYTES; at += i) {
-    part.iov_len =
-        c->tail - at < sizeof(bytes) ? (size_t)(c->tail - at) : sizeof(bytes);
-    rc = lc_pouch_record_io_read(io, at, &part, 1, e);
-    if (rc != LC_OK)
-      return rc;
-    stop = c->tail - PS_FRAME_BYTES;
-    for (i = 0; i + sizeof(uint32_t) <= part.iov_len && at + i <= stop; ++i) {
-      lc_error probe = {0};
-      if (ps_wire_get32(bytes + i) != LC_POUCH_RECORD_MAGIC)
-        continue;
-      rc = validate_history_suffix(io, c, allocator, scratch, record, at + i,
-                                   &probe);
-      if (rc == LC_OK) {
-        *start = at + i;
-        lc_error_cleanup(&probe);
-        return LC_OK;
-      }
-      if (rc != LC_OK && rc != LC_ERR_PROTOCOL) {
-        if (e) {
-          lc_error_cleanup(e);
-          *e = probe;
-        } else
-          lc_error_cleanup(&probe);
-        return rc;
-      }
-      lc_error_cleanup(&probe);
     }
   }
   return LC_OK;
@@ -2215,8 +2163,6 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
     input.end = c->tail;
     input.used = 0;
     cursor = c->start;
-    if (c->sparse && cursor < c->tail)
-      rc = find_history_start(io, c, &allocator, &scratch, &record, &cursor, e);
     while (rc == LC_OK && cursor < c->tail) {
       rc = ps_frame_read(io, cursor, c->tail, &scratch, &frame, e);
       inner = frame.start;

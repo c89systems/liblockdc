@@ -9,6 +9,7 @@ int ps_history_markers_open(ps_root *, const char *, int,
 int ps_history_restore_open(ps_root *, const char *, int,
                             lc_pouch_outbox_store *, lc_error *);
 int ps_history_markers_present(ps_namespace *, int *, lc_error *);
+int ps_history_check_codec_change(ps_namespace *, lc_error *);
 /* Physical marker replacement authority. Keep the namespace pinned for the
  * scope. Only matching kind/name writers wait; no namespace/root lock spans
  * publication I/O. The diagnostic permits deterministic integration checks. */

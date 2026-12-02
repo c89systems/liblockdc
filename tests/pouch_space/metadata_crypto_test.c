@@ -1023,6 +1023,66 @@ static lc_history_consumer *history_consumer(lc_client *client,
   return consumer;
 }
 
+static void upgrade_compression_with_history(const char *endpoint,
+                                             const char *store,
+                                             const char *secret, lc_error *e) {
+  lc_client *client = open_store(endpoint, secret, 2, 1, e);
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer_position position;
+  lc_history_consumer *consumer;
+  lc_client_config config;
+  struct stat original, current;
+
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, "lagging", "a", 1, e);
+  consumer = history_consumer(client, "lagging", 1, e);
+  write_history_value(runtime->pouch, "lagging", "b", 1, e);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+  client = NULL;
+  require(stat(store, &original) == 0, "Cannot stat unsealed store");
+
+  lc_client_config_init(&config);
+  config.endpoints = &endpoint;
+  config.endpoint_count = 1;
+  config.pouch_crypto_key = secret;
+  config.pouch_compression = "zlib";
+  require(lc_client_open(&config, &client, e) == LC_ERR_PENDING && !client &&
+              e->server_code && !strcmp(e->server_code, "pouch_history_pinned"),
+          "Metadata upgrade must honor the compression history pin");
+  lc_error_cleanup(e);
+  require(stat(store, &current) == 0 && current.st_dev == original.st_dev &&
+              current.st_ino == original.st_ino,
+          "Pinned compression change replaced the source");
+
+  config.pouch_compression = "none";
+  check(lc_client_open(&config, &client, e), e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  require(ps_space_metadata_sealed(
+              ps_root_space(ps_pouch_state_root(runtime->pouch))) &&
+              !strcmp(lc_pouch_compression_mode(runtime->pouch), "none"),
+          "Same-codec upgrade must seal metadata with the existing mode");
+  consumer = history_consumer(client, "lagging",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == 1 &&
+              position.current_index_seq == 2,
+          "Same-codec upgrade changed the history position");
+  check(lc_history_consumer_unregister(consumer, e), e);
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+
+  config.pouch_compression = "zlib";
+  check(lc_client_open(&config, &client, e), e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  require(!strcmp(lc_pouch_compression_mode(runtime->pouch), "zlib"),
+          "Unregistering the consumer must allow the codec change");
+  lc_client_handle_release(runtime);
+  client->close(client);
+}
+
 enum sparse_checkpoint {
   SPARSE_STREAM_ONLY,
   SPARSE_CHECKPOINT_TAIL,
@@ -1795,9 +1855,29 @@ static void upgrade_reclaimed_history(const char *endpoint, const char *store,
   client->close(client);
 }
 
+static void drop_sparse_history_cut(lc_pouch *pouch, ps_namespace *bound,
+                                    lc_error *e) {
+  static const char name[] = PS_NAMESPACE_HISTORY_CUT_MARKER;
+  ps_space *space = ps_root_space(ps_pouch_state_root(pouch));
+  ps_namespace_info ns_info;
+  ps_catalog_info marker;
+  ps_catalog_view *view = NULL;
+  check(ps_namespace_identity(bound, &ns_info, e), e);
+  check(ps_catalog_get(space, ns_info.owner, PS_CATALOG_MARKER, name,
+                       sizeof(name) - 1, &view, e),
+        e);
+  if (view) {
+    check(ps_catalog_view_info(view, &marker, e), e);
+    ps_catalog_view_close(view);
+    check(ps_catalog_remove(space, ns_info.owner, PS_CATALOG_MARKER, name,
+                            sizeof(name) - 1, &marker.revision, e),
+          e);
+  }
+}
+
 static void upgrade_stream_history(const char *endpoint, const char *store,
                                    const char *crypto_key, int repack,
-                                   int rotate, int missing,
+                                   int rotate, int missing, int legacy,
                                    enum sparse_checkpoint mode, lc_error *e) {
   const size_t size = 768 * 1024;
   ps_pouch_compaction_result result = {0};
@@ -1830,6 +1910,8 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
     require(compacted.active_segment == before.active_segment &&
                 compacted.runs < before.runs && compacted.runs,
             "Fixture must partially repack the active segment");
+    if (legacy)
+      drop_sparse_history_cut(runtime->pouch, history.ns, e);
   }
   check(lc_pouch_state_index_seq(runtime->pouch, "lagging", &initial, e), e);
   history.ack = missing ? 0 : initial;
@@ -1883,7 +1965,7 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
   lc_history_consumer_close(consumer);
   client->close(client);
 
-  if (missing) {
+  if (missing || legacy) {
     require_refused_history_upgrade(store, crypto_key, e);
     return;
   }
@@ -1911,15 +1993,35 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
   client->close(client);
 }
 
-static void backup_sparse_binary_history(const char *endpoint,
-                                         const char *store, lc_error *e) {
+enum sparse_backup_mode { SPARSE_BINARY, SPARSE_LEGACY, SPARSE_LEGACY_SLOT };
+
+static void verify_sparse_history(lc_client *client, upgrade_history *history,
+                                  lc_error *e) {
+  lc_client_handle *runtime = NULL;
+  ps_namespace_view *view = NULL;
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  history->pouch = runtime->pouch;
+  history->versions = 0;
+  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
+                                  "lagging", 0, &history->ns, e),
+        e);
+  check(ps_namespace_history_view_open(history->ns, history->ack, &view, e), e);
+  check(ps_namespace_view_visit(view, 0, verify_history_value, history, e), e);
+  require(history->versions == (2U << history->expected) - 2,
+          "Replay must retain every pending body");
+  ps_namespace_view_close(view);
+  ps_namespace_release(history->ns);
+  lc_client_handle_release(runtime);
+}
+
+static void backup_sparse_history(const char *endpoint, const char *store,
+                                  enum sparse_backup_mode mode, lc_error *e) {
   const size_t size = 768 * 1024;
   const lc_allocator allocator = {0};
   upgrade_history history = {.ack = 2, .expected = 2};
   lc_history_consumer_position position;
   ps_pouch_compaction_result result = {0};
   ps_namespace_status before, compacted;
-  ps_namespace_view *view = NULL;
   lc_client_handle *runtime = NULL;
   lc_client *client = open_history_store(endpoint, NULL, 0, 0, e);
   lc_history_consumer *consumer;
@@ -1930,20 +2032,22 @@ static void backup_sparse_binary_history(const char *endpoint,
   int fd, length;
 
   require(binary != NULL, "Cannot allocate binary history fixture");
-  length = snprintf(record, sizeof(record), "%s.record", store);
-  require(length > 0 && (size_t)length < sizeof(record),
-          "Record path too long");
-  fd = open(record, O_RDWR | O_CREAT | O_EXCL, 0600);
-  require(fd >= 0 && !unlink(record), "Cannot create binary record fixture");
-  fixture = lc_pouch_record_file_io(fd);
-  check(lc_pouch_state_record_write_high_water(&allocator, fixture, 1, 1, e),
-        e);
-  check(lc_pouch_record_io_tail(fixture, &bytes, e), e);
   memset(binary, 'a', size);
-  require(bytes <= 1024 && pread(fd, binary + size - 1024, (size_t)bytes, 0) ==
-                               (ssize_t)bytes,
-          "Cannot read binary record fixture");
-  require(!close(fd), "Cannot close binary record fixture");
+  if (mode == SPARSE_BINARY) {
+    length = snprintf(record, sizeof(record), "%s.record", store);
+    require(length > 0 && (size_t)length < sizeof(record),
+            "Record path too long");
+    fd = open(record, O_RDWR | O_CREAT | O_EXCL, 0600);
+    require(fd >= 0 && !unlink(record), "Cannot create binary record fixture");
+    fixture = lc_pouch_record_file_io(fd);
+    check(lc_pouch_state_record_write_high_water(&allocator, fixture, 1, 1, e),
+          e);
+    check(lc_pouch_record_io_tail(fixture, &bytes, e), e);
+    require(bytes <= 1024 && pread(fd, binary + size - 1024, (size_t)bytes,
+                                   0) == (ssize_t)bytes,
+            "Cannot read binary record fixture");
+    require(!close(fd), "Cannot close binary record fixture");
+  }
 
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   write_history_value(runtime->pouch, "lagging", binary, size, e);
@@ -1958,17 +2062,38 @@ static void backup_sparse_binary_history(const char *endpoint,
   require(compacted.active_segment == before.active_segment &&
               compacted.runs < before.runs && compacted.runs,
           "Fixture must partially repack the active segment");
+  if (mode != SPARSE_BINARY)
+    drop_sparse_history_cut(runtime->pouch, history.ns, e);
   consumer = history_consumer(client, "lagging", history.ack, e);
   write_history_value(runtime->pouch, "lagging", "x", 1, e);
-  write_history_value(runtime->pouch, "lagging", "y", 1, e);
+  if (mode == SPARSE_LEGACY_SLOT)
+    history.expected = 1;
+  else
+    write_history_value(runtime->pouch, "lagging", "y", 1, e);
   check(ps_namespace_checkpoint_flush(history.ns, e), e);
-  length = snprintf(archive, sizeof(archive), "%s.archive", store);
-  require(length > 0 && (size_t)length < sizeof(archive),
-          "Archive path too long");
-  check(lc_client_pouch_backup(client, archive, NULL, e), e);
   ps_namespace_release(history.ns);
   lc_history_consumer_close(consumer);
   lc_client_handle_release(runtime);
+  client->close(client);
+
+  client = open_history_store(endpoint, NULL, 0, 0, e);
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  if (mode == SPARSE_LEGACY) {
+    require(lc_client_pouch_backup(client, archive, NULL, e) ==
+                    LC_ERR_PROTOCOL &&
+                e->server_code &&
+                !strcmp(e->server_code, "pouch_history_unavailable") &&
+                access(archive, F_OK) != 0,
+            "Unverifiable sparse history must leave the archive unpublished");
+    lc_error_cleanup(e);
+    client->close(client);
+    return;
+  }
+  if (mode == SPARSE_BINARY)
+    verify_sparse_history(client, &history, e);
+  check(lc_client_pouch_backup(client, archive, NULL, e), e);
   client->close(client);
 
   length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
@@ -1981,18 +2106,8 @@ static void backup_sparse_binary_history(const char *endpoint,
   require(position.acknowledged_index_seq == history.ack &&
               position.current_index_seq == history.ack + history.expected,
           "Backup and restore must preserve the history position");
-  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
-  history.pouch = runtime->pouch;
-  check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
-                                  "lagging", 0, &history.ns, e),
-        e);
-  check(ps_namespace_history_view_open(history.ns, history.ack, &view, e), e);
-  check(ps_namespace_view_visit(view, 0, verify_history_value, &history, e), e);
-  require(history.versions == 6, "Restore must retain both pending bodies");
-  ps_namespace_view_close(view);
-  ps_namespace_release(history.ns);
+  verify_sparse_history(client, &history, e);
   lc_history_consumer_close(consumer);
-  lc_client_handle_release(runtime);
   client->close(client);
 }
 
@@ -2178,6 +2293,8 @@ int main(int argc, char **argv) {
   int compacted = !strcmp(mode, "--upgrade-compacted");
   int checkpoint_history = !strcmp(mode, "--upgrade-compacted-checkpoint");
   int rotated = !strcmp(mode, "--upgrade-sparse-history-rotated");
+  int legacy_sparse_upgrade =
+      !strcmp(mode, "--upgrade-sparse-history-without-cut");
   int checkpoint_missing =
       !strcmp(mode, "--upgrade-sparse-history-checkpoint-missing");
   int missing_history =
@@ -2192,6 +2309,7 @@ int main(int argc, char **argv) {
           ? SPARSE_CHECKPOINT_TAIL
           : SPARSE_STREAM_ONLY;
   int sparse_history = rotated || missing_history || sparse_mode ||
+                       legacy_sparse_upgrade ||
                        !strcmp(mode, "--upgrade-sparse-history-active");
   int pinned = !strcmp(mode, "--upgrade-pinned");
   int reclaimed_missing = !strcmp(mode, "--upgrade-reclaimed-history-missing");
@@ -2210,7 +2328,14 @@ int main(int argc, char **argv) {
   int pinned_metadata = pinned_shared || pinned_rotate ||
                         !strcmp(mode, "--pinned-metadata-durable");
   int sparse_binary = !strcmp(mode, "--backup-sparse-binary-history");
+  int legacy_sparse_backup =
+      !strcmp(mode, "--backup-sparse-history-without-cut");
+  int legacy_sparse_slot =
+      !strcmp(mode, "--backup-sparse-history-from-checkpoint");
+  int sparse_backup =
+      sparse_binary || legacy_sparse_backup || legacy_sparse_slot;
   int growing_history = !strcmp(mode, "--restore-growing-history");
+  int upgrade_compression = !strcmp(mode, "--upgrade-compression-history");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -2225,7 +2350,8 @@ int main(int argc, char **argv) {
               checkpoint_history || sparse_history || pinned || workspace ||
               codec || torn || bad_tag || convert || control || certified ||
               reclaimed || retention || intact || catalog || catalog_upgrade ||
-              pinned_metadata || sparse_binary || growing_history,
+              pinned_metadata || sparse_backup || growing_history ||
+              upgrade_compression,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -2245,7 +2371,8 @@ int main(int argc, char **argv) {
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
       certified || reclaimed || retention || intact || catalog ||
-      catalog_upgrade || pinned_metadata || sparse_binary || growing_history) {
+      catalog_upgrade || pinned_metadata || sparse_backup || growing_history ||
+      upgrade_compression) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
@@ -2253,7 +2380,8 @@ int main(int argc, char **argv) {
                               &e);
     else if (sparse_history)
       upgrade_stream_history(endpoint, store, crypto_key, !intact_retained,
-                             rotated, missing_history, sparse_mode, &e);
+                             rotated, missing_history, legacy_sparse_upgrade,
+                             sparse_mode, &e);
     else if (reclaimed)
       upgrade_reclaimed_history(endpoint, store, crypto_key, reclaimed_missing,
                                 &e);
@@ -2267,10 +2395,16 @@ int main(int argc, char **argv) {
     else if (pinned_metadata)
       preserve_pinned_metadata(endpoint, store, crypto_key, pinned_shared,
                                pinned_rotate, &e);
-    else if (sparse_binary)
-      backup_sparse_binary_history(endpoint, store, &e);
+    else if (sparse_backup)
+      backup_sparse_history(endpoint, store,
+                            sparse_binary        ? SPARSE_BINARY
+                            : legacy_sparse_slot ? SPARSE_LEGACY_SLOT
+                                                 : SPARSE_LEGACY,
+                            &e);
     else if (growing_history)
       restore_growing_history(endpoint, store, crypto_key, &e);
+    else if (upgrade_compression)
+      upgrade_compression_with_history(endpoint, store, crypto_key, &e);
     else if (certified)
       verify_certified_checkpoints(store, crypto_key, &e);
     else if (retention)

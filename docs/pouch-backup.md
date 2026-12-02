@@ -31,7 +31,9 @@ receipts, queues, outbox state, transaction records, and history still retained
 for registered consumers. It omits rebuildable indexes and allocator capacity.
 While a consumer is registered, metadata changes and deletions are recorded
 in the namespace history so repeated edits to a key retain separate revisions.
-If a pending sequence owed to a consumer is unavailable, backup returns
+Backup uses the recorded replay boundary for compacted history. For older
+stores without that boundary, it can recover covered revisions from the
+checkpoint. If a pending sequence cannot be verified, backup returns
 `pouch_history_unavailable` before publishing an archive.
 The archive envelope has its own format version, lengths, payload checks, and
 an authenticated codec for encrypted files. A private sibling file is synced

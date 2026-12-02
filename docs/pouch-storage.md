@@ -82,11 +82,13 @@ to `0600` in place. The inode coordinates processes using that destination.
 
 The rewrite preserves canonical state, history pinned by registered consumers,
 and collection positions and receipts. History replay includes pending
-updates retained in the checkpoint. If replay cannot account for every
-pending sequence, the upgrade returns `pouch_history_unavailable` and leaves
-the original store in place. Before replacing the file, the upgrade preserves
-its owner, group, permissions, access ACL, and SELinux label on Linux. If it
-cannot preserve the access policy, the original stays in place.
+updates retained in the checkpoint. Older compacted stores without a recorded
+replay boundary can recover covered revisions from the checkpoint. If replay
+cannot verify every pending sequence, the upgrade returns
+`pouch_history_unavailable` and leaves the original store in place. Before
+replacing the file, the upgrade preserves its owner, group, permissions,
+access ACL, and SELinux label on Linux. If it cannot preserve the access
+policy, the original stays in place.
 Already-current containers open without a rewrite.
 Set `disable_migration=true` to receive `pouch_migration_disabled` when an
 open requires the upgrade. A later open can retry an interrupted preparation

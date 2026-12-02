@@ -95,7 +95,7 @@ if(LOCKDC_BUILD_TESTS)
     add_test(NAME pouch_space_metadata_upgrade_pinned
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
         --upgrade-pinned)
-    foreach(state IN ITEMS active rotated missing
+    foreach(state IN ITEMS active rotated missing without-cut
         checkpoint-tail checkpoint-interleaved checkpoint-missing)
       add_test(NAME pouch_space_metadata_upgrade_sparse_history_${state}
         COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
@@ -115,6 +115,8 @@ if(LOCKDC_BUILD_TESTS)
         upgrade-intact-history-retained
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
+        backup-sparse-history-without-cut backup-sparse-history-from-checkpoint
+        upgrade-compression-history
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       add_test(NAME pouch_space_metadata_${test_suffix}
@@ -263,7 +265,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
       pouch_space_metadata_crypto_test 60 --upgrade-compacted-checkpoint)
     pouch_space_darwin_case(pouch_space_metadata_upgrade_pinned
       pouch_space_metadata_crypto_test 60 --upgrade-pinned)
-    foreach(state IN ITEMS active rotated missing
+    foreach(state IN ITEMS active rotated missing without-cut
         checkpoint-tail checkpoint-interleaved checkpoint-missing)
       pouch_space_darwin_case(pouch_space_metadata_upgrade_sparse_history_${state}
         pouch_space_metadata_crypto_test 60 --upgrade-sparse-history-${state})
@@ -277,6 +279,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         upgrade-intact-history-retained
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
+        backup-sparse-history-without-cut backup-sparse-history-from-checkpoint
+        upgrade-compression-history
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       pouch_space_darwin_case(pouch_space_metadata_${test_suffix}

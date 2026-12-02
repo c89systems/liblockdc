@@ -324,3 +324,13 @@ int ps_history_markers_present(ps_namespace *ns, int *present, lc_error *e) {
   return ps_catalog_marker_prefix_present(ns->root->space, ns->identity.owner,
                                           HISTORY_MARKER + 1, present, e);
 }
+
+int ps_history_check_codec_change(ps_namespace *ns, lc_error *e) {
+  int registered, rc = ps_history_markers_present(ns, &registered, e);
+  if (rc == LC_OK && registered)
+    rc = lc_error_set(
+        e, LC_ERR_PENDING, 0,
+        "codec conversion requires unregistering namespace history consumers",
+        ns->name, "pouch_history_pinned", "pouch");
+  return rc;
+}

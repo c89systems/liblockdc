@@ -428,16 +428,10 @@ static int require_history_released(root_conversion *c, lc_error *e) {
   int rc = items_load(c, 0, PS_CATALOG_NAMESPACE, &items, e);
   for (i = 0; rc == LC_OK && i < items.count; ++i) {
     ps_namespace *ns = NULL;
-    int registered = 0;
     rc = ps_root_namespace_acquire(c->root, items.items[i].name, 0, &ns, e);
     if (rc == LC_OK)
-      rc = ps_history_markers_present(ns, &registered, e);
+      rc = ps_history_check_codec_change(ns, e);
     ps_namespace_release(ns);
-    if (rc == LC_OK && registered)
-      rc = lc_error_set(
-          e, LC_ERR_PENDING, 0,
-          "codec conversion requires unregistering namespace history consumers",
-          items.items[i].name, "pouch_history_pinned", "pouch");
   }
   items_clear(&items);
   return rc;

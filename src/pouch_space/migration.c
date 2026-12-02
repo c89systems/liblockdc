@@ -1256,7 +1256,10 @@ static int rewrite_metadata(lc_pouch *source, const char *path,
   target_options.grow_on_write = 1;
   target_options.defer_workers = 1;
   target_options.seal_metadata = 1;
-  rc = ps_backup_view_upgrade(source, view, e);
+  rc = ps_backup_view_upgrade(
+      source,
+      strcmp(target_options.logical.compression, source->compression) != 0,
+      view, e);
   if (rc == LC_OK)
     rc = ps_pouch_state_open(path, 1, allocator, &target_options, &target, e);
   if (rc == LC_OK)

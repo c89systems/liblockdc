@@ -2,6 +2,7 @@
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
 #include "namespace_work.h"
+#include "outbox_markers.h"
 #include "pouch_internal.h"
 #include "root_internal.h"
 
@@ -27,7 +28,7 @@ struct ps_backup_view {
   lc_pouch *pouch;
   ps_backup_namespace *first, **next;
   ps_backup_cut cut;
-  int recover;
+  int recover, change_codec;
 };
 
 static int failure(lc_error *e, int code, const char *server_code,
@@ -78,6 +79,9 @@ static int capture_marker(void *arg, const void *name, size_t length,
   backup_marker *marker;
   ps_catalog_info info;
   int rc;
+  if (length == sizeof(PS_NAMESPACE_HISTORY_CUT_MARKER) - 1 &&
+      !memcmp(name, PS_NAMESPACE_HISTORY_CUT_MARKER, length))
+    return LC_OK;
   marker = lc_calloc_with_allocator(a, 1, sizeof(*marker) + length);
   if (!marker)
     return failure(e, LC_ERR_NOMEM, NULL, "cannot capture Pouch backup marker");
@@ -117,6 +121,8 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   }
   rc = ps_root_namespace_acquire(ps_pouch_state_root(view->pouch), name, 0,
                                  &ns->owner, e);
+  if (rc == LC_OK && view->change_codec)
+    rc = ps_history_check_codec_change(ns->owner, e);
   if (rc == LC_OK)
     rc = ps_namespace_view_open(ns->owner, &ns->state, e);
   if (rc == LC_OK)
@@ -150,8 +156,8 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   return rc;
 }
 
-static int view_open(lc_pouch *pouch, int recover, ps_backup_view **out,
-                     lc_error *e) {
+static int view_open(lc_pouch *pouch, int recover, int change_codec,
+                     ps_backup_view **out, lc_error *e) {
   ps_root *root = ps_pouch_state_root(pouch);
   ps_space *space;
   ps_backup_view *view;
@@ -166,6 +172,7 @@ static int view_open(lc_pouch *pouch, int recover, ps_backup_view **out,
     return failure(e, LC_ERR_NOMEM, NULL, "cannot allocate Pouch backup view");
   view->pouch = pouch;
   view->recover = recover;
+  view->change_codec = change_codec;
   view->next = &view->first;
   space = ps_root_space(root);
   if (recover) {
@@ -200,11 +207,12 @@ static int view_open(lc_pouch *pouch, int recover, ps_backup_view **out,
                        "Pouch root kept changing during backup capture");
 }
 int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
-  return view_open(pouch, 0, out, e);
+  return view_open(pouch, 0, 0, out, e);
 }
 
-int ps_backup_view_upgrade(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
-  return view_open(pouch, 1, out, e);
+int ps_backup_view_upgrade(lc_pouch *pouch, int change_codec,
+                           ps_backup_view **out, lc_error *e) {
+  return view_open(pouch, 1, change_codec, out, e);
 }
 
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *view) {
