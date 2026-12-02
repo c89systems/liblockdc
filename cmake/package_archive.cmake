@@ -42,6 +42,34 @@ lockdc_import_cache_path(LOCKDC_DEPENDENCY_BUILD_ROOT)
 lockdc_import_cache_path(CMAKE_STRIP)
 lockdc_import_cache_path(LOCKDC_OTOOL)
 
+function(lockdc_read_dependency_manifest_value manifest_path key out_var)
+    if(NOT EXISTS "${manifest_path}")
+        message(FATAL_ERROR "missing dependency manifest: ${manifest_path}")
+    endif()
+    file(STRINGS "${manifest_path}" _lockdc_manifest_line
+         REGEX "^${key}=" LIMIT_COUNT 1)
+    if(NOT _lockdc_manifest_line)
+        message(FATAL_ERROR "dependency manifest ${manifest_path} is missing ${key}")
+    endif()
+    string(REGEX REPLACE "^[^=]*=" "" _lockdc_manifest_value "${_lockdc_manifest_line}")
+    set(${out_var} "${_lockdc_manifest_value}" PARENT_SCOPE)
+endfunction()
+
+set(_lockdc_dependency_manifest "${LOCKDC_EXTERNAL_ROOT}/manifest.txt")
+lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_version" _lockdc_lonejson_version)
+if(NOT "${LOCKDC_LONEJSON_BUILD_VERSION}" STREQUAL "${_lockdc_lonejson_version}")
+    message(FATAL_ERROR
+        "lonejson build and manifest versions differ: built with '${LOCKDC_LONEJSON_BUILD_VERSION}', "
+        "manifest records '${_lockdc_lonejson_version}'. Reconfigure and build with the prepared dependency SDK.")
+endif()
+lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_name" _lockdc_lonejson_asset_name)
+lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_hash" _lockdc_lonejson_asset_hash)
+string(LENGTH "${_lockdc_lonejson_asset_hash}" _lockdc_lonejson_hash_length)
+if(NOT _lockdc_lonejson_asset_name STREQUAL "liblonejson-${_lockdc_lonejson_version}-${LOCKDC_TARGET_ID}.tar.gz"
+   OR NOT _lockdc_lonejson_hash_length EQUAL 64 OR NOT _lockdc_lonejson_asset_hash MATCHES "^[a-f0-9]+$")
+    message(FATAL_ERROR "invalid lonejson release archive identity in ${_lockdc_dependency_manifest}")
+endif()
+
 file(REMOVE_RECURSE "${package_root}")
 file(MAKE_DIRECTORY "${package_root}/include/lc")
 file(MAKE_DIRECTORY "${package_root}/include")
@@ -72,33 +100,17 @@ if(NOT lockdc_dev_install_result EQUAL 0)
     message(FATAL_ERROR "failed to install development package payload")
 endif()
 
-function(lockdc_read_dependency_manifest_value manifest_path key out_var)
-    if(NOT EXISTS "${manifest_path}")
-        message(FATAL_ERROR "missing dependency manifest: ${manifest_path}")
-    endif()
-    file(STRINGS "${manifest_path}" _lockdc_manifest_line
-         REGEX "^${key}=" LIMIT_COUNT 1)
-    if(NOT _lockdc_manifest_line)
-        message(FATAL_ERROR "dependency manifest ${manifest_path} is missing ${key}")
-    endif()
-    string(REGEX REPLACE "^[^=]*=" "" _lockdc_manifest_value "${_lockdc_manifest_line}")
-    set(${out_var} "${_lockdc_manifest_value}" PARENT_SCOPE)
-endfunction()
-
 function(lockdc_write_sdk_metadata package_root)
-    set(_lockdc_dependency_manifest "${LOCKDC_EXTERNAL_ROOT}/manifest.txt")
     lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_version" _lockdc_cpkt_version)
     lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_asset_name" _lockdc_cpkt_asset_name)
     lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_asset_hash" _lockdc_cpkt_asset_hash)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_name" _lockdc_lonejson_asset_name)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_hash" _lockdc_lonejson_asset_hash)
     lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "liblql_asset_name" _lockdc_liblql_asset_name)
     lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "liblql_asset_hash" _lockdc_liblql_asset_hash)
 
     set(_lockdc_cpkt_source_url
         "https://github.com/c89systems/cpkt/releases/download/v${_lockdc_cpkt_version}/${_lockdc_cpkt_asset_name}")
     set(_lockdc_lonejson_source_url
-        "https://github.com/c89systems/lonejson/releases/download/v${LOCKDC_LONEJSON_VERSION}/${_lockdc_lonejson_asset_name}")
+        "https://github.com/c89systems/lonejson/releases/download/v${_lockdc_lonejson_version}/${_lockdc_lonejson_asset_name}")
     set(_lockdc_liblql_source_url
         "https://github.com/c89systems/liblql/releases/download/v${LOCKDC_LIBLQL_VERSION}/${_lockdc_liblql_asset_name}")
     set(_lockdc_pslog_source_url
@@ -140,7 +152,7 @@ function(lockdc_write_sdk_metadata package_root)
         "nghttp2|${LOCKDC_NGHTTP2_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|MIT|external-static-consumer"
         "libssh2|${LOCKDC_LIBSSH2_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|BSD-3-Clause|external-static-consumer"
         "libpslog|${LOCKDC_PSLOG_VERSION}|github-release|${LOCKDC_PSLOG_ASSET_NAME}|${_lockdc_pslog_source_url}|${LOCKDC_PSLOG_ASSET_HASH}|MIT|external-static-consumer"
-        "lonejson|${LOCKDC_LONEJSON_VERSION}|github-release|${_lockdc_lonejson_asset_name}|${_lockdc_lonejson_source_url}|${_lockdc_lonejson_asset_hash}|MIT|external-static-consumer"
+        "lonejson|${_lockdc_lonejson_version}|github-release|${_lockdc_lonejson_asset_name}|${_lockdc_lonejson_source_url}|${_lockdc_lonejson_asset_hash}|MIT|external-static-consumer"
         "liblql|${LOCKDC_LIBLQL_VERSION}|github-release|${_lockdc_liblql_asset_name}|${_lockdc_liblql_source_url}|${_lockdc_liblql_asset_hash}|MIT|external-static-consumer"
     )
     list(LENGTH _lockdc_dependency_rows _lockdc_dependency_row_count)

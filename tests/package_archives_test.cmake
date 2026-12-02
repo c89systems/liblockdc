@@ -22,3 +22,23 @@ include("${LOCKDC_ROOT}/tests/package_archive_assertions.cmake")
 
 assert_archive_layout("${release_archive}" "${LOCKDC_VERSION}" "${LOCKDC_TARGET_ID}"
     "${LOCKDC_SHARED_LIB_NAME}" "${LOCKDC_SHARED_SONAME}" "${LOCKDC_SHARED_LINK_NAME}")
+
+set(mismatched_build "${lockdc_test_dist_dir}/mismatched-build")
+file(MAKE_DIRECTORY "${mismatched_build}/deps")
+file(WRITE "${mismatched_build}/CMakeCache.txt" "")
+file(WRITE "${mismatched_build}/package-metadata.cmake"
+    "include(\"${LOCKDC_BINARY_DIR}/package-metadata.cmake\")\n"
+    "set(LOCKDC_BINARY_DIR \"${mismatched_build}\")\n"
+    "set(LOCKDC_EXTERNAL_ROOT \"${mismatched_build}/deps\")\n")
+file(WRITE "${mismatched_build}/deps/manifest.txt" "lonejson_version=0.1.0\n")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        -DLOCKDC_BINARY_DIR=${mismatched_build}
+        -DLOCKDC_ROOT=${LOCKDC_ROOT}
+        -DLOCKDC_DIST_DIR=${mismatched_build}/dist
+        -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
+    RESULT_VARIABLE mismatch_result
+    ERROR_VARIABLE mismatch_error)
+if(mismatch_result EQUAL 0 OR NOT mismatch_error MATCHES "lonejson build and manifest versions differ")
+    message(FATAL_ERROR "Packaging must reject mismatched lonejson provenance\n${mismatch_error}")
+endif()
