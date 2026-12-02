@@ -646,9 +646,8 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
   if (rc == LC_OK)
     rc = ps_backup_namespace_markers(ns, seed_marker, seed, e);
   if (rc == LC_OK)
-    rc = ps_backup_namespace_history(ns, seed_record, seed, e);
-  if (rc == LC_OK)
-    rc = ps_backup_namespace_records(seed->source, ns, seed_record, seed, e);
+    rc = ps_backup_namespace_seed_records(seed->source, ns, seed_record, seed,
+                                          e);
   if (rc == LC_OK && work->present)
     rc = ps_namespace_retention_hint_ensure(seed->target_ns, e);
   if (rc == LC_OK && work->phase != LC_POUCH_RETENTION_IDLE)

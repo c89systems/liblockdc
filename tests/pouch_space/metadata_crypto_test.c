@@ -2117,6 +2117,7 @@ typedef struct pinned_fixture {
   lc_pouch *pouch;
   ps_namespace *history;
   uint32_t seen;
+  int unique;
 } pinned_fixture;
 
 typedef struct pinned_body {
@@ -2145,12 +2146,16 @@ static int count_pinned_versions(void *arg, uint64_t id,
   lc_sink sink = {.write = check_pinned_body, .impl = &body};
   unsigned int kind;
   uint64_t source;
+  uint32_t bit;
   (void)id;
   if (entry->found && entry->key && !strcmp(entry->key, key)) {
     require(entry->index_seq && entry->index_seq <= HISTORY_VERSIONS &&
                 entry->bytes == HISTORY_BODY_BYTES &&
                 entry->payload_span.present,
             "Upgrade changed a pending history version");
+    bit = UINT32_C(1) << (entry->index_seq - 1);
+    require(!fixture->unique || !(fixture->seen & bit),
+            "Upgrade copied a pending history version twice");
     require(ps_namespace_parse_source_leaf(entry->payload_span.container_leaf,
                                            &kind, &source),
             "Invalid pinned body source");
@@ -2166,14 +2171,14 @@ static int count_pinned_versions(void *arg, uint64_t id,
     require(body.bytes == HISTORY_BODY_BYTES,
             "Upgrade truncated a pending body");
     ps_namespace_read_close(window);
-    fixture->seen |= UINT32_C(1) << (entry->index_seq - 1);
+    fixture->seen |= bit;
   }
   return LC_OK;
 }
 
-static void require_pinned_versions(lc_pouch *pouch, int checkpoint,
+static void require_pinned_versions(lc_pouch *pouch, int checkpoint, int unique,
                                     lc_error *e) {
-  pinned_fixture fixture = {.pouch = pouch};
+  pinned_fixture fixture = {.pouch = pouch, .unique = unique};
   ps_namespace_view *view = NULL;
   check(ps_root_namespace_acquire(ps_pouch_state_root(pouch), "pinned", 0,
                                   &fixture.history, e),
@@ -2206,9 +2211,11 @@ static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
   lc_history_consumer *consumer = history_consumer(client, "pinned", 0, e);
   lc_history_consumer_position position;
   lc_client_handle *runtime = NULL;
+  lc_pouch_state_read_result value = {0};
+  unsigned char byte;
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   write_pinned_versions(runtime->pouch, e);
-  require_pinned_versions(runtime->pouch, 1, e);
+  require_pinned_versions(runtime->pouch, 1, 1, e);
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
   client->close(client);
@@ -2221,7 +2228,14 @@ static void upgrade_pinned_store(const char *endpoint, const char *crypto_key,
               position.current_index_seq == HISTORY_VERSIONS,
           "Upgrade changed the pinned consumer position");
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
-  require_pinned_versions(runtime->pouch, 0, e);
+  require_pinned_versions(runtime->pouch, 0, 1, e);
+  check(lc_pouch_state_read(runtime->pouch, "pinned", key, &value, e), e);
+  require(value.found && value.index_seq == HISTORY_VERSIONS &&
+              value.bytes == HISTORY_BODY_BYTES && value.body &&
+              lc_source_read(value.body, &byte, 1, e) == 1 &&
+              byte == HISTORY_VERSIONS,
+          "Upgrade lost the current value of a pending revision");
+  lc_pouch_state_read_result_cleanup(&runtime->allocator, &value);
   lc_client_handle_release(runtime);
   lc_history_consumer_close(consumer);
   client->close(client);
@@ -2269,7 +2283,7 @@ static void restore_growing_history(const char *endpoint, const char *store,
   check(
       ps_status(ps_root_space(ps_pouch_state_root(runtime->pouch)), &stats, e),
       e);
-  require_pinned_versions(runtime->pouch, 0, e);
+  require_pinned_versions(runtime->pouch, 0, 0, e);
   require(stats.capacity > PS_DEFAULT_CAPACITY,
           "Archive must outgrow the initial capacity");
   lc_client_handle_release(runtime);

@@ -42,5 +42,9 @@ int ps_backup_namespace_records(lc_pouch *, const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
 int ps_backup_namespace_history(const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
+/* Seed a replacement with pending history and the remaining current state. */
+int ps_backup_namespace_seed_records(lc_pouch *, const ps_backup_namespace *,
+                                     ps_namespace_record_fn, void *,
+                                     lc_error *);
 
 #endif

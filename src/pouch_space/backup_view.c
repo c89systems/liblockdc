@@ -329,3 +329,47 @@ int ps_backup_namespace_history(const ps_backup_namespace *ns,
   visit.acknowledged = ns->acknowledged;
   return ps_namespace_view_visit(ns->history, 0, visit_history, &visit, e);
 }
+
+typedef struct seed_visit {
+  ps_namespace_record_fn visit;
+  void *arg;
+  lc_pouch_generation acknowledged, through;
+} seed_visit;
+
+static int seed_history(void *arg, uint64_t id,
+                        const lc_pouch_state_entry *entry, lc_error *e) {
+  seed_visit *seed = arg;
+  if (entry->record_type != LC_POUCH_STATE_RECORD_HIGH_WATER &&
+      entry->index_seq > seed->through)
+    seed->through = entry->index_seq;
+  return seed->visit(seed->arg, id, entry, e);
+}
+
+static int seed_current(void *arg, uint64_t id,
+                        const lc_pouch_state_entry *entry, lc_error *e) {
+  seed_visit *seed = arg;
+  /* History replay verified a contiguous sequence of revisions. A live body
+   * in that interval already has its canonical revision in the replacement. */
+  if (entry->found && entry->payload_span.present &&
+      entry->index_seq > seed->acknowledged &&
+      entry->index_seq <= seed->through)
+    return LC_OK;
+  return seed->visit(seed->arg, id, entry, e);
+}
+
+int ps_backup_namespace_seed_records(lc_pouch *pouch,
+                                     const ps_backup_namespace *ns,
+                                     ps_namespace_record_fn fn, void *arg,
+                                     lc_error *e) {
+  seed_visit seed;
+  int rc;
+  if (!ns->history)
+    return ps_backup_namespace_records(pouch, ns, fn, arg, e);
+  seed.visit = fn;
+  seed.arg = arg;
+  seed.acknowledged = seed.through = ns->acknowledged;
+  rc = ps_backup_namespace_history(ns, seed_history, &seed, e);
+  if (rc == LC_OK)
+    rc = ps_backup_namespace_records(pouch, ns, seed_current, &seed, e);
+  return rc;
+}
