@@ -107,6 +107,8 @@ foreach(provider core db)
   if(NOT expected STREQUAL actual)
     message(FATAL_ERROR "Archived ${provider} SDK provenance changed")
   endif()
+  file(READ "${sdk}/share/doc/liblockdc_postgres/sdk-provenance/${provider}.json" provider_manifest)
+  string(JSON ${provider}_release GET "${provider_manifest}" release_version)
 endforeach()
 foreach(license cpkt cpktdb postgresql openldap cyrus-sasl krb5 curl openssl zlib nghttp2 libssh2)
   if(NOT EXISTS "${sdk}/share/doc/liblockdc_postgres/licenses/${license}/LICENSE")
@@ -127,6 +129,14 @@ foreach(required lib/liblockdc_postgres.a lib/liblockdc_postgres.so
     message(FATAL_ERROR "Provider archive is missing ${required}")
   endif()
 endforeach()
+include("${sdk}/share/lockdc_postgres/package-metadata.cmake")
+set(notices_path "${sdk}/share/doc/liblockdc_postgres/lockdc-postgres-notices.txt")
+file(READ "${notices_path}" notices)
+string(FIND "${notices}" "Consumed SDK releases: cpkt ${core_release}, cpktdb ${db_release}." version_notice)
+if(NOT LOCKDC_POSTGRES_CPKT_VERSION STREQUAL core_release
+   OR NOT LOCKDC_POSTGRES_CPKTDB_VERSION STREQUAL db_release OR version_notice EQUAL -1)
+  message(FATAL_ERROR "Archived PostgreSQL SDK versions differ from the selected SDK manifests")
+endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -DLOCKDC_ROOT=${LOCKDC_ROOT}
     -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR} -DLOCKDC_DIST_DIR=${dist}
     -P "${LOCKDC_ROOT}/cmake/package_checksums.cmake"

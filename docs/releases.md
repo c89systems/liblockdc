@@ -163,7 +163,8 @@ The core release archive contains:
 
 Install cpkt, libpslog, lonejson and liblql separately. The installed CMake
 configs specify the minimum compatible versions. The package metadata records
-the verified build inputs.
+the versions CMake selected and the verified source archives. Packaging checks
+the selected versions against the acquisition manifest before staging.
 Add their prefixes to `CMAKE_PREFIX_PATH` or their pkg-config directories to
 `PKG_CONFIG_PATH` as required by the consumer. The core archive includes no
 third-party headers, static archives or shared libraries, and no PostgreSQL or

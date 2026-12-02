@@ -70,7 +70,7 @@ endforeach()
 
 foreach(forbidden_snippet
     "PSLOG_IMPLEMENTATION"
-    "pslog-${LOCKDC_PSLOG_VERSION}.h"
+    "pslog-${LOCKDC_PSLOG_BUILD_VERSION}.h"
     "pslog.c"
     "pslog.o")
     string(FIND "${build_luarock_script}" "${forbidden_snippet}" snippet_index)

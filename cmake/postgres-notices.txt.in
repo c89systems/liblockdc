@@ -1,7 +1,7 @@
 liblockdc_postgres is licensed under the project MIT license.
 It uses the public cpktdb PostgreSQL C89 facade and official dependency targets.
 
-Consumed SDK releases: cpkt @LOCKDC_CPKT_VERSION@, cpktdb @LOCKDC_CPKTDB_VERSION@.
+Consumed SDK releases: cpkt @LOCKDC_CPKT_BUILD_VERSION@, cpktdb @LOCKDC_CPKTDB_BUILD_VERSION@.
 Original SDK manifests in sdk-provenance/ record their build and payload identity.
 Their complete inventories describe those SDK bundles, including components this
 provider does not link. They are provenance, not this provider's runtime inventory.

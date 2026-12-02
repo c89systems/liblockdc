@@ -55,20 +55,42 @@ function(lockdc_read_dependency_manifest_value manifest_path key out_var)
     set(${out_var} "${_lockdc_manifest_value}" PARENT_SCOPE)
 endfunction()
 
+function(lockdc_verify_dependency_version dependency)
+    string(TOUPPER "${dependency}" name)
+    set(resolved_version "${LOCKDC_${name}_BUILD_VERSION}")
+    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_version" manifest_version)
+    if(resolved_version STREQUAL "" OR NOT resolved_version STREQUAL manifest_version)
+        message(FATAL_ERROR
+            "${dependency} build and manifest versions differ: built with '${resolved_version}', "
+            "manifest records '${manifest_version}'. Reconfigure and build with the prepared dependency SDK.")
+    endif()
+endfunction()
+
+function(lockdc_read_dependency_archive dependency archive_prefix out_name out_hash)
+    string(TOUPPER "${dependency}" name)
+    set(resolved_version "${LOCKDC_${name}_BUILD_VERSION}")
+    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_asset_name" archive_name)
+    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_asset_hash" archive_hash)
+    string(LENGTH "${archive_hash}" hash_length)
+    if(NOT archive_name STREQUAL "${archive_prefix}-${resolved_version}-${LOCKDC_TARGET_ID}.tar.gz"
+       OR NOT hash_length EQUAL 64 OR NOT archive_hash MATCHES "^[a-f0-9]+$")
+        message(FATAL_ERROR "invalid ${dependency} release archive identity in ${_lockdc_dependency_manifest}")
+    endif()
+    set(${out_name} "${archive_name}" PARENT_SCOPE)
+    set(${out_hash} "${archive_hash}" PARENT_SCOPE)
+endfunction()
+
 set(_lockdc_dependency_manifest "${LOCKDC_EXTERNAL_ROOT}/manifest.txt")
-lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_version" _lockdc_lonejson_version)
-if(NOT "${LOCKDC_LONEJSON_BUILD_VERSION}" STREQUAL "${_lockdc_lonejson_version}")
-    message(FATAL_ERROR
-        "lonejson build and manifest versions differ: built with '${LOCKDC_LONEJSON_BUILD_VERSION}', "
-        "manifest records '${_lockdc_lonejson_version}'. Reconfigure and build with the prepared dependency SDK.")
+foreach(dependency cpkt openssl zlib curl nghttp2 libssh2 pslog lonejson liblql)
+    lockdc_verify_dependency_version("${dependency}")
+endforeach()
+if(LOCKDC_BUILD_POSTGRES)
+    lockdc_verify_dependency_version(cpktdb)
 endif()
-lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_name" _lockdc_lonejson_asset_name)
-lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "lonejson_asset_hash" _lockdc_lonejson_asset_hash)
-string(LENGTH "${_lockdc_lonejson_asset_hash}" _lockdc_lonejson_hash_length)
-if(NOT _lockdc_lonejson_asset_name STREQUAL "liblonejson-${_lockdc_lonejson_version}-${LOCKDC_TARGET_ID}.tar.gz"
-   OR NOT _lockdc_lonejson_hash_length EQUAL 64 OR NOT _lockdc_lonejson_asset_hash MATCHES "^[a-f0-9]+$")
-    message(FATAL_ERROR "invalid lonejson release archive identity in ${_lockdc_dependency_manifest}")
-endif()
+lockdc_read_dependency_archive(cpkt cpkt _lockdc_cpkt_asset_name _lockdc_cpkt_asset_hash)
+lockdc_read_dependency_archive(pslog libpslog _lockdc_pslog_asset_name _lockdc_pslog_asset_hash)
+lockdc_read_dependency_archive(lonejson liblonejson _lockdc_lonejson_asset_name _lockdc_lonejson_asset_hash)
+lockdc_read_dependency_archive(liblql liblql _lockdc_liblql_asset_name _lockdc_liblql_asset_hash)
 
 file(REMOVE_RECURSE "${package_root}")
 file(MAKE_DIRECTORY "${package_root}/include/lc")
@@ -101,20 +123,14 @@ if(NOT lockdc_dev_install_result EQUAL 0)
 endif()
 
 function(lockdc_write_sdk_metadata package_root)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_version" _lockdc_cpkt_version)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_asset_name" _lockdc_cpkt_asset_name)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "cpkt_asset_hash" _lockdc_cpkt_asset_hash)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "liblql_asset_name" _lockdc_liblql_asset_name)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "liblql_asset_hash" _lockdc_liblql_asset_hash)
-
     set(_lockdc_cpkt_source_url
-        "https://github.com/c89systems/cpkt/releases/download/v${_lockdc_cpkt_version}/${_lockdc_cpkt_asset_name}")
+        "https://github.com/c89systems/cpkt/releases/download/v${LOCKDC_CPKT_BUILD_VERSION}/${_lockdc_cpkt_asset_name}")
     set(_lockdc_lonejson_source_url
-        "https://github.com/c89systems/lonejson/releases/download/v${_lockdc_lonejson_version}/${_lockdc_lonejson_asset_name}")
+        "https://github.com/c89systems/lonejson/releases/download/v${LOCKDC_LONEJSON_BUILD_VERSION}/${_lockdc_lonejson_asset_name}")
     set(_lockdc_liblql_source_url
-        "https://github.com/c89systems/liblql/releases/download/v${LOCKDC_LIBLQL_VERSION}/${_lockdc_liblql_asset_name}")
+        "https://github.com/c89systems/liblql/releases/download/v${LOCKDC_LIBLQL_BUILD_VERSION}/${_lockdc_liblql_asset_name}")
     set(_lockdc_pslog_source_url
-        "https://github.com/c89systems/libpslog/releases/download/v${LOCKDC_PSLOG_VERSION}/${LOCKDC_PSLOG_ASSET_NAME}")
+        "https://github.com/c89systems/libpslog/releases/download/v${LOCKDC_PSLOG_BUILD_VERSION}/${_lockdc_pslog_asset_name}")
 
     file(WRITE "${package_root}/share/lockdc/package-metadata.cmake"
         "set(LOCKDC_PACKAGE_NAME \"liblockdc\")\n"
@@ -131,7 +147,7 @@ function(lockdc_write_sdk_metadata package_root)
     # those providers are built in the same workspace. PostgreSQL owns its own
     # optional artifact/dependency closure; it cannot become a core prerequisite.
     file(APPEND "${package_root}/share/lockdc/package-metadata.cmake"
-        "set(LOCKDC_CPKT_VERSION \"${_lockdc_cpkt_version}\")\n")
+        "set(LOCKDC_CPKT_VERSION \"${LOCKDC_CPKT_BUILD_VERSION}\")\n")
 
     file(WRITE "${package_root}/share/lockdc/dependencies.json" "{\n")
     file(APPEND "${package_root}/share/lockdc/dependencies.json"
@@ -141,19 +157,19 @@ function(lockdc_write_sdk_metadata package_root)
         "  \"target_id\": \"${LOCKDC_TARGET_ID}\",\n"
         "  \"dependency_mode\": \"external\",\n"
         "  \"sdk_prerequisites\": [\n"
-        "    {\"name\": \"cpkt\", \"version\": \"${_lockdc_cpkt_version}\", \"source_url\": \"${_lockdc_cpkt_source_url}\", \"sha256\": \"${_lockdc_cpkt_asset_hash}\"}\n"
+        "    {\"name\": \"cpkt\", \"version\": \"${LOCKDC_CPKT_BUILD_VERSION}\", \"source_url\": \"${_lockdc_cpkt_source_url}\", \"sha256\": \"${_lockdc_cpkt_asset_hash}\"}\n"
         "  ],\n"
         "  \"dependencies\": [\n")
 
     set(_lockdc_dependency_rows
-        "openssl|${LOCKDC_OPENSSL_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|Apache-2.0|external-static-consumer"
-        "zlib|${LOCKDC_ZLIB_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|Zlib|external-static-consumer"
-        "curl|${LOCKDC_CURL_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|curl|external-static-consumer"
-        "nghttp2|${LOCKDC_NGHTTP2_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|MIT|external-static-consumer"
-        "libssh2|${LOCKDC_LIBSSH2_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|BSD-3-Clause|external-static-consumer"
-        "libpslog|${LOCKDC_PSLOG_VERSION}|github-release|${LOCKDC_PSLOG_ASSET_NAME}|${_lockdc_pslog_source_url}|${LOCKDC_PSLOG_ASSET_HASH}|MIT|external-static-consumer"
-        "lonejson|${_lockdc_lonejson_version}|github-release|${_lockdc_lonejson_asset_name}|${_lockdc_lonejson_source_url}|${_lockdc_lonejson_asset_hash}|MIT|external-static-consumer"
-        "liblql|${LOCKDC_LIBLQL_VERSION}|github-release|${_lockdc_liblql_asset_name}|${_lockdc_liblql_source_url}|${_lockdc_liblql_asset_hash}|MIT|external-static-consumer"
+        "openssl|${LOCKDC_OPENSSL_BUILD_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|Apache-2.0|external-static-consumer"
+        "zlib|${LOCKDC_ZLIB_BUILD_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|Zlib|external-static-consumer"
+        "curl|${LOCKDC_CURL_BUILD_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|curl|external-static-consumer"
+        "nghttp2|${LOCKDC_NGHTTP2_BUILD_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|MIT|external-static-consumer"
+        "libssh2|${LOCKDC_LIBSSH2_BUILD_VERSION}|cpkt|${_lockdc_cpkt_asset_name}|${_lockdc_cpkt_source_url}|${_lockdc_cpkt_asset_hash}|BSD-3-Clause|external-static-consumer"
+        "libpslog|${LOCKDC_PSLOG_BUILD_VERSION}|github-release|${_lockdc_pslog_asset_name}|${_lockdc_pslog_source_url}|${_lockdc_pslog_asset_hash}|MIT|external-static-consumer"
+        "lonejson|${LOCKDC_LONEJSON_BUILD_VERSION}|github-release|${_lockdc_lonejson_asset_name}|${_lockdc_lonejson_source_url}|${_lockdc_lonejson_asset_hash}|MIT|external-static-consumer"
+        "liblql|${LOCKDC_LIBLQL_BUILD_VERSION}|github-release|${_lockdc_liblql_asset_name}|${_lockdc_liblql_source_url}|${_lockdc_liblql_asset_hash}|MIT|external-static-consumer"
     )
     list(LENGTH _lockdc_dependency_rows _lockdc_dependency_row_count)
     math(EXPR _lockdc_dependency_last_index "${_lockdc_dependency_row_count} - 1")
@@ -381,8 +397,8 @@ if(LOCKDC_BUILD_POSTGRES)
         "set(LOCKDC_POSTGRES_VERSION \"${LOCKDC_VERSION}\")\n"
         "set(LOCKDC_POSTGRES_TARGET_ID \"${LOCKDC_TARGET_ID}\")\n"
         "set(LOCKDC_POSTGRES_CORE_ABI \"${LOCKDC_ABI_VERSION}\")\n"
-        "set(LOCKDC_POSTGRES_CPKT_VERSION \"${LOCKDC_CPKT_VERSION}\")\n"
-        "set(LOCKDC_POSTGRES_CPKTDB_VERSION \"${LOCKDC_CPKTDB_VERSION}\")\n")
+        "set(LOCKDC_POSTGRES_CPKT_VERSION \"${LOCKDC_CPKT_BUILD_VERSION}\")\n"
+        "set(LOCKDC_POSTGRES_CPKTDB_VERSION \"${LOCKDC_CPKTDB_BUILD_VERSION}\")\n")
     lockdc_verify_darwin_macho_metadata("${provider_root}")
     file(GLOB provider_libraries LIST_DIRECTORIES false
         "${provider_root}/lib/liblockdc_postgres.a"

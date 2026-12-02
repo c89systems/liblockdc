@@ -1,3 +1,5 @@
+include("${LOCKDC_BINARY_DIR}/package-metadata.cmake")
+set(manifest "${LOCKDC_EXTERNAL_ROOT}/manifest.txt")
 string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef lockdc_test_suffix)
 set(lockdc_test_dist_dir "${LOCKDC_BINARY_DIR}/test-artifacts/package-archives-test-${lockdc_test_suffix}")
 
@@ -21,7 +23,8 @@ endif()
 include("${LOCKDC_ROOT}/tests/package_archive_assertions.cmake")
 
 assert_archive_layout("${release_archive}" "${LOCKDC_VERSION}" "${LOCKDC_TARGET_ID}"
-    "${LOCKDC_SHARED_LIB_NAME}" "${LOCKDC_SHARED_SONAME}" "${LOCKDC_SHARED_LINK_NAME}")
+    "${LOCKDC_SHARED_LIB_NAME}" "${LOCKDC_SHARED_SONAME}" "${LOCKDC_SHARED_LINK_NAME}"
+    "${manifest}")
 
 set(mismatched_build "${lockdc_test_dist_dir}/mismatched-build")
 file(MAKE_DIRECTORY "${mismatched_build}/deps")
@@ -30,15 +33,24 @@ file(WRITE "${mismatched_build}/package-metadata.cmake"
     "include(\"${LOCKDC_BINARY_DIR}/package-metadata.cmake\")\n"
     "set(LOCKDC_BINARY_DIR \"${mismatched_build}\")\n"
     "set(LOCKDC_EXTERNAL_ROOT \"${mismatched_build}/deps\")\n")
-file(WRITE "${mismatched_build}/deps/manifest.txt" "lonejson_version=0.1.0\n")
-execute_process(
-    COMMAND "${CMAKE_COMMAND}"
-        -DLOCKDC_BINARY_DIR=${mismatched_build}
-        -DLOCKDC_ROOT=${LOCKDC_ROOT}
-        -DLOCKDC_DIST_DIR=${mismatched_build}/dist
-        -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
-    RESULT_VARIABLE mismatch_result
-    ERROR_VARIABLE mismatch_error)
-if(mismatch_result EQUAL 0 OR NOT mismatch_error MATCHES "lonejson build and manifest versions differ")
-    message(FATAL_ERROR "Packaging must reject mismatched lonejson provenance\n${mismatch_error}")
+file(READ "${manifest}" manifest_text)
+set(dependencies cpkt openssl zlib curl nghttp2 libssh2 pslog lonejson liblql)
+if(LOCKDC_BUILD_POSTGRES)
+    list(APPEND dependencies cpktdb)
 endif()
+foreach(dependency IN LISTS dependencies)
+    string(REGEX REPLACE "(^|\n)${dependency}_version=[^\n]*" "\\1${dependency}_version=0.1.0"
+        mismatched_manifest "${manifest_text}")
+    file(WRITE "${mismatched_build}/deps/manifest.txt" "${mismatched_manifest}")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            -DLOCKDC_BINARY_DIR=${mismatched_build}
+            -DLOCKDC_ROOT=${LOCKDC_ROOT}
+            -DLOCKDC_DIST_DIR=${mismatched_build}/dist
+            -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
+        RESULT_VARIABLE mismatch_result
+        ERROR_VARIABLE mismatch_error)
+    if(mismatch_result EQUAL 0 OR NOT mismatch_error MATCHES "${dependency} build and manifest versions differ")
+        message(FATAL_ERROR "Packaging must reject mismatched ${dependency} provenance\n${mismatch_error}")
+    endif()
+endforeach()

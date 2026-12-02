@@ -35,6 +35,7 @@ execute_process(
         -DLOCKDC_BUILD_EXAMPLES=OFF
         -DLOCKDC_BUILD_BENCHMARKS=OFF
         -DLOCKDC_BUILD_FUZZERS=OFF
+        -DLOCKDC_CURL_VERSION=99.0.0
         -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
         -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
         -DLOCKDC_TARGET_ARCH=${LOCKDC_TARGET_ARCH}
@@ -51,4 +52,12 @@ if(NOT configure_result EQUAL 0)
         "expected a plain C-only configure to succeed without a working C++ compiler\n"
         "stdout:\n${configure_stdout}\n"
         "stderr:\n${configure_stderr}")
+endif()
+
+include("${LOCKDC_BINARY_DIR}/package-metadata.cmake")
+set(expected_curl_version "${LOCKDC_CURL_BUILD_VERSION}")
+include("${build_dir}/package-metadata.cmake")
+if(LOCKDC_CURL_BUILD_VERSION STREQUAL "" OR LOCKDC_CURL_BUILD_VERSION STREQUAL "99.0.0"
+   OR NOT LOCKDC_CURL_BUILD_VERSION STREQUAL expected_curl_version)
+    message(FATAL_ERROR "Configure did not record the selected curl version '${expected_curl_version}'")
 endif()
