@@ -8,6 +8,8 @@
 - Upgrade lonejson to 0.51.0 (ABI 29) across all seven SDK targets. The Lua rock
   accepts lonejson 0.51.0-1 or newer. SSE handlers and JSON decoders now receive
   `data:` as bytes arrive.
+- Set the native CMake compatibility baselines to liblockdc 0.32.0 for the core
+  and PostgreSQL SDKs and lonejson 0.50.0 for the native JSON dependency.
 
 ## 0.32.0
 

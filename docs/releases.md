@@ -161,8 +161,9 @@ The core release archive contains:
 - `share/lockdc/package-metadata.cmake` and `share/lockdc/dependencies.json`
 - project documentation, licenses and dependency notices
 
-Supply dependency SDKs separately: cpkt, libpslog, lonejson and liblql, using
-the versions and compatibility requirements recorded in the package metadata.
+Install cpkt, libpslog, lonejson and liblql separately. The installed CMake
+configs specify the minimum compatible versions. The package metadata records
+the verified build inputs.
 Add their prefixes to `CMAKE_PREFIX_PATH` or their pkg-config directories to
 `PKG_CONFIG_PATH` as required by the consumer. The core archive includes no
 third-party headers, static archives or shared libraries, and no PostgreSQL or
@@ -170,8 +171,8 @@ Lua module payload. cmocka is used only for tests; cpktmisc is not required.
 See the [C SDK quickstart](../README.md#install-and-link-the-c-sdk) for a
 complete CMake consumer and a client example.
 
-PostgreSQL applications also install the matching optional provider archive and
-the compatible cpktdb SDK. The provider archive supplies its own public header,
+PostgreSQL applications also install the optional provider archive and a
+compatible cpktdb SDK. The provider archive supplies its own public header,
 static/shared libraries, consumer metadata, documentation, licenses and SDK
 provenance. See the [PostgreSQL installation guide](postgres.md#build-link-and-install)
 and [Lua distribution model](lua.md#distribution-model) for their separate

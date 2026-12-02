@@ -62,13 +62,11 @@ set(pslog_VERSION "0.13.0")
 ]=])
     lockdc_write_fake_package_version("${fake_pslog_dir}" "0.13.0" "pslogConfigVersion.cmake")
 
-    # A newer compatible provider exercises the consumer's minimum version.
     file(WRITE "${fake_lonejson_dir}/lonejsonConfig.cmake" [=[
 if(NOT TARGET lonejson::lonejson)
   add_library(lonejson::lonejson INTERFACE IMPORTED)
 endif()
 set(lonejson_FOUND TRUE)
-set(lonejson_VERSION "0.51.1")
 set(lonejson_curl_FOUND TRUE)
 set(lonejson_oidc_FOUND TRUE)
 set(lonejson_openssl_FOUND TRUE)
@@ -289,8 +287,8 @@ project(lockdc_shared_only_dependency_probe C)
 
 find_package(lockdc CONFIG REQUIRED)
 
-if(NOT lonejson_VERSION VERSION_EQUAL "0.51.1")
-  message(FATAL_ERROR "lockdc did not select the newer lonejson provider")
+if(NOT lonejson_VERSION VERSION_EQUAL EXPECTED_LONEJSON_VERSION)
+  message(FATAL_ERROR "lockdc did not select lonejson ${EXPECTED_LONEJSON_VERSION}")
 endif()
 if(NOT TARGET lockdc::shared)
   message(FATAL_ERROR "lockdc::shared was not provided for shared-compatible dependency configs")
@@ -328,18 +326,23 @@ endforeach()
         "${fake_liblql_dir}"
         "${consumer_src_dir}"
         "${consumer_bin_dir}")
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" ${lockdc_probe_configure_args}
-        RESULT_VARIABLE probe_result
-        OUTPUT_VARIABLE probe_stdout
-        ERROR_VARIABLE probe_stderr
-    )
-    if(NOT probe_result EQUAL 0)
-        message(FATAL_ERROR
-            "lockdc package rejected a shared-only consumer even though shared-compatible dependency targets were available\n"
-            "stdout:\n${probe_stdout}\n"
-            "stderr:\n${probe_stderr}")
-    endif()
+    foreach(lonejson_version 0.50.0 0.51.1)
+        lockdc_write_fake_package_version("${fake_lonejson_dir}" "${lonejson_version}"
+            "lonejsonConfigVersion.cmake")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" ${lockdc_probe_configure_args}
+                -DEXPECTED_LONEJSON_VERSION=${lonejson_version}
+            RESULT_VARIABLE probe_result
+            OUTPUT_VARIABLE probe_stdout
+            ERROR_VARIABLE probe_stderr
+        )
+        if(NOT probe_result EQUAL 0)
+            message(FATAL_ERROR
+                "lockdc package rejected a shared-only consumer with lonejson ${lonejson_version}\n"
+                "stdout:\n${probe_stdout}\n"
+                "stderr:\n${probe_stderr}")
+        endif()
+    endforeach()
 endfunction()
 
 function(lockdc_assert_config_supports_repeated_required_discovery package_prefix external_root test_root)

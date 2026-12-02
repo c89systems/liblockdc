@@ -15,11 +15,11 @@ are available.
 
 ## Install and link the C SDK
 
-Extract the [target SDK archive](docs/releases.md#sdk-archives) and its matching
-cpkt, libpslog, lonejson, and liblql SDKs. Each prefix should contain the
-archive's `include/` and `lib/` directories. Use a compiler and runtime
-compatible with the target SDK. For GNU shared builds, the supplied dependencies
-require glibc 2.43 or later.
+Extract the target SDK archive and compatible cpkt, libpslog, lonejson, and
+liblql SDKs. Each prefix should contain the archive's `include/` and `lib/`
+directories. Use a compiler and runtime compatible with the target SDK. For GNU
+shared builds, the supplied dependencies require glibc 2.43 or later.
+[SDK archives](docs/releases.md#sdk-archives)
 
 Save the C program in the next section as `quickstart.c` alongside this
 `CMakeLists.txt`.
@@ -28,7 +28,7 @@ Save the C program in the next section as `quickstart.c` alongside this
 cmake_minimum_required(VERSION 3.24)
 project(lockdc_quickstart LANGUAGES C)
 
-find_package(lockdc CONFIG REQUIRED COMPONENTS static)
+find_package(lockdc 0.32.0 CONFIG REQUIRED COMPONENTS static)
 add_executable(quickstart quickstart.c)
 set_target_properties(quickstart PROPERTIES
     C_STANDARD 90 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)

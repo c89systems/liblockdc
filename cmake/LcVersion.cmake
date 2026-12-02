@@ -82,3 +82,19 @@ function(lc_detect_version out_var)
 
   set(${out_var} "${_lc_version}" PARENT_SCOPE)
 endfunction()
+
+function(lc_write_package_version_file output version compatible_since)
+  write_basic_package_version_file("${output}.basic" VERSION "${version}"
+    COMPATIBILITY AnyNewerVersion)
+  file(READ "${output}.basic" version_check)
+  file(CONFIGURE OUTPUT "${output}" CONTENT [=[
+set(PACKAGE_VERSION "@version@")
+
+if(NOT "${PACKAGE_FIND_VERSION}" STREQUAL "" AND
+   PACKAGE_FIND_VERSION VERSION_LESS "@compatible_since@")
+  set(PACKAGE_VERSION_COMPATIBLE FALSE)
+  return()
+endif()
+
+@version_check@]=] @ONLY)
+endfunction()

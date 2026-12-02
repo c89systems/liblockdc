@@ -1,8 +1,8 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 set(_lockdc_postgres_prefix "${PACKAGE_PREFIX_DIR}")
-find_dependency(lockdc @PROJECT_VERSION@ CONFIG REQUIRED)
-find_dependency(CpktPostgres CONFIG REQUIRED)
+find_dependency(lockdc @LOCKDC_COMPATIBLE_SINCE@ CONFIG)
+find_dependency(CpktPostgres @LOCKDC_CPKT_POSTGRES_MIN_VERSION@ CONFIG)
 set(PACKAGE_PREFIX_DIR "${_lockdc_postgres_prefix}")
 foreach(variant static shared)
   set(lockdc_postgres_${variant}_FOUND FALSE)

@@ -178,7 +178,11 @@ file(WRITE "${source}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(postgres_sdk_consumer C CXX)
 list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
-find_package(lockdc_postgres CONFIG REQUIRED COMPONENTS static shared)
+find_package(lockdc_postgres ${LOCKDC_SDK_FLOOR} CONFIG REQUIRED COMPONENTS static shared)
+if(NOT lockdc_VERSION VERSION_EQUAL LOCKDC_SDK_VERSION)
+  message(FATAL_ERROR "PostgreSQL did not select the expected core SDK ${LOCKDC_SDK_VERSION}")
+endif()
+find_package(lockdc ${LOCKDC_SDK_VERSION} EXACT CONFIG REQUIRED COMPONENTS static shared)
 foreach(variant static shared)
   foreach(language c cpp)
     add_executable(consumer_${variant}_${language} main.${language})
@@ -224,6 +228,8 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}" -B "${root}/build"
     "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
     "-DCMAKE_CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG}"
     "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+    "-DLOCKDC_SDK_VERSION=${LOCKDC_VERSION}"
+    "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
     "-DSANITIZER_OPTIONS=${sanitizer_options}"
     "-DCMAKE_PREFIX_PATH=${prefixes}" "-DPROBE_RUNTIME_FLAGS=${runtime_flags}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)

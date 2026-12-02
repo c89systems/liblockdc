@@ -91,7 +91,7 @@ use `LD_LIBRARY_PATH` or a host Lua interpreter.
 
 ## Dependencies
 
-| Dependency | Version | Use |
+| Dependency | Build pin | Use |
 | --- | --- | --- |
 | [cpkt](https://github.com/c89systems/cpkt) | 0.7.0 | Core SDK dependencies and Lua runtime |
 | [cpktdb](https://github.com/c89systems/cpktdb) | 0.4.0 | Optional PostgreSQL C89 facade and database SDK |
@@ -100,11 +100,17 @@ use `LD_LIBRARY_PATH` or a host Lua interpreter.
 | liblql | 0.4.1 | Pouch query support |
 | cmocka | 2.0.2 | Unit tests only; target-specific static library from cpkt |
 
-Lonejson 0.51.0 uses ABI 29, introduced in 0.49.0 with the push-fed value visitor
-on the runtime receiver. The installed CMake package accepts 0.51.0 or newer
-compatible releases. Consumers upgrading from ABI 28 must rebuild against
-the matching SDK, including Lua native modules. Check the status of mapped-record
-init/reset/cleanup calls. See the [upgrade notes](../CHANGELOG.md#upgrading-from-030x).
+Release builds use checksum-verified inputs. CMake consumers request a minimum
+compatible dependency version. For lonejson the native baseline is 0.50.0,
+and the 0.51.0 build pin uses the same ABI 29. Consumers upgrading from ABI 28
+must rebuild against the matching SDK, including Lua native modules. Check the
+status of mapped-record init/reset/cleanup calls. See the
+[upgrade notes](../CHANGELOG.md#upgrading-from-030x).
+
+The `lockdc` and `lockdc_postgres` CMake packages accept baselines starting
+at liblockdc 0.32.0 for core ABI 10. CMake also accepts version ranges, such as
+`0.32.0...<0.34.0`, to cap the accepted SDK version. The PostgreSQL package
+requests a compatible core SDK from that same baseline.
 
 OpenSSL, curl, zlib, nghttp2, libssh2, and Lua come from cpkt. cmocka comes from
 cpkt's target-specific SDK and remains a test-only dependency.

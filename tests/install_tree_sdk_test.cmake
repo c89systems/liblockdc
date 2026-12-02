@@ -219,7 +219,25 @@ if(NOT "${LOCKDC_BOOTLIN_RUNTIME_LOADER}" STREQUAL "")
     endforeach()
 endif()
 
-find_package(lockdc CONFIG REQUIRED)
+set(lockdc_search CONFIG PATHS "${LOCKDC_SDK_PREFIX}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+if(LOCKDC_SDK_FLOOR VERSION_GREATER "0.31.0")
+    find_package(lockdc 0.31.0...<99.0.0 QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted a version range below its compatibility floor")
+    endif()
+endif()
+if(LOCKDC_SDK_FLOOR VERSION_LESS LOCKDC_SDK_VERSION)
+    find_package(lockdc ${LOCKDC_SDK_FLOOR}...<${LOCKDC_SDK_VERSION} QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted a version range that excludes the SDK")
+    endif()
+    find_package(lockdc ${LOCKDC_SDK_FLOOR} EXACT QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted an exact request for an older SDK")
+    endif()
+endif()
+find_package(lockdc ${LOCKDC_SDK_VERSION} EXACT REQUIRED ${lockdc_search})
+find_package(lockdc ${LOCKDC_SDK_FLOOR}...<99.0.0 REQUIRED ${lockdc_search})
 
 function(lockdc_assert_no_raw_dependency_links target_name)
     get_target_property(link_items "${target_name}" INTERFACE_LINK_LIBRARIES)
@@ -343,6 +361,9 @@ set(lockdc_consumer_configure_command
     "-DCMAKE_C_FLAGS_DEBUG=${LOCKDC_C_FLAGS_DEBUG}"
     "-DCMAKE_PREFIX_PATH=${lockdc_consumer_prefix_path_arg}"
     "-Dlockdc_DIR=${install_prefix}/lib/cmake/lockdc"
+    "-DLOCKDC_SDK_PREFIX=${install_prefix}"
+    "-DLOCKDC_SDK_VERSION=${LOCKDC_VERSION}"
+    "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
     "-DCURL_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/CURL"
     "-DOpenSSL_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/OpenSSL"
     "-DZLIB_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/zlib"

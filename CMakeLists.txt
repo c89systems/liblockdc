@@ -93,6 +93,21 @@ set(LOCKDC_CMOCKA_VERSION "2.0.2" CACHE STRING "Pinned cmocka release used for u
 set(LOCKDC_PSLOG_VERSION "0.13.0" CACHE STRING "Pinned libpslog release used for SDK logging." FORCE)
 set(LOCKDC_CPKT_VERSION "0.7.0" CACHE STRING "Pinned cpkt dependency bundle version." FORCE)
 set(LOCKDC_CPKTDB_VERSION "0.4.0" CACHE STRING "Pinned cpktdb database bundle version." FORCE)
+
+# CMake consumption baselines. The acquisition pins above can advance separately.
+set(LOCKDC_CURL_MIN_VERSION "8.22.0")
+set(LOCKDC_OPENSSL_MIN_VERSION "3.6.5")
+set(LOCKDC_ZLIB_MIN_VERSION "1.3.2")
+set(LOCKDC_NGHTTP2_MIN_VERSION "1.70.0")
+set(LOCKDC_LIBSSH2_MIN_VERSION "1.11.1")
+set(LOCKDC_PSLOG_MIN_VERSION "0.13.0")
+set(LOCKDC_LONEJSON_MIN_VERSION "0.50.0")
+set(LOCKDC_LIBLQL_MIN_VERSION "0.4.1")
+set(LOCKDC_CMOCKA_MIN_VERSION "2.0.2")
+set(LOCKDC_CPKT_MIN_VERSION "0.7.0")
+# CpktPostgres versions its CMake package by the PostgreSQL release.
+set(LOCKDC_CPKT_POSTGRES_MIN_VERSION "18.6")
+
 set(LOCKDC_MIN_ABI_VERSION "10")
 set(LOCKDC_ABI_VERSION "${LOCKDC_MIN_ABI_VERSION}" CACHE STRING "Shared-library ABI/SOVERSION for liblockdc.")
 if(LOCKDC_ABI_VERSION MATCHES "^[0-9]+$" AND LOCKDC_ABI_VERSION LESS LOCKDC_MIN_ABI_VERSION)
@@ -131,6 +146,12 @@ if(NOT LOCKDC_BUILD_STATIC AND NOT LOCKDC_BUILD_SHARED)
 endif()
 if(NOT LOCKDC_ABI_VERSION MATCHES "^[0-9]+$")
     message(FATAL_ERROR "LOCKDC_ABI_VERSION must be a non-negative integer.")
+endif()
+# Advance the compatibility floor when the public SDK compatibility span ends.
+set(LOCKDC_COMPATIBLE_SINCE "0.32.0")
+if(PROJECT_VERSION VERSION_LESS LOCKDC_COMPATIBLE_SINCE OR
+   NOT LOCKDC_ABI_VERSION EQUAL LOCKDC_MIN_ABI_VERSION)
+    set(LOCKDC_COMPATIBLE_SINCE "${PROJECT_VERSION}")
 endif()
 
 if(LOCKDC_BUILD_FUZZERS)
@@ -915,9 +936,9 @@ if(LOCKDC_BUILD_POSTGRES)
     configure_package_config_file(cmake/lockdc_postgresConfig.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc_postgresConfig.cmake"
         INSTALL_DESTINATION lib/cmake/lockdc_postgres)
-    write_basic_package_version_file(
+    lc_write_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc_postgresConfigVersion.cmake"
-        VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+        "${PROJECT_VERSION}" "${LOCKDC_COMPATIBLE_SINCE}")
     configure_file(cmake/lockdc_postgres.pc.in
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc-postgres.pc" @ONLY)
     configure_file(cmake/postgres-notices.txt.in
@@ -1044,10 +1065,9 @@ configure_package_config_file(
     "${CMAKE_CURRENT_BINARY_DIR}/lockdcConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/lockdc"
 )
-write_basic_package_version_file(
+lc_write_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/lockdcConfigVersion.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMajorVersion
+    "${PROJECT_VERSION}" "${LOCKDC_COMPATIBLE_SINCE}"
 )
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_metadata.cmake.in" LOCKDC_PACKAGE_METADATA_TEMPLATE)
