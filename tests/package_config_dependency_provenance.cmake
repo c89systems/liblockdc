@@ -62,17 +62,18 @@ set(pslog_VERSION "0.13.0")
 ]=])
     lockdc_write_fake_package_version("${fake_pslog_dir}" "0.13.0" "pslogConfigVersion.cmake")
 
+    # A newer compatible provider exercises the consumer's minimum version.
     file(WRITE "${fake_lonejson_dir}/lonejsonConfig.cmake" [=[
 if(NOT TARGET lonejson::lonejson)
   add_library(lonejson::lonejson INTERFACE IMPORTED)
 endif()
 set(lonejson_FOUND TRUE)
-set(lonejson_VERSION "0.50.0")
+set(lonejson_VERSION "0.51.1")
 set(lonejson_curl_FOUND TRUE)
 set(lonejson_oidc_FOUND TRUE)
 set(lonejson_openssl_FOUND TRUE)
 ]=])
-    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.50.0" "lonejsonConfigVersion.cmake")
+    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.51.1" "lonejsonConfigVersion.cmake")
 
     file(WRITE "${fake_liblql_dir}/liblqlConfig.cmake" [=[
 if(NOT TARGET liblql::lql)
@@ -288,6 +289,9 @@ project(lockdc_shared_only_dependency_probe C)
 
 find_package(lockdc CONFIG REQUIRED)
 
+if(NOT lonejson_VERSION VERSION_EQUAL "0.51.1")
+  message(FATAL_ERROR "lockdc did not select the newer lonejson provider")
+endif()
 if(NOT TARGET lockdc::shared)
   message(FATAL_ERROR "lockdc::shared was not provided for shared-compatible dependency configs")
 endif()

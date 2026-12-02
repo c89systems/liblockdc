@@ -250,26 +250,26 @@ fi
 lonejson_asset_name="liblonejson-$lonejson_version-$dependency_target_id.tar.gz"
 lonejson_download_url="https://github.com/c89systems/lonejson/releases/download/v$lonejson_version/$lonejson_asset_name"
 case "$lonejson_asset_name" in
-  liblonejson-0.50.0-x86_64-linux-gnu.tar.gz)
-    lonejson_asset_hash=c0b855e40cc21a39a3d4bb5366f0e7f3629e53c956a0e675dea69791a7d7b936
+  liblonejson-0.51.0-x86_64-linux-gnu.tar.gz)
+    lonejson_asset_hash=6bf83cef42a5c91001fbb65a2d162b967817b488110c55afc8ac49950b7df23f
     ;;
-  liblonejson-0.50.0-x86_64-linux-musl.tar.gz)
-    lonejson_asset_hash=e736ab07a9694558fab51d1b7403a2d0ce8884900be9d0bcee7ca1903489ef12
+  liblonejson-0.51.0-x86_64-linux-musl.tar.gz)
+    lonejson_asset_hash=25281761901b7a37f07c9c52a87c577d2836f12660612a9a6c75e2778cbf8a84
     ;;
-  liblonejson-0.50.0-aarch64-linux-gnu.tar.gz)
-    lonejson_asset_hash=0bcc6d753b65bf122d7941fca0e4671f0dfdb508c4cfff968fe628357db7b04e
+  liblonejson-0.51.0-aarch64-linux-gnu.tar.gz)
+    lonejson_asset_hash=e15df8627289a007489967ade0f619347c18f17b27b89aa71a3516db59334f07
     ;;
-  liblonejson-0.50.0-aarch64-linux-musl.tar.gz)
-    lonejson_asset_hash=d18d291a2c6a731aa54205673633221e388e4fbea3e5e2ee15caf8a0c653b04b
+  liblonejson-0.51.0-aarch64-linux-musl.tar.gz)
+    lonejson_asset_hash=a443d1b205aba0ee864cdb7789ff1844b6b891e8e0d457c43979f3f6deb972f8
     ;;
-  liblonejson-0.50.0-armhf-linux-gnu.tar.gz)
-    lonejson_asset_hash=5ea12a2dc327811101bad13dff23182c54a2bfa7133e87352442147706e6b094
+  liblonejson-0.51.0-armhf-linux-gnu.tar.gz)
+    lonejson_asset_hash=51eb670aa4c5838cd6eeae721e588cff4eab59860bb561218973dc151fcc70ee
     ;;
-  liblonejson-0.50.0-armhf-linux-musl.tar.gz)
-    lonejson_asset_hash=d11abea1a1e0e387426b230fb19c7ef35086b351b40245a10efb12784ee64797
+  liblonejson-0.51.0-armhf-linux-musl.tar.gz)
+    lonejson_asset_hash=38ea09abf11ff9d5ed112835f3a3b9c8852377c88cef2eacfe5ac0ecba398e78
     ;;
-  liblonejson-0.50.0-arm64-apple-darwin.tar.gz)
-    lonejson_asset_hash=efc25f93d2768fb57f89d54025711ae3f82f7feeba1c776b25108b43356d8031
+  liblonejson-0.51.0-arm64-apple-darwin.tar.gz)
+    lonejson_asset_hash=2d27ad075f7431c08905be6cef24c642a59f2d7dc032547ff97c3c6c2985165c
     ;;
   *)
     printf 'unsupported lonejson release asset: %s\n' "$lonejson_asset_name" >&2

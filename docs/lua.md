@@ -43,7 +43,7 @@ described below.
 The generated rockspec expects:
 
 - package `lockdc`
-- `lonejson == 0.50.0-1`
+- `lonejson >= 0.51.0-1`
 - Lua `>= 5.5, < 5.6`
 
 The lifecycle executes and packages only Lua 5.5. Each release includes the
@@ -79,14 +79,12 @@ The LuaRocks path export supplies the installed `lonejson` module as well as
 interpreter: prefix-selected `lockdc` modules carry their SDK runtime path and
 the lifecycle checks them through the Bootlin runner.
 
-The C SDK is pinned to the matching `lonejson 0.50.0` native dependency for
-mapped state load/save and internal typed JSON parsing. The Lua rock declares
-the corresponding Lua-facing `lonejson` rock so Lua JSON behavior and the C
-SDK JSON boundary stay in the same release line.
+SDK builds use lonejson 0.51.0 for mapped state load/save and internal typed
+JSON parsing. The Lua rock accepts lonejson 0.51.0-1 or newer.
 
-Lonejson 0.50.0 uses native ABI **29**, introduced in 0.49.0 with an additional
+Lonejson 0.51.0 uses native ABI **29**, introduced in 0.49.0 with an additional
 runtime receiver method. When upgrading from liblockdc 0.30.x, rebuild the Lua
-native modules against the new SDK and install the matching lonejson rock.
+native modules against the new SDK and install a supported lonejson rock.
 Use matching headers and libraries throughout the embedding application.
 
 ## Dependency ownership
@@ -108,7 +106,7 @@ default workers, including the 128 KiB glibc Debug policy and native musl.
 That means:
 
 - `liblockdc` ships the `lockdc` Lua module
-- the `lockdc` rock declares the supported `lonejson` Lua rock version
+- the `lockdc` rock declares the minimum `lonejson` Lua rock version
 - downstream consumers such as `vectis` should use the same `lonejson` Lua
   dependency declared by `lockdc` instead of bundling a competing copy
 

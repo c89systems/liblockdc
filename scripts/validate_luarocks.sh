@@ -19,7 +19,7 @@ lua_script="$4"
 lua_bin="${LOCKDC_LUA_BIN:?LOCKDC_LUA_BIN must name the project-built Bootlin Lua runner}"
 luarocks_bin="${LOCKDC_LUAROCKS_BIN:-luarocks}"
 lua_version="${LOCKDC_LUA_VERSION:-5.5}"
-lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-https://github.com/c89systems/lonejson/releases/download/v0.50.0/lonejson-0.50.0-1.src.rock}"
+lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-https://github.com/c89systems/lonejson/releases/download/v0.51.0/lonejson-0.51.0-1.src.rock}"
 luarocks_build_root="${LOCKDC_LUAROCKS_BUILD_ROOT:-${tree_dir}/.luarocks-build}"
 luarocks_workdir="${LOCKDC_LUAROCKS_WORKDIR:-$PWD}"
 run_lua_smoke="${LOCKDC_RUN_LUA_SMOKE:-1}"
@@ -100,6 +100,24 @@ install_lonejson_dependency() (
           fi
           cp "$lonejson_rockspec" "$lonejson_source_dir/"
           cd "$lonejson_source_dir"
+          # A checkout-local archive cache belongs to the outer SDK build.
+          # The unpacked rock can reuse copies in its own validated cache.
+          case "${CPKT_DEPENDENCY_CACHE:-}" in
+            "$luarocks_workdir"/build/*|"$luarocks_workdir"/.cache/*)
+              rock_cache="$PWD/.cache/cpkt-archives"
+              if [ "$(uname -s)" = Linux ]; then
+                target_id=$(scripts/detect_native_bootlin_target.sh)
+                for archive in "$CPKT_DEPENDENCY_CACHE"/archives/sha256/*/cpkt-*-"$target_id".tar.gz; do
+                  [ -f "$archive" ] || continue
+                  digest_dir=${archive%/*}
+                  destination="$rock_cache/archives/sha256/${digest_dir##*/}"
+                  mkdir -p "$destination"
+                  cp "$archive" "$destination/"
+                done
+              fi
+              export CPKT_DEPENDENCY_CACHE="$rock_cache"
+              ;;
+          esac
           "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lonejson_rockspec"
         )
         return 0

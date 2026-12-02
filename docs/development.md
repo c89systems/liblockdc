@@ -95,13 +95,14 @@ use `LD_LIBRARY_PATH` or a host Lua interpreter.
 | --- | --- | --- |
 | [cpkt](https://github.com/c89systems/cpkt) | 0.7.0 | Core SDK dependencies and Lua runtime |
 | [cpktdb](https://github.com/c89systems/cpktdb) | 0.4.0 | Optional PostgreSQL C89 facade and database SDK |
-| lonejson | 0.50.0 (ABI 29) | JSON parsing, mapping, and streaming |
+| lonejson | 0.51.0 (ABI 29) | JSON parsing, mapping, and streaming |
 | libpslog | 0.13.0 | SDK diagnostics |
 | liblql | 0.4.1 | Pouch query support |
 | cmocka | 2.0.2 | Unit tests only; target-specific static library from cpkt |
 
-Lonejson 0.50.0 uses ABI 29, introduced in 0.49.0 with the push-fed value visitor
-on the runtime receiver. Consumers upgrading from ABI 28 must rebuild against
+Lonejson 0.51.0 uses ABI 29, introduced in 0.49.0 with the push-fed value visitor
+on the runtime receiver. The installed CMake package accepts 0.51.0 or newer
+compatible releases. Consumers upgrading from ABI 28 must rebuild against
 the matching SDK, including Lua native modules. Check the status of mapped-record
 init/reset/cleanup calls. See the [upgrade notes](../CHANGELOG.md#upgrading-from-030x).
 
