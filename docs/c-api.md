@@ -202,7 +202,7 @@ The provider's own ABI remains **0**. See the
 See [Pouch guards](pouch-storage.md#coordinate-application-sessions) for
 ownership and contention behavior.
 
-The dependency ABI is separate: the SDK uses lonejson 0.51.0 with ABI **29**.
+The SDK uses lonejson 0.52.0 with its own ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
 the runtime receiver. Mapped-record init/reset/cleanup calls return status and
 accept an optional error output. Check initialization/reset before using records;

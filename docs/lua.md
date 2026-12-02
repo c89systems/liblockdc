@@ -79,10 +79,10 @@ The LuaRocks path export supplies the installed `lonejson` module as well as
 interpreter: prefix-selected `lockdc` modules carry their SDK runtime path and
 the lifecycle checks them through the Bootlin runner.
 
-SDK builds use lonejson 0.51.0 for mapped state load/save and internal typed
+SDK builds use lonejson 0.52.0 for mapped state load/save and internal typed
 JSON parsing. The Lua rock accepts lonejson 0.51.0-1 or newer.
 
-Lonejson 0.51.0 uses native ABI **29**, introduced in 0.49.0 with an additional
+Lonejson 0.52.0 uses native ABI **29**, introduced in 0.49.0 with an additional
 runtime receiver method. When upgrading from liblockdc 0.30.x, rebuild the Lua
 native modules against the new SDK and install a supported lonejson rock.
 Use matching headers and libraries throughout the embedding application.

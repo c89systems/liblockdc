@@ -71,7 +71,7 @@ set(lonejson_curl_FOUND TRUE)
 set(lonejson_oidc_FOUND TRUE)
 set(lonejson_openssl_FOUND TRUE)
 ]=])
-    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.51.1" "lonejsonConfigVersion.cmake")
+    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.52.1" "lonejsonConfigVersion.cmake")
 
     file(WRITE "${fake_liblql_dir}/liblqlConfig.cmake" [=[
 if(NOT TARGET liblql::lql)
@@ -326,7 +326,7 @@ endforeach()
         "${fake_liblql_dir}"
         "${consumer_src_dir}"
         "${consumer_bin_dir}")
-    foreach(lonejson_version 0.50.0 0.51.1)
+    foreach(lonejson_version 0.50.0 0.52.1)
         lockdc_write_fake_package_version("${fake_lonejson_dir}" "${lonejson_version}"
             "lonejsonConfigVersion.cmake")
         execute_process(
