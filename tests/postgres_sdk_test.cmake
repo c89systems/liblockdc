@@ -254,27 +254,84 @@ math(EXPR wrong_abi "${LOCKDC_ABI_VERSION} + 1")
 string(REPLACE "#define LC_ABI_VERSION ${LOCKDC_ABI_VERSION}"
   "#define LC_ABI_VERSION ${wrong_abi}" core_header "${core_header}")
 file(WRITE "${wrong_abi_sdk}/include/lc/version.h" "${core_header}")
+set(static_provider "${root}/static-provider")
+file(MAKE_DIRECTORY "${static_provider}/lib")
+file(COPY "${sdk}/lib/cmake" "${sdk}/lib/liblockdc_postgres.a"
+  DESTINATION "${static_provider}/lib")
+file(COPY "${sdk}/include" DESTINATION "${static_provider}")
+
 file(MAKE_DIRECTORY "${root}/abi-probe")
 file(WRITE "${root}/abi-probe/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
-project(postgres_incompatible_core C)
+project(postgres_core_abi C)
 list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
-find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS static shared)
-if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
-  message(FATAL_ERROR "PostgreSQL package accepted a core with the wrong ABI")
+
+if(scenario STREQUAL "wrong-core")
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS static shared)
+  if(NOT lockdc_CONFIG STREQUAL "${expected_core_config}")
+    message(FATAL_ERROR "ABI probe selected the wrong core config: ${lockdc_CONFIG}")
+  endif()
+  if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "PostgreSQL package accepted a core with the wrong ABI")
+  endif()
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI")
+    message(FATAL_ERROR "The provider did not report the incompatible core ABI")
+  endif()
+  return()
 endif()
-if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI")
-  message(FATAL_ERROR "The provider did not report the incompatible core ABI")
+
+find_package(lockdc "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS static shared)
+if(scenario STREQUAL "build-interface")
+  foreach(variant static shared)
+    set_property(TARGET lockdc::${variant} PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+      "$<BUILD_INTERFACE:${lockdc_INCLUDE_DIR}>"
+      "$<INSTALL_INTERFACE:${wrong_core_include}>")
+  endforeach()
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS static shared)
+  if(NOT TARGET lockdc::postgres_static OR NOT TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "Compatible build-interface core did not provide both PostgreSQL targets")
+  endif()
+  return()
+endif()
+
+# Simulate an existing import whose shared core came from the other SDK.
+set_property(TARGET lockdc::shared PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${wrong_core_include}")
+find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED
+  COMPONENTS static OPTIONAL_COMPONENTS shared)
+if(NOT TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared OR lockdc_postgres_shared_FOUND)
+  message(FATAL_ERROR "Only the PostgreSQL static component should be available")
+endif()
+if(scenario STREQUAL "wrong-shared")
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS shared)
+  if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_shared
+     OR NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI.*lockdc::shared")
+    message(FATAL_ERROR "Required shared component did not report its incompatible core ABI")
+  endif()
 endif()
 ]=])
-list(REMOVE_ITEM prefixes "${core_sdk}")
-list(INSERT prefixes 1 "${wrong_abi_sdk}")
-execute_process(COMMAND "${CMAKE_COMMAND}" -S "${root}/abi-probe" -B "${root}/abi-probe-build"
-    "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
-    "-DCMAKE_PREFIX_PATH=${prefixes}" "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
-    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
-if(NOT rc EQUAL 0)
-  message(FATAL_ERROR "PostgreSQL core ABI check failed\n${output}\n${error}")
+set(abi_failures "")
+foreach(scenario wrong-core static-only wrong-shared build-interface)
+  set(core_prefix "${core_sdk}")
+  set(provider_prefix "${sdk}")
+  if(scenario STREQUAL "wrong-core")
+    set(core_prefix "${wrong_abi_sdk}")
+  elseif(scenario STREQUAL "static-only")
+    set(provider_prefix "${static_provider}")
+  endif()
+  execute_process(COMMAND "${CMAKE_COMMAND}" -S "${root}/abi-probe" -B "${root}/abi-${scenario}"
+      "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+      "-DCMAKE_PREFIX_PATH=${prefixes}" "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
+      "-Dlockdc_ROOT=${core_sdk}" "-Dlockdc_DIR=${core_prefix}/lib/cmake/lockdc"
+      "-Dlockdc_postgres_DIR=${provider_prefix}/lib/cmake/lockdc_postgres"
+      "-Dexpected_core_config=${core_prefix}/lib/cmake/lockdc/lockdcConfig.cmake"
+      "-Dwrong_core_include=${wrong_abi_sdk}/include" "-Dscenario=${scenario}"
+      RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(NOT rc EQUAL 0)
+    string(APPEND abi_failures "\n${scenario}:\n${output}\n${error}")
+  endif()
+endforeach()
+if(abi_failures)
+  message(FATAL_ERROR "PostgreSQL core ABI checks failed\n${abi_failures}")
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${root}/build" --parallel 1
