@@ -261,11 +261,11 @@ file(COPY "${sdk}/lib/cmake" "${sdk}/lib/liblockdc_postgres.a"
 file(COPY "${sdk}/include" DESTINATION "${static_provider}")
 set(shared_core "${root}/shared-only-core")
 file(MAKE_DIRECTORY "${shared_core}/lib")
-file(COPY "${wrong_abi_sdk}/include" DESTINATION "${shared_core}")
-file(COPY "${wrong_abi_sdk}/lib/cmake"
-  "${wrong_abi_sdk}/lib/${LOCKDC_SHARED_LIB_NAME}"
-  "${wrong_abi_sdk}/lib/${LOCKDC_SHARED_SONAME}"
-  "${wrong_abi_sdk}/lib/${LOCKDC_SHARED_LINK_NAME}"
+file(COPY "${core_sdk}/include" DESTINATION "${shared_core}")
+file(COPY "${core_sdk}/lib/cmake"
+  "${core_sdk}/lib/${LOCKDC_SHARED_LIB_NAME}"
+  "${core_sdk}/lib/${LOCKDC_SHARED_SONAME}"
+  "${core_sdk}/lib/${LOCKDC_SHARED_LINK_NAME}"
   DESTINATION "${shared_core}/lib")
 
 file(MAKE_DIRECTORY "${root}/abi-probe")
@@ -284,8 +284,8 @@ if(scenario STREQUAL "wrong-core")
   if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
     message(FATAL_ERROR "PostgreSQL package accepted a core with the wrong ABI")
   endif()
-  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI")
-    message(FATAL_ERROR "The provider did not report the incompatible core ABI")
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI [0-9]+\\. The selected lockdc::static headers")
+    message(FATAL_ERROR "The provider did not report the incompatible static core ABI")
   endif()
   if(DEFINED CpktPostgres_CONFIG)
     message(FATAL_ERROR "An incompatible core must be rejected before finding CpktPostgres")
@@ -301,6 +301,9 @@ if(scenario STREQUAL "no-common-variant")
   find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET)
   if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
     message(FATAL_ERROR "PostgreSQL package reported success without a usable variant")
+  endif()
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "no provider library with a compatible lockdc core target")
+    message(FATAL_ERROR "The provider did not report the lack of a compatible variant")
   endif()
   return()
 endif()
@@ -334,7 +337,8 @@ if(scenario STREQUAL "lookup-retry")
 endif()
 find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED
   COMPONENTS static OPTIONAL_COMPONENTS shared)
-if(NOT TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared OR lockdc_postgres_shared_FOUND)
+if(NOT lockdc_postgres_static_FOUND OR NOT TARGET lockdc::postgres_static
+   OR TARGET lockdc::postgres_shared OR lockdc_postgres_shared_FOUND)
   message(FATAL_ERROR "Only the PostgreSQL static component should be available")
 endif()
 if(scenario STREQUAL "lookup-retry")
