@@ -89,6 +89,10 @@ if(LOCKDC_BUILD_POSTGRES)
 endif()
 lockdc_read_dependency_archive(cpkt cpkt _lockdc_cpkt_asset_name _lockdc_cpkt_asset_hash)
 lockdc_read_dependency_archive(pslog libpslog _lockdc_pslog_asset_name _lockdc_pslog_asset_hash)
+if(NOT "${LOCKDC_PSLOG_BUILD_ASSET_HASH}" STREQUAL ""
+   AND NOT LOCKDC_PSLOG_BUILD_ASSET_HASH STREQUAL _lockdc_pslog_asset_hash)
+    message(FATAL_ERROR "pslog archive checksum differs from the acquisition pin in ${_lockdc_dependency_manifest}")
+endif()
 lockdc_read_dependency_archive(lonejson liblonejson _lockdc_lonejson_asset_name _lockdc_lonejson_asset_hash)
 lockdc_read_dependency_archive(liblql liblql _lockdc_liblql_asset_name _lockdc_liblql_asset_hash)
 

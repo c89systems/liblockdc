@@ -8,7 +8,7 @@ file(READ "${LOCKDC_ROOT}/cmake/LcDependencies.cmake" lc_dependencies_text)
 file(READ "${LOCKDC_ROOT}/scripts/deps.sh" deps_script_text)
 
 set(expected_asset_name
-    "set(asset_name \"libpslog-\${LOCKDC_PSLOG_VERSION}-\${LOCKDC_TARGET_ID}.tar.gz\")")
+    "set(asset_name \"libpslog-\${version}-\${LOCKDC_TARGET_ID}.tar.gz\")")
 string(FIND "${lc_dependencies_text}" "${expected_asset_name}" asset_name_pos)
 if(asset_name_pos EQUAL -1)
   message(FATAL_ERROR

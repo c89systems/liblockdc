@@ -34,13 +34,7 @@ file(WRITE "${mismatched_build}/package-metadata.cmake"
     "set(LOCKDC_BINARY_DIR \"${mismatched_build}\")\n"
     "set(LOCKDC_EXTERNAL_ROOT \"${mismatched_build}/deps\")\n")
 file(READ "${manifest}" manifest_text)
-set(dependencies cpkt openssl zlib curl nghttp2 libssh2 pslog lonejson liblql)
-if(LOCKDC_BUILD_POSTGRES)
-    list(APPEND dependencies cpktdb)
-endif()
-foreach(dependency IN LISTS dependencies)
-    string(REGEX REPLACE "(^|\n)${dependency}_version=[^\n]*" "\\1${dependency}_version=0.1.0"
-        mismatched_manifest "${manifest_text}")
+function(assert_manifest_rejected mismatched_manifest expected_error)
     file(WRITE "${mismatched_build}/deps/manifest.txt" "${mismatched_manifest}")
     execute_process(
         COMMAND "${CMAKE_COMMAND}"
@@ -50,7 +44,22 @@ foreach(dependency IN LISTS dependencies)
             -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
         RESULT_VARIABLE mismatch_result
         ERROR_VARIABLE mismatch_error)
-    if(mismatch_result EQUAL 0 OR NOT mismatch_error MATCHES "${dependency} build and manifest versions differ")
-        message(FATAL_ERROR "Packaging must reject mismatched ${dependency} provenance\n${mismatch_error}")
+    if(mismatch_result EQUAL 0 OR NOT mismatch_error MATCHES "${expected_error}")
+        message(FATAL_ERROR "Expected packaging to report '${expected_error}'\n${mismatch_error}")
     endif()
+endfunction()
+
+set(dependencies cpkt openssl zlib curl nghttp2 libssh2 pslog lonejson liblql)
+if(LOCKDC_BUILD_POSTGRES)
+    list(APPEND dependencies cpktdb)
+endif()
+foreach(dependency IN LISTS dependencies)
+    string(REGEX REPLACE "(^|\n)${dependency}_version=[^\n]*" "\\1${dependency}_version=0.1.0"
+        mismatched_manifest "${manifest_text}")
+    assert_manifest_rejected("${mismatched_manifest}" "${dependency} build and manifest versions differ")
 endforeach()
+
+string(REPEAT "0" 64 wrong_hash)
+string(REGEX REPLACE "(^|\n)pslog_asset_hash=[^\n]*" "\\1pslog_asset_hash=${wrong_hash}"
+    mismatched_manifest "${manifest_text}")
+assert_manifest_rejected("${mismatched_manifest}" "pslog archive checksum differs")
