@@ -59,7 +59,12 @@ foreach(dependency IN LISTS dependencies)
     assert_manifest_rejected("${mismatched_manifest}" "${dependency} build and manifest versions differ")
 endforeach()
 
-string(REPEAT "0" 64 wrong_hash)
-string(REGEX REPLACE "(^|\n)pslog_asset_hash=[^\n]*" "\\1pslog_asset_hash=${wrong_hash}"
-    mismatched_manifest "${manifest_text}")
-assert_manifest_rejected("${mismatched_manifest}" "pslog archive checksum differs")
+# The acquisition version keeps this check active even if its hash is lost
+# from build metadata. Compatible SDKs without a known pin rely on the manifest.
+if(LOCKDC_PSLOG_BUILD_VERSION STREQUAL LOCKDC_PSLOG_PIN_VERSION
+   OR NOT "${LOCKDC_PSLOG_BUILD_ASSET_HASH}" STREQUAL "")
+    string(REPEAT "0" 64 wrong_hash)
+    string(REGEX REPLACE "(^|\n)pslog_asset_hash=[^\n]*" "\\1pslog_asset_hash=${wrong_hash}"
+        mismatched_manifest "${manifest_text}")
+    assert_manifest_rejected("${mismatched_manifest}" "pslog archive checksum differs")
+endif()
