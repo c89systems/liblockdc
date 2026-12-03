@@ -75,7 +75,8 @@ if(LOCKDC_BUILD_TESTS)
     ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tmp.c)
   target_include_directories(pouch_space_metadata_crypto_test PRIVATE
     ${CMAKE_SOURCE_DIR}/src)
-  target_link_libraries(pouch_space_metadata_crypto_test PRIVATE pouch_space_private)
+  target_compile_definitions(pouch_space_metadata_crypto_test PRIVATE LOCKDC_TEST_BUILD=1)
+  target_link_libraries(pouch_space_metadata_crypto_test PRIVATE pouch_space_test_support)
   lc_configure_c_test_target(pouch_space_metadata_crypto_test)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     add_test(NAME pouch_space_metadata_crypto
@@ -116,7 +117,7 @@ if(LOCKDC_BUILD_TESTS)
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
         backup-sparse-history-without-cut backup-sparse-history-from-checkpoint
-        upgrade-compression-history
+        upgrade-compression-history upgrade-aborted-upload
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       add_test(NAME pouch_space_metadata_${test_suffix}
@@ -280,7 +281,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
         backup-sparse-history-without-cut backup-sparse-history-from-checkpoint
-        upgrade-compression-history
+        upgrade-compression-history upgrade-aborted-upload
         pinned-metadata-durable pinned-metadata-shared pinned-metadata-rollover)
       string(REPLACE "-" "_" test_suffix "${mode}")
       pouch_space_darwin_case(pouch_space_metadata_${test_suffix}

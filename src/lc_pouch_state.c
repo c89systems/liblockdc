@@ -6778,7 +6778,10 @@ static int lc_pouch_state_reserve_index_records(
                             "pouch");
       }
       end_index = base + (uint64_t)count;
-      cache->max_version = end_index;
+      /* Typed writes reserve in the private manifest. Publish the resident
+       * high-water only when the append or metadata transaction commits. */
+      if (pouch->storage.ops == NULL)
+        cache->max_version = end_index;
       manifest->state_max_version = end_index;
       if (first_index_out != NULL) {
         *first_index_out = base + 1UL;
@@ -7316,8 +7319,11 @@ binary_append_ready:
       rc = pouch->storage.ops->metadata->commit(
           pouch->storage.context, metadata_plan, &storage_batch,
           lc_pouch_state_storage_commit_mode(pouch), &result, error);
-      if (rc == LC_OK && pouch->storage.coordinated_namespaces)
-        cache->storage_checkpoint_epoch = result.checkpoint_epoch;
+      if (rc == LC_OK) {
+        cache->max_version = manifest->state_max_version;
+        if (pouch->storage.coordinated_namespaces)
+          cache->storage_checkpoint_epoch = result.checkpoint_epoch;
+      }
     } else
       rc = lc_pouch_state_defer_fsync(pouch, fd, error);
   }
@@ -13902,6 +13908,7 @@ static void lc_pouch_state_storage_append_publish(
   cache->storage_incarnation = append->incarnation;
   cache->segment_count = (unsigned long)append->segments;
   cache->active_segment_offset = tail;
+  cache->max_version = manifest->state_max_version;
 }
 
 /* Delete intents have metadata and a lifetime, but no application body. */

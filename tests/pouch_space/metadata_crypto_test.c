@@ -1023,6 +1023,97 @@ static lc_history_consumer *history_consumer(lc_client *client,
   return consumer;
 }
 
+typedef struct expiring_upload {
+  lc_history_consumer *consumer;
+  lc_history_consumer_position position;
+  time_t now;
+} expiring_upload;
+
+static int expiring_upload_clock(clockid_t id, struct timespec *out,
+                                 void *context) {
+  if (id != CLOCK_REALTIME)
+    return clock_gettime(id, out);
+  out->tv_sec = __atomic_load_n((time_t *)context, __ATOMIC_RELAXED);
+  out->tv_nsec = 0;
+  return 0;
+}
+
+static size_t read_expiring_upload(void *context, void *bytes, size_t count,
+                                   lc_error *e) {
+  expiring_upload *upload = context;
+  if (__atomic_load_n(&upload->now, __ATOMIC_RELAXED) != 1000)
+    return 0;
+  check(
+      lc_history_consumer_get_position(upload->consumer, &upload->position, e),
+      e);
+  require(count >= 2, "Expiry fixture requires room for a JSON object");
+  memcpy(bytes, "{}", 2);
+  __atomic_store_n(&upload->now, 1301, __ATOMIC_RELAXED);
+  return 2;
+}
+
+static void upgrade_after_aborted_upload(const char *endpoint, const char *path,
+                                         const char *secret, lc_error *e) {
+  lc_client *client;
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer;
+  lc_history_consumer_position before, after;
+  lc_lease *lease = NULL;
+  lc_acquire_req request;
+  lc_source *upload = NULL;
+  expiring_upload fixture = {0};
+  char archive[4096];
+  int length = snprintf(archive, sizeof(archive), "%s.archive", path);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  fixture.now = 1000;
+  lc_pouch_test_queue_clock_gettime = expiring_upload_clock;
+  lc_pouch_test_queue_time_context = &fixture.now;
+  client = open_store(endpoint, secret, 2, 1, e);
+  consumer = history_consumer(client, ns, 0, e);
+  fixture.consumer = consumer;
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  write_history_value(runtime->pouch, ns, body, sizeof(body) - 1, e);
+  lc_acquire_req_init(&request);
+  request.key = key;
+  request.owner = owner;
+  request.ttl_seconds = 300;
+  check(lc_acquire(client, &request, &lease, e), e);
+  check(lc_history_consumer_get_position(consumer, &before, e), e);
+  check(lc_source_from_callbacks(read_expiring_upload, NULL, NULL, &fixture,
+                                 &upload, e),
+        e);
+  require(lc_lease_update(lease, upload, NULL, e) == LC_ERR_INVALID &&
+              fixture.now == 1301 && e->message &&
+              strstr(e->message, "lease validation failed"),
+          "A lease that expired during upload must reject the staged value");
+  lc_error_cleanup(e);
+  lc_source_close(upload);
+  lc_lease_close(lease);
+  write_history_key(runtime->pouch, ns, "following-key", "{}", 2, e);
+  check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  check(lc_history_consumer_get_position(consumer, &after, e), e);
+  require(fixture.position.current_index_seq == before.current_index_seq,
+          "A private upload advanced the committed history position");
+  require(after.current_index_seq == before.current_index_seq + 1,
+          "An aborted upload consumed committed index sequences");
+  lc_history_consumer_close(consumer);
+  lc_client_handle_release(runtime);
+  client->close(client);
+  lc_pouch_test_queue_clock_gettime = NULL;
+  lc_pouch_test_queue_time_context = NULL;
+
+  client = open_store(endpoint, secret, 0, 0, e);
+  consumer =
+      history_consumer(client, ns, LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &after, e), e);
+  require(after.acknowledged_index_seq == before.acknowledged_index_seq &&
+              after.current_index_seq == before.current_index_seq + 1,
+          "Upgrade changed the pending history after an aborted upload");
+  lc_history_consumer_close(consumer);
+  client->close(client);
+}
+
 static void upgrade_compression_with_history(const char *endpoint,
                                              const char *store,
                                              const char *secret, lc_error *e) {
@@ -2350,6 +2441,7 @@ int main(int argc, char **argv) {
       sparse_binary || legacy_sparse_backup || legacy_sparse_slot;
   int growing_history = !strcmp(mode, "--restore-growing-history");
   int upgrade_compression = !strcmp(mode, "--upgrade-compression-history");
+  int aborted_upload = !strcmp(mode, "--upgrade-aborted-upload");
   int shared = !strcmp(mode, "--checkpoint-shared");
   int checkpoint = shared || !strcmp(mode, "--checkpoint");
   int torn = !strcmp(mode, "--checkpoint-torn");
@@ -2365,7 +2457,7 @@ int main(int argc, char **argv) {
               codec || torn || bad_tag || convert || control || certified ||
               reclaimed || retention || intact || catalog || catalog_upgrade ||
               pinned_metadata || sparse_backup || growing_history ||
-              upgrade_compression,
+              upgrade_compression || aborted_upload,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -2386,7 +2478,7 @@ int main(int argc, char **argv) {
       compacted || checkpoint_history || sparse_history || pinned ||
       certified || reclaimed || retention || intact || catalog ||
       catalog_upgrade || pinned_metadata || sparse_backup || growing_history ||
-      upgrade_compression) {
+      upgrade_compression || aborted_upload) {
     if (workspace)
       verify_workspace(store, crypto_key, &e);
     else if (compacted || checkpoint_history)
@@ -2419,6 +2511,8 @@ int main(int argc, char **argv) {
       restore_growing_history(endpoint, store, crypto_key, &e);
     else if (upgrade_compression)
       upgrade_compression_with_history(endpoint, store, crypto_key, &e);
+    else if (aborted_upload)
+      upgrade_after_aborted_upload(endpoint, store, crypto_key, &e);
     else if (certified)
       verify_certified_checkpoints(store, crypto_key, &e);
     else if (retention)
