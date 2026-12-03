@@ -246,6 +246,37 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}" -B "${root}/build"
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "Relocated PostgreSQL configure failed\n${output}\n${error}")
 endif()
+
+set(wrong_abi_sdk "${root}/wrong-abi-core")
+file(COPY "${core_sdk}/include" "${core_sdk}/lib" DESTINATION "${wrong_abi_sdk}")
+file(READ "${wrong_abi_sdk}/include/lc/version.h" core_header)
+math(EXPR wrong_abi "${LOCKDC_ABI_VERSION} + 1")
+string(REPLACE "#define LC_ABI_VERSION ${LOCKDC_ABI_VERSION}"
+  "#define LC_ABI_VERSION ${wrong_abi}" core_header "${core_header}")
+file(WRITE "${wrong_abi_sdk}/include/lc/version.h" "${core_header}")
+file(MAKE_DIRECTORY "${root}/abi-probe")
+file(WRITE "${root}/abi-probe/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.21)
+project(postgres_incompatible_core C)
+list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
+find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS static shared)
+if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
+  message(FATAL_ERROR "PostgreSQL package accepted a core with the wrong ABI")
+endif()
+if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI")
+  message(FATAL_ERROR "The provider did not report the incompatible core ABI")
+endif()
+]=])
+list(REMOVE_ITEM prefixes "${core_sdk}")
+list(INSERT prefixes 1 "${wrong_abi_sdk}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -S "${root}/abi-probe" -B "${root}/abi-probe-build"
+    "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+    "-DCMAKE_PREFIX_PATH=${prefixes}" "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "PostgreSQL core ABI check failed\n${output}\n${error}")
+endif()
+
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${root}/build" --parallel 1
     RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT rc EQUAL 0)
