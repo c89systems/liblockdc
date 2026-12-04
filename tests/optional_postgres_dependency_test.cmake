@@ -133,6 +133,33 @@ if(NOT result EQUAL 0 OR NOT output MATCHES "postgres=OFF")
     message(FATAL_ERROR "Explicit provider disablement failed\n${output}\n${error}")
 endif()
 
+# Exercise Make's normal dependency preparation without touching the actual
+# SDK prefix or rebuilding the library for each cache and environment pair.
+foreach(case cached-on cached-off fresh)
+    set(consumer "${test_root}/${case}")
+    if(case STREQUAL "cached-on")
+        set(environment --unset=LOCKDC_BUILD_POSTGRES)
+        set(expected ON)
+        file(MAKE_DIRECTORY "${consumer}")
+        file(WRITE "${consumer}/CMakeCache.txt" "LOCKDC_BUILD_POSTGRES:BOOL=ON\n")
+    elseif(case STREQUAL "cached-off")
+        set(environment LOCKDC_BUILD_POSTGRES=ON)
+        set(expected OFF)
+        file(MAKE_DIRECTORY "${consumer}")
+        file(WRITE "${consumer}/CMakeCache.txt" "LOCKDC_BUILD_POSTGRES:BOOL=OFF\n")
+    else()
+        set(environment LOCKDC_BUILD_POSTGRES=ON)
+        set(expected ON)
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env ${environment}
+        LOCKDC_DEPS_DRY_RUN=1 make -s __build-debug "DEBUG_BUILD_DIR=${consumer}" TIMED=:
+        WORKING_DIRECTORY "${LOCKDC_ROOT}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+    if(NOT result EQUAL 0 OR NOT output MATCHES "postgres=${expected}\n")
+        message(FATAL_ERROR "Make ignored PostgreSQL selection for ${case}\n${output}\n${error}")
+    endif()
+endforeach()
+
 foreach(binary "${LOCKDC_CORE_STATIC}" "${LOCKDC_CORE_SHARED}")
     execute_process(COMMAND "${LOCKDC_NM}" -u "${binary}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)

@@ -8,13 +8,28 @@ postgres_setting=${LOCKDC_BUILD_POSTGRES:-OFF}
 case "${2:-}" in
   --with-postgres) postgres_setting=ON ;;
   --without-postgres) postgres_setting=OFF ;;
+  --for-build)
+    [ "$#" -eq 3 ] && [ -n "$3" ] || { echo '--for-build requires a build directory' >&2; exit 2; }
+    cache="$3/CMakeCache.txt"
+    if [ -f "$cache" ]; then
+      selection=$(sed -n '/^LOCKDC_BUILD_POSTGRES:[^=]*=/{p;q;}' "$cache")
+      if [ -n "$selection" ]; then
+        selection=${selection#*=}
+        # Match CMake's boolean evaluation for an explicitly cached option.
+        case "${selection^^}" in
+          ''|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) postgres_setting=OFF ;;
+          *) postgres_setting=ON ;;
+        esac
+      fi
+    fi
+    ;;
   '') ;;
-  *) echo 'expected --with-postgres or --without-postgres after the preset' >&2; exit 2 ;;
+  *) echo 'expected --with-postgres, --without-postgres, or --for-build DIR after the preset' >&2; exit 2 ;;
 esac
-if [ "$#" -gt 2 ]; then echo 'too many dependency arguments' >&2; exit 2; fi
-case "$postgres_setting" in
-  ON|on|TRUE|true|1) build_postgres=ON ;;
-  OFF|off|FALSE|false|0) build_postgres=OFF ;;
+if [ "$#" -gt 2 ] && [ "${2:-}" != --for-build ]; then echo 'too many dependency arguments' >&2; exit 2; fi
+case "${postgres_setting^^}" in
+  ON|TRUE|1) build_postgres=ON ;;
+  OFF|FALSE|0) build_postgres=OFF ;;
   *) echo 'LOCKDC_BUILD_POSTGRES must be ON or OFF' >&2; exit 2 ;;
 esac
 
@@ -131,6 +146,7 @@ case "$preset" in
   *)
     echo "usage: scripts/deps.sh [deps-x86_64-linux-gnu|deps-x86_64-linux-musl|deps-aarch64-linux-gnu|deps-aarch64-linux-gnu-native|deps-aarch64-linux-musl|deps-armhf-linux-gnu|deps-armhf-linux-musl|deps-arm64-apple-darwin|deps-arm64-apple-darwin-native]" >&2
     echo "       append --with-postgres to provision the optional cpktdb SDK" >&2
+    echo "       append --for-build DIR to use the consuming project's cached PostgreSQL setting" >&2
     exit 2
     ;;
 esac
@@ -854,8 +870,9 @@ cmake_extra_args+=("-DLOCKDC_CPKT_VERSION=$cpkt_version")
 if [ "$build_postgres" = ON ]; then
   cmake_extra_args+=("-DLOCKDC_CPKTDB_VERSION=$cpktdb_version")
 fi
-cmake --preset "$cmake_preset" --fresh "${cmake_extra_args[@]}"
-cmake --build --preset "$cmake_preset" --target lc_deps
+deps_configure_dir="$deps_build_root/configure"
+cmake --preset "$cmake_preset" -B "$deps_configure_dir" "${cmake_extra_args[@]}"
+cmake --build "$deps_configure_dir" --target lc_deps
 stage_dependency_license "pslog" "libpslog" "$deps_root/pslog/install/share/doc/libpslog/LICENSE"
 stage_dependency_license "lonejson" "lonejson" "$deps_root/lonejson/install/share/doc/liblonejson/LICENSE"
 stage_dependency_license "liblql" "liblql" "$deps_root/liblql/install/share/doc/liblql/LICENSE"

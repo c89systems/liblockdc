@@ -3,6 +3,11 @@
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+check=0
+if [ "${1:-}" = --check ]; then
+  check=1
+  shift
+fi
 repo_root=${1:-$(CDPATH= cd -- "$script_dir/.." && pwd)}
 formatter=${CLANG_FORMAT:-clang-format}
 
@@ -25,11 +30,18 @@ format_dir=$(mktemp -d "${TMPDIR:-/tmp}/lockdc-format.XXXXXX")
 trap 'rm -rf "$format_dir"' EXIT
 
 index=0
+status=0
 while IFS= read -r source; do
   index=$((index + 1))
   formatted="$format_dir/$index"
   "$formatter" "$repo_root/$source" > "$formatted"
   if ! cmp -s "$repo_root/$source" "$formatted"; then
-    cp "$formatted" "$repo_root/$source"
+    if [ "$check" = 1 ]; then
+      printf 'formatting differs: %s\n' "$source" >&2
+      status=1
+    else
+      cp "$formatted" "$repo_root/$source"
+    fi
   fi
 done < <(cd "$repo_root" && rg --files -g '*.c' -g '*.h')
+exit "$status"

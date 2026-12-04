@@ -60,8 +60,8 @@ Keep remote release refs unchanged until the clean local release gate passes.
 
 `make release` is the final clean-slate release pipeline. It verifies the
 default branch, clean worktree, commit signature, and exact lightweight tag
-before removing generated state. It then runs the same proof graph as
-`make prerelease`: formatting, debug sanitizer tests including Lua coverage,
+before removing generated state. It checks formatting without changing the
+signed tree, then runs the debug sanitizer tests including Lua coverage,
 Valgrind, full deterministic fuzzing, lockd e2e, and the release matrix. The
 longer performance, churn, and compaction campaigns remain the explicit
 `make prerelease-hardening` layer. Use `make release-matrix` when you explicitly

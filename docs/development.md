@@ -39,7 +39,7 @@ Use `pouch+multifile://` to open that receiver explicitly. See
 PostgreSQL's client/facade SDK is optional. Core builds default to
 `-DLOCKDC_BUILD_POSTGRES=OFF` and require no cpktdb installation. To prepare the
 optional provider SDK, native participant and its validation targets, use
-`LOCKDC_BUILD_POSTGRES=ON make deps` or
+`LOCKDC_BUILD_POSTGRES=ON make deps-debug` or
 `scripts/deps.sh deps-x86_64-linux-gnu --with-postgres`, then configure with
 `-DLOCKDC_BUILD_POSTGRES=ON`. The [C participant guide](postgres.md) describes
 its explicit static/shared linkage, registration, borrows and recovery. The core
@@ -49,7 +49,9 @@ using two PostgreSQL servers and one Pouch store. For a clean release that
 includes provider SDKs, set `LOCKDC_BUILD_POSTGRES=ON`; fresh library
 configurations use the same selection as dependency provisioning. An existing
 CMake cache or explicit `-DLOCKDC_BUILD_POSTGRES=OFF` takes precedence over the
-environment default.
+environment default. When Make prepares dependencies for an existing build,
+it uses that build's cached PostgreSQL selection for dependency provisioning
+as well.
 
 The PostgreSQL XA integration tests use the host's rootless Podman
 configuration to start their test pod. Podman must be able to start its

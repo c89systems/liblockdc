@@ -201,7 +201,7 @@ LOCKD_GO_MODULE_DIR := $(ROOT)/.cache/go/pkg/mod/pkt.systems/lockd@$(LOCKD_GO_VE
 	__deps-debug __deps-release __deps-cross \
 	__build-debug __build-host __build-x86_64-linux-gnu-release __build-release __build-e2e __build-coverage __build-fuzz \
 	__test-debug __test-pouch-outbox-preflight __test-host __test-cross __test-e2e __test-install-tree __example-smoke-local __test-all __test-coverage \
-	__format \
+	__format __format-check \
 	__finalize-slice __valgrind __coverage __fuzz __fuzz-smoke __fuzz-long __pouch-integration-fuzz __bench __benchmarks __bench-check __bench-gate __benchmarks-go __perf-gate __benchmark-pouch-perf-prepare __benchmark-pouch-perf __benchmark-outbox-prepare __benchmark-outbox-pouch __benchmark-outbox-stateful __benchmark-outbox-command-wait __benchmark-outbox-hardening __benchmark-outbox-remote __benchmark-pouch-routine __benchmark-pouch-go-prepare __benchmark-pouch-go __benchmark-pouch-go-run __benchmark-pouch-go-fast __benchmark-pouch-go-medium __benchmark-pouch-go-acceptance __benchmark-pouch-go-production __benchmark-pouch-go-durable __benchmark-pouch-go-compaction __benchmark-pouch-go-concurrency __benchmark-pouch-go-parity-gate __benchmark-pouch-go-durable-gate __benchmark-pouch-go-core-soak __pouch-replay-capture-churn __pouch-core-hardening __worst-case-scenario __worst-case-outbox \
 	__package __package-source __package-source-smoke __package-checksums __package-verify __verify-release-privacy __clean-dist \
 	__lua-rock __lua-test __lua-env __release-lua-artifacts \
@@ -322,28 +322,29 @@ deps-debug:
 	$(TIMED) deps-debug $(MAKE_RECURSE) __deps-debug
 
 __deps-debug:
-	bash ./scripts/deps.sh deps-x86_64-linux-gnu
+	bash ./scripts/deps.sh deps-x86_64-linux-gnu $(if $(deps_consumer),--for-build "$(deps_consumer)")
 
 deps-release:
 	$(TIMED) deps-release $(MAKE_RECURSE) __deps-release
 
 __deps-release:
-	bash ./scripts/deps.sh deps-x86_64-linux-gnu
-	bash ./scripts/deps.sh deps-x86_64-linux-musl
+	bash ./scripts/deps.sh deps-x86_64-linux-gnu --for-build "$(X86_64_GNU_RELEASE_BUILD_DIR)"
+	bash ./scripts/deps.sh deps-x86_64-linux-musl --for-build "$(ROOT)/build/x86_64-linux-musl-release"
 
 deps-cross:
 	$(TIMED) deps-cross $(MAKE_RECURSE) __deps-cross
 
 __deps-cross:
-	bash ./scripts/deps.sh deps-aarch64-linux-gnu
-	bash ./scripts/deps.sh deps-aarch64-linux-musl
-	bash ./scripts/deps.sh deps-armhf-linux-gnu
-	bash ./scripts/deps.sh deps-armhf-linux-musl
-	if bash ./scripts/osxcross_available.sh; then bash ./scripts/deps.sh deps-arm64-apple-darwin; else printf '[deps] skipping deps-arm64-apple-darwin: osxcross toolchain not available\n'; fi
+	bash ./scripts/deps.sh deps-aarch64-linux-gnu --for-build "$(ROOT)/build/aarch64-linux-gnu-release"
+	bash ./scripts/deps.sh deps-aarch64-linux-musl --for-build "$(ROOT)/build/aarch64-linux-musl-release"
+	bash ./scripts/deps.sh deps-armhf-linux-gnu --for-build "$(ROOT)/build/armhf-linux-gnu-release"
+	bash ./scripts/deps.sh deps-armhf-linux-musl --for-build "$(ROOT)/build/armhf-linux-musl-release"
+	if bash ./scripts/osxcross_available.sh; then bash ./scripts/deps.sh deps-arm64-apple-darwin --for-build "$(ROOT)/build/arm64-apple-darwin-release"; else printf '[deps] skipping deps-arm64-apple-darwin: osxcross toolchain not available\n'; fi
 
 build-debug:
 	$(TIMED) build-debug $(MAKE_RECURSE) __build-debug
 
+__build-debug: deps_consumer := $(DEBUG_BUILD_DIR)
 __build-debug: __deps-debug
 	$(TIMED) 'build-debug configure' $(CMAKE) --preset $(DEBUG_PRESET)
 	$(TIMED) 'build-debug compile' $(CMAKE) --build --preset $(DEBUG_PRESET)
@@ -367,6 +368,7 @@ __build-release: __deps-release __deps-cross
 build-e2e:
 	$(TIMED) build-e2e $(MAKE_RECURSE) __build-e2e
 
+__build-e2e: deps_consumer := $(E2E_BUILD_DIR)
 __build-e2e: __deps-debug
 	$(CMAKE) --preset $(E2E_PRESET)
 	$(CMAKE) --build --preset $(E2E_PRESET)
@@ -374,6 +376,7 @@ __build-e2e: __deps-debug
 build-coverage:
 	$(TIMED) build-coverage $(MAKE_RECURSE) __build-coverage
 
+__build-coverage: deps_consumer := $(COVERAGE_BUILD_DIR)
 __build-coverage: __deps-debug
 	$(CMAKE) --preset $(COVERAGE_PRESET)
 	$(CMAKE) --build --preset $(COVERAGE_PRESET)
@@ -381,6 +384,7 @@ __build-coverage: __deps-debug
 build-fuzz:
 	$(TIMED) build-fuzz $(MAKE_RECURSE) __build-fuzz
 
+__build-fuzz: deps_consumer := $(ROOT)/build/$(FUZZ_PRESET)
 __build-fuzz: __deps-debug
 	bash ./scripts/cpkt-aflpp.sh ensure
 	$(CMAKE) --preset $(FUZZ_PRESET)
@@ -489,6 +493,9 @@ format:
 
 __format:
 	CLANG_FORMAT='$(CLANG_FORMAT)' bash ./scripts/format.sh
+
+__format-check:
+	CLANG_FORMAT='$(CLANG_FORMAT)' bash ./scripts/format.sh --check
 
 finalize-slice:
 	$(TIMED) finalize-slice $(MAKE_RECURSE) __finalize-slice
@@ -815,7 +822,7 @@ __benchmark-pouch-routine:
 	$(MAKE_RECURSE) __benchmark-pouch-go-concurrency POUCH_GO_CONCURRENCY_TIMEOUT='$(POUCH_GO_ROUTINE_TIMEOUT)' POUCH_GO_CONCURRENCY_WRITERS='$(POUCH_GO_ROUTINE_CONCURRENCY_WRITERS)' POUCH_GO_CONCURRENCY_WRITES_PER_WRITER='$(POUCH_GO_ROUTINE_CONCURRENCY_WRITES_PER_WRITER)' POUCH_GO_CONCURRENCY_PAYLOAD_BYTES='$(POUCH_GO_ROUTINE_CONCURRENCY_PAYLOAD_BYTES)'
 
 __benchmark-pouch-go-prepare:
-	bash ./scripts/deps.sh deps-x86_64-linux-gnu
+	bash ./scripts/deps.sh deps-x86_64-linux-gnu --for-build "$(X86_64_GNU_RELEASE_BUILD_DIR)"
 	$(CMAKE) --preset $(X86_64_GNU_RELEASE_PRESET)
 	$(CMAKE) --build --preset $(X86_64_GNU_RELEASE_PRESET) --target lc_static
 	mkdir -p $(ROOT)/.cache/go/pkg/mod $(ROOT)/.cache/go/build $(ROOT)/.cache/go/bin
@@ -1161,8 +1168,10 @@ release:
 prerelease:
 	$(TIMED) prerelease $(MAKE_RECURSE) __prerelease
 
+prerelease_format := __format
+
 __prerelease-ordinary:
-	$(TIMED) 'prerelease format' $(MAKE_RECURSE) __format
+	$(TIMED) 'prerelease format' $(MAKE_RECURSE) $(prerelease_format)
 	$(TIMED) 'prerelease compiler preflight' $(MAKE_RECURSE) __build-fuzz
 	$(TIMED) 'prerelease test-all' $(MAKE_RECURSE) __test-all
 	$(TIMED) 'prerelease valgrind' $(MAKE_RECURSE) __valgrind
@@ -1206,6 +1215,7 @@ print-release-version:
 __release:
 	bash ./scripts/release.sh
 
+__release-pipeline: override prerelease_format := __format-check
 __release-pipeline: __prerelease __release-matrix
 
 release-matrix:

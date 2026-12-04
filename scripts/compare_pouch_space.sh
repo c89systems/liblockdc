@@ -17,7 +17,7 @@ case "$storage" in /*) ;; *) echo 'storage directory must be absolute' >&2; exit
 case "$runs" in 3|5|7|9) ;; *) echo 'POUCH_SPACE_RUNS must be 3, 5, 7, or 9' >&2; exit 2 ;; esac
 cd "$root"
 # Only native glibc dependencies; do not invoke the broader release matrix.
-bash scripts/deps.sh deps-x86_64-linux-gnu
+bash scripts/deps.sh deps-x86_64-linux-gnu --for-build "$root/build/$preset"
 cmake --preset "$preset" -DLOCKDC_BUILD_BENCHMARKS=ON \
   -DLOCKDC_BUILD_EXAMPLES=OFF -DLOCKDC_BUILD_E2E_TESTS=OFF "${configure_args[@]}"
 if [ "$mode" = smoke ]; then
