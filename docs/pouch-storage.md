@@ -192,25 +192,104 @@ replaced. A client waiting to create, migrate, back up to, or restore that
 destination can reclaim abandoned staging files once the previous holder
 releases the lock.
 
-To exercise NFSv4 guards, export `LOCKDC_NFS_ROOT` with a writable mount
-directory and run `ctest --test-dir build/debug -R lc_e2e_pouch_guards_nfs`.
-The test creates and removes a private fixture there. Immediate release after
-process exit assumes the NFS client remains connected to the server.
+### Local NFSv4 test mounts
 
-To check two mount paths to the same export, also export
-`LOCKDC_NFS_SECONDARY_ROOT` and run
-`ctest --test-dir build/debug -R '^lc_e2e_pouch_nfs_mounts$' -V`. The test
-requires Pouch guard exclusion and crash release across the two paths and
-reports whether directory `flock()` contends. Two mounts of one Linux client
-can share a local directory inode. Independent Linux NFS clients can each
-acquire a directory `flock()` on that same server directory.
+Run the CTest commands from the checkout root. On Debian and Ubuntu, the
+server and mount tools come from `nfs-kernel-server` and `nfs-common`.
+Use fresh directories on a filesystem that supports NFS exports. If your
+server uses an explicit NFSv4 pseudoroot, use the path relative to that
+root in the mount commands.
 
-Use independent NFSv4 clients for staging verification, such as mounts from
-separate Linux network namespaces with unique client identities. With both
-paths exported, run
-`ctest --test-dir build/debug -R '^lc_e2e_pouch_nfs_staging_' -V`.
-The cases check that creation, backup, and restore exclude a competing client
+Start the server and mount a scratch export over loopback. Give your user
+ownership of the export so CTest can write to it with root squashing enabled.
+
+```sh
+sudo systemctl start nfs-server
+sudo mkdir -m 755 /srv/lockdc-nfs-test /mnt/lockdc-nfs-a
+sudo chown "$USER" /srv/lockdc-nfs-test
+
+sudo exportfs -i -o rw,sync,root_squash,no_subtree_check 127.0.0.1:/srv/lockdc-nfs-test
+sudo mount -t nfs -o vers=4.2,local_lock=none,retry=0 \
+  127.0.0.1:/srv/lockdc-nfs-test /mnt/lockdc-nfs-a
+findmnt /mnt/lockdc-nfs-a
+```
+
+Run the guard test with that mount.
+
+```sh
+make build-debug
+LOCKDC_NFS_ROOT=/mnt/lockdc-nfs-a \
+  ctest --test-dir build/debug --no-tests=error -R '^lc_e2e_pouch_guards_nfs$' -V
+```
+
+The guard test creates and removes a private fixture. Immediate lock release
+after process exit assumes the NFS client remains connected to the server.
+
+For all five NFS tests, use two clients on the same machine. The first client
+uses the host's loopback interface. The second runs in a separate network
+namespace, where `127.0.0.1` is that namespace's own loopback. A local veth pair
+connects it to the same host NFS server. The second client uses a distinct
+hostname for its NFSv4 identity. Both mounts stay visible in the host mount
+namespace. See the [Linux NFSv4 client identifier
+documentation](https://docs.kernel.org/filesystems/nfs/client-identifier.html).
+
+Replace `SERVER_END_IP` and `CLIENT_END_IP` with two unused host addresses on the
+same `/30` subnet for the veth pair. Keep these values in the shell for cleanup.
+
+```sh
+nfs_server_ip=SERVER_END_IP
+nfs_client_ip=CLIENT_END_IP
+
+sudo ip netns add lockdc-nfs
+sudo ip link add lockdc-host type veth peer name lockdc-peer netns lockdc-nfs
+sudo ip addr add "$nfs_server_ip/30" dev lockdc-host
+sudo ip link set lockdc-host up
+sudo ip -n lockdc-nfs addr add "$nfs_client_ip/30" dev lockdc-peer
+sudo ip -n lockdc-nfs link set lockdc-peer up
+sudo ip -n lockdc-nfs link set lo up
+
+sudo mkdir /mnt/lockdc-nfs-b
+sudo exportfs -i -o rw,sync,root_squash,no_subtree_check "$nfs_client_ip:/srv/lockdc-nfs-test"
+sudo nsenter --net=/run/netns/lockdc-nfs -- unshare --uts sh -ec '
+  hostname lockdc-nfs
+  mount -t nfs -o vers=4.2,local_lock=none,retry=0 \
+    "$1:/srv/lockdc-nfs-test" /mnt/lockdc-nfs-b
+' sh "$nfs_server_ip"
+findmnt /mnt/lockdc-nfs-b
+```
+
+Run the NFS tests with both mounts.
+
+```sh
+LOCKDC_NFS_ROOT=/mnt/lockdc-nfs-a LOCKDC_NFS_SECONDARY_ROOT=/mnt/lockdc-nfs-b \
+  ctest --test-dir build/debug --no-tests=error -L '^nfs$' -V
+```
+
+`lc_e2e_pouch_nfs_mounts` checks guard exclusion and crash release across the
+two paths and reports whether directory `flock()` contends. Two mounts from one
+Linux client can share a local directory inode. Independent clients can each
+acquire a directory `flock()` on the same server directory. The three staging
+cases check that creation, backup, and restore exclude the competing client
 while a candidate is live, then recover and publish after the holder is killed.
+
+When finished, unmount the second client and remove its export rule and network
+namespace if you created them.
+
+```sh
+sudo umount /mnt/lockdc-nfs-b
+sudo exportfs -u "$nfs_client_ip:/srv/lockdc-nfs-test"
+sudo ip link del lockdc-host
+sudo ip netns del lockdc-nfs
+sudo rmdir /mnt/lockdc-nfs-b
+```
+
+Then remove the primary mount and its scratch directories.
+
+```sh
+sudo umount /mnt/lockdc-nfs-a
+sudo exportfs -u 127.0.0.1:/srv/lockdc-nfs-test
+sudo rmdir /mnt/lockdc-nfs-a /srv/lockdc-nfs-test
+```
 
 ## Related contracts
 
