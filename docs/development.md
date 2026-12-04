@@ -51,6 +51,11 @@ configurations use the same selection as dependency provisioning. An existing
 CMake cache or explicit `-DLOCKDC_BUILD_POSTGRES=OFF` takes precedence over the
 environment default.
 
+The PostgreSQL XA integration tests use the host's rootless Podman
+configuration to start their test pod. Podman must be able to start its
+infrastructure container. The tests print Podman's startup error when that
+configuration is incomplete.
+
 ## Build prerequisites
 
 Normal development expects:

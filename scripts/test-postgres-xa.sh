@@ -16,7 +16,19 @@ case "$server_version" in
   *) echo 'Supported test server versions: 14, 15, 16, 17, 18' >&2; exit 2 ;;
 esac
 [ "$#" -gt 0 ] || { echo 'At least one XA test executable is required' >&2; exit 2; }
+command -v podman >/dev/null ||
+  { echo 'PostgreSQL XA tests require a working rootless Podman installation' >&2; exit 1; }
+[ "$(podman info --format '{{.Host.Security.Rootless}}')" = true ] ||
+  { echo 'PostgreSQL XA tests require rootless Podman; do not use sudo' >&2; exit 1; }
+
 workspace="$repo_root/build/devenv/postgres-xa"
+source "$repo_root/scripts/assert_generated_path.sh"
+lockdc_assert_generated_path "$repo_root" "$workspace"
+socket_bytes=$(printf '%s' "$workspace/socket/second/.s.PGSQL.5433" | wc -c)
+if ((socket_bytes >= 108)); then
+  echo 'PostgreSQL fixture socket path exceeds the Linux Unix socket limit; use a shorter checkout path' >&2
+  exit 1
+fi
 checkout_id=$(printf '%s' "$repo_root" | sha256sum | cut -c1-10)
 pod="liblockdc-postgres-xa-$checkout_id"
 containers=("$pod-pg-first" "$pod-pg-second")
@@ -28,6 +40,12 @@ flock -n 9 || { echo 'Another PostgreSQL XA test run owns this checkout' >&2; ex
 if podman pod exists "$pod"; then
   echo "Refusing to start a duplicate PostgreSQL test stack: $pod" >&2
   exit 1
+else
+  status=$?
+  if [ "$status" != 1 ]; then
+    echo "Cannot verify PostgreSQL test pod $pod (Podman status $status)" >&2
+    exit 1
+  fi
 fi
 cleanup() {
   local result=$? kind name code container
@@ -63,7 +81,11 @@ sed -e "s|@POD@|$pod|g" -e "s|@PASSWORD@|$password|g" -e "s|@WORKSPACE@|$workspa
   -e "s|@IMAGE_DIGEST@|$image_digest|g" \
   "$repo_root/tests/e2e/postgres.yaml.in" > "$manifest"
 chmod 600 "$manifest"
-podman kube play --network=none --userns=keep-id:uid=70,gid=70 "$manifest" > "$workspace/up.log" 2>&1
+if ! podman kube play --network=none --userns=keep-id:uid=70,gid=70 "$manifest" > "$workspace/up.log" 2>&1; then
+  echo 'PostgreSQL XA pods failed to start. Check the host Podman configuration:' >&2
+  cat "$workspace/up.log" >&2
+  exit 1
+fi
 for index in 0 1; do
   container=${containers[$index]}
   port=$((5432 + index))
