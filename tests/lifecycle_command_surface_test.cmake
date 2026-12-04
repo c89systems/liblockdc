@@ -258,6 +258,18 @@ if(NOT result EQUAL 1 OR NOT error MATCHES "formatting differs: source.c"
     message(FATAL_ERROR "Check-only formatting must reject and preserve the source: ${error}")
 endif()
 
+file(MAKE_DIRECTORY "${format_fixture}/bin")
+file(WRITE "${format_fixture}/bin/rg" "#!/bin/sh\nexit 2\n")
+file(CHMOD "${format_fixture}/bin/rg" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+    "PATH=${format_fixture}/bin:$ENV{PATH}" "TMPDIR=${format_fixture}"
+    "CLANG_FORMAT=${format_fixture}/formatter"
+    bash "${format_script_path}" --check "${format_fixture}"
+    RESULT_VARIABLE result ERROR_VARIABLE error)
+if(NOT result EQUAL 2 OR NOT error MATCHES "cannot enumerate C sources")
+    message(FATAL_ERROR "Check-only formatting must reject failed source enumeration: ${error}")
+endif()
+
 # Exercise the real Make recipe with tiny CTest inventories: passing tests run
 # to completion; a failure stops later tests; an empty inventory is an error.
 find_program(ctest_bin NAMES ctest REQUIRED)

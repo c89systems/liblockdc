@@ -29,9 +29,16 @@ fi
 format_dir=$(mktemp -d "${TMPDIR:-/tmp}/lockdc-format.XXXXXX")
 trap 'rm -rf "$format_dir"' EXIT
 
+sources="$format_dir/sources"
+if ! (cd "$repo_root" && rg --files --null -g '*.c' -g '*.h') > "$sources" ||
+   [ ! -s "$sources" ]; then
+  printf 'cannot enumerate C sources: %s\n' "$repo_root" >&2
+  exit 2
+fi
+
 index=0
 status=0
-while IFS= read -r source; do
+while IFS= read -r -d '' source; do
   index=$((index + 1))
   formatted="$format_dir/$index"
   "$formatter" "$repo_root/$source" > "$formatted"
@@ -43,5 +50,5 @@ while IFS= read -r source; do
       cp "$formatted" "$repo_root/$source"
     fi
   fi
-done < <(cd "$repo_root" && rg --files -g '*.c' -g '*.h')
+done < "$sources"
 exit "$status"
