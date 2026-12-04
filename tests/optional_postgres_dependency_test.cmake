@@ -160,6 +160,38 @@ foreach(case cached-on cached-off fresh)
     endif()
 endforeach()
 
+# A core-only preparation can carry forward the acquisition record for a
+# complete installed provider. Missing or foreign provider files cannot turn
+# an absent SDK into a prepared one.
+set(manifest "${test_root}/manifest.txt")
+set(provider_library "${test_root}/libcpkt_postgres.a")
+string(REPEAT "a" 64 archive_hash)
+string(CONCAT provider_record "cpktdb_version=3.2.1\n"
+    "cpktdb_asset_name=cpktdb-3.2.1-x86_64-linux-gnu.tar.gz\n"
+    "cpktdb_asset_hash=${archive_hash}\n")
+file(WRITE "${manifest}" "postgres=ON\n${provider_record}")
+file(TOUCH "${provider_library}")
+foreach(case installed missing-library foreign-target)
+    set(target x86_64-linux-gnu)
+    set(required "${provider_library}")
+    if(case STREQUAL "missing-library")
+        list(APPEND required "${test_root}/missing.a")
+    elseif(case STREQUAL "foreign-target")
+        set(target x86_64-linux-musl)
+    endif()
+    execute_process(COMMAND bash -euo pipefail -c
+        [=[source "$1"; shift; installed_cpktdb_manifest "$@"]=]
+        bash "${LOCKDC_ROOT}/scripts/deps_manifest.sh" "${manifest}" "${target}" ${required}
+        RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)
+    if(case STREQUAL "installed")
+        if(NOT result EQUAL 0 OR NOT output STREQUAL provider_record)
+            message(FATAL_ERROR "Prepared provider record was lost\n${output}\n${error}")
+        endif()
+    elseif(NOT result EQUAL 1 OR NOT output STREQUAL "")
+        message(FATAL_ERROR "Provider record was preserved for ${case}\n${output}\n${error}")
+    endif()
+endforeach()
+
 foreach(binary "${LOCKDC_CORE_STATIC}" "${LOCKDC_CORE_SHARED}")
     execute_process(COMMAND "${LOCKDC_NM}" -u "${binary}"
         RESULT_VARIABLE result OUTPUT_VARIABLE output ERROR_VARIABLE error)

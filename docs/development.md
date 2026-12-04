@@ -51,7 +51,8 @@ configurations use the same selection as dependency provisioning. An existing
 CMake cache or explicit `-DLOCKDC_BUILD_POSTGRES=OFF` takes precedence over the
 environment default. When Make prepares dependencies for an existing build,
 it uses that build's cached PostgreSQL selection for dependency provisioning
-as well.
+as well. Core-only builds can share the dependency directory with PostgreSQL
+builds and preserve the provenance of an already prepared provider SDK.
 
 The PostgreSQL XA integration tests use the host's rootless Podman
 configuration to start their test pod. Podman must be able to start its

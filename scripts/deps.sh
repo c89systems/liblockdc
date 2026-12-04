@@ -42,6 +42,8 @@ liblql_abi_version=${LOCKDC_LIBLQL_ABI_VERSION:-0}
 
 # shellcheck source=assert_generated_path.sh
 source "$script_dir/assert_generated_path.sh"
+# shellcheck source=deps_manifest.sh
+source "$script_dir/deps_manifest.sh"
 
 dependency_target_id=${preset#deps-}
 dependency_target_id=${dependency_target_id%-native}
@@ -167,6 +169,12 @@ fi
 
 manifest_path="$deps_root/manifest.txt"
 mkdir -p "$deps_root"
+cpktdb_paths=(
+  "$deps_root/cpktdb/install/share/cpkt/packages/db.json"
+  "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfig.cmake"
+  "$deps_root/cpktdb/install/include/cpkt/postgres.h"
+  "$deps_root/cpktdb/install/lib/libcpkt_postgres.a"
+)
 
 resolve_cmake_cache_string() {
   local var_name=$1
@@ -230,6 +238,8 @@ case "$cpkt_asset_name" in
     ;;
 esac
 
+prepared_postgres=$build_postgres
+cpktdb_manifest=
 if [ "$build_postgres" = ON ]; then
   cpktdb_version=$(resolve_cmake_cache_string LOCKDC_CPKTDB_VERSION "${LOCKDC_CPKTDB_VERSION:-}")
   cpktdb_asset_name="cpktdb-$cpktdb_version-$dependency_target_id.tar.gz"
@@ -261,6 +271,12 @@ if [ "$build_postgres" = ON ]; then
       exit 1
       ;;
   esac
+  cpktdb_manifest="cpktdb_version=$cpktdb_version
+cpktdb_asset_name=$cpktdb_asset_name
+cpktdb_asset_hash=$cpktdb_asset_hash"
+elif cpktdb_manifest=$(installed_cpktdb_manifest "$manifest_path" "$dependency_target_id" "${cpktdb_paths[@]}"); then
+  # Core-only consumers share this prefix with PostgreSQL-enabled builds.
+  prepared_postgres=ON
 fi
 
 lonejson_asset_name="liblonejson-$lonejson_version-$dependency_target_id.tar.gz"
@@ -458,6 +474,7 @@ fingerprint=$(
       cat "$repo_root/cmake/prune_dependency_install_tree.cmake"
     fi
     cat "$repo_root/scripts/deps.sh"
+    cat "$repo_root/scripts/deps_manifest.sh"
     if [ -d "$repo_root/cmake/toolchains" ]; then
       find "$repo_root/cmake/toolchains" -maxdepth 1 -type f | sort | while read -r file; do
         cat "$file"
@@ -481,7 +498,7 @@ toolchain_target_triple=$toolchain_target_triple
 cpkt_version=$cpkt_version
 cpkt_asset_name=$cpkt_asset_name
 cpkt_asset_hash=$cpkt_asset_hash
-postgres=$build_postgres
+postgres=$prepared_postgres
 openssl_version=$openssl_version
 zlib_version=$zlib_version
 curl_version=$curl_version
@@ -497,18 +514,10 @@ cmocka_version=$cmocka_version
 pslog_version=$pslog_version
 pslog_asset_name=$pslog_asset_name
 pslog_asset_hash=$pslog_asset_hash"
-if [ "$build_postgres" = ON ]; then
+if [ -n "$cpktdb_manifest" ]; then
   manifest="$manifest
-cpktdb_version=$cpktdb_version
-cpktdb_asset_name=$cpktdb_asset_name
-cpktdb_asset_hash=$cpktdb_asset_hash"
+$cpktdb_manifest"
 fi
-
-manifest_value() {
-  local key=$1
-  local manifest_file=$2
-  sed -n "s/^${key}=//p" "$manifest_file" | head -n1
-}
 
 stage_dependency_license() {
   local install_subdir=$1
@@ -818,12 +827,7 @@ required_paths=(
   "$deps_root/liblql/install/lib/cmake/liblql/liblqlConfigVersion.cmake"
 )
 if [ "$build_postgres" = ON ]; then
-  required_paths+=(
-    "$deps_root/cpktdb/install/share/cpkt/packages/db.json"
-    "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfig.cmake"
-    "$deps_root/cpktdb/install/include/cpkt/postgres.h"
-    "$deps_root/cpktdb/install/lib/libcpkt_postgres.a"
-  )
+  required_paths+=("${cpktdb_paths[@]}")
 fi
 if [ "$preset" != "deps-arm64-apple-darwin" ]; then
   required_paths+=("$deps_root/cpkt/install/lib/libcmocka.a")
