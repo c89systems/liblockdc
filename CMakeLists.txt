@@ -1352,6 +1352,9 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/version_resolution_test.cmake
     )
+    add_test(NAME release_identity_test
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_identity_test.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 
     add_test(NAME dist_dir_configure_test
         COMMAND ${CMAKE_COMMAND}
@@ -1670,6 +1673,7 @@ if(LOCKDC_BUILD_TESTS)
     # each target lane. Final-byte checks run in the packaging phase instead.
     set_property(TEST
         version_resolution_test
+        release_identity_test
         dist_dir_configure_test
         cross_test_targeting_test
         devenv_kube_lifecycle_test

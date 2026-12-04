@@ -297,7 +297,7 @@ help:
 		'make package-source-smoke  Build and verify the source-only release archive.' \
 		'make package-checksums  Refresh the dist/ checksum manifest.' \
 		'make package-verify     Build and verify release packages, source/SDK/Lua artifacts, checksums, and recursive privacy without rerunning tests.' \
-		'make verify-release-archives  Assert the complete shipped Linux release archive set and checksums.' \
+		'make verify-release-archives  Assert the complete shipped release archive set and checksums.' \
 		'make verify-release-privacy  Scan checksum-listed release artifacts for local private traces.' \
 		'make lua-rock           Build the Lua release package and source rock artifacts.' \
 		'make lua-test           Run local Lua layout, SDK, facade, and binding smoke tests.' \
@@ -1129,9 +1129,7 @@ release-lua-artifacts:
 __release-lua-artifacts: __lua-rock
 
 verify-release-archives:
-	release_presets='x86_64-linux-gnu-release;x86_64-linux-musl-release;aarch64-linux-gnu-release;aarch64-linux-musl-release;armhf-linux-gnu-release;armhf-linux-musl-release'; \
-	if bash ./scripts/osxcross_available.sh; then release_presets="$$release_presets;arm64-apple-darwin-release"; fi; \
-	$(CMAKE) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -DLOCKDC_RELEASE_PRESETS="$$release_presets" -P $(ROOT)/tests/release_matrix_archives_test.cmake
+	$(CMAKE) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/tests/release_matrix_archives_test.cmake
 
 clean-dist:
 	$(TIMED) clean-dist $(MAKE_RECURSE) __clean-dist

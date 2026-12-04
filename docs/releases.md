@@ -26,8 +26,10 @@ The project ships a core SDK archive for each supported target. Selecting
 PostgreSQL adds a separate provider SDK archive for each target.
 
 Complete implementation, verification and review on one development branch.
-Before squashing, exercise the entire release build and test graph from clean
-generated state with the candidate version and intended optional capabilities:
+Use the development checkout's generated state, declared shared cpkt archive
+cache, and prepared workstation tools. Before squashing, exercise the entire
+release build and test graph from clean generated state with the candidate
+version and intended optional capabilities:
 
 ```bash
 : "${LOCKDC_VERSION_OVERRIDE:?Set this to the intended candidate version}"
@@ -42,6 +44,7 @@ environment; an explicit CMake selection or existing cache takes precedence.
 Require the whole exercise to pass before squashing. These candidate artifacts
 are preparation evidence. The signed, tagged commit still requires its final
 clean release gate.
+The release matrix requires a prepared osxcross toolchain for the Darwin SDK.
 
 Then squash the verified tree onto local `trunk`. The engineer amends/signs that
 default-branch commit. Verify its signature and unchanged tree, then create the
@@ -55,8 +58,9 @@ make release
 
 Keep remote release refs unchanged until the clean local release gate passes.
 
-`make release` is the final clean-slate release pipeline. It verifies release
-tag semantics, removes generated state, then runs the same proof graph as
+`make release` is the final clean-slate release pipeline. It verifies the
+default branch, clean worktree, commit signature, and exact lightweight tag
+before removing generated state. It then runs the same proof graph as
 `make prerelease`: formatting, debug sanitizer tests including Lua coverage,
 Valgrind, full deterministic fuzzing, lockd e2e, and the release matrix. The
 longer performance, churn, and compaction campaigns remain the explicit
