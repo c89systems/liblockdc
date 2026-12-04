@@ -12,8 +12,9 @@ unset LOCKDC_RELEASE_DRY_RUN LOCKDC_LIFECYCLE_VERSION_CONTRACT_DRY_RUN
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export LOCKDC_TIMING_DIR="$scratch/timings" LOCKDC_TEST_RELEASE_STEPS="$scratch/steps"
 export LOCKDC_TEST_GIT=$(command -v git)
+export OSXCROSS_ROOT="$scratch/osxcross"
 mkdir -p "$scratch/repo/scripts" "$scratch/bin"
-cp "$root/scripts/"{lifecycle-version-contract,release,release_version,run_timed}.sh "$scratch/repo/scripts/"
+cp "$root/scripts/"{lifecycle-version-contract,osxcross_available,release,release_version,run_timed}.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
 git init -q -b trunk
 git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
@@ -82,6 +83,18 @@ fi
 exec "$LOCKDC_TEST_GIT" "$@"
 EOF
 chmod +x "$scratch/bin/git"
+reject_release 'arm64-apple-darwin requires a complete local osxcross toolchain' \
+    env PATH="$scratch/bin:$PATH"
+
+# Supply the Darwin SDK and toolchain discovery result without building one.
+mkdir -p "$OSXCROSS_ROOT/SDK/MacOSX15.sdk" "$OSXCROSS_ROOT/bin"
+cat > scripts/cpkt-toolchains.sh <<'EOF'
+#!/usr/bin/env bash
+test "$#" = 2 && test "$1" = discover && test "$2" = arm64-apple-darwin
+printf '%s\n' prefix=arm64-apple-darwin24
+EOF
+touch "$OSXCROSS_ROOT/bin/arm64-apple-darwin24-install_name_tool"
+chmod +x scripts/cpkt-toolchains.sh "$OSXCROSS_ROOT/bin/arm64-apple-darwin24-install_name_tool"
 refs_before=$(git show-ref --tags)
 PATH="$scratch/bin:$PATH" bash scripts/release.sh
 test "$(git show-ref --tags)" = "$refs_before"

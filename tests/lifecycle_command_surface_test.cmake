@@ -195,7 +195,7 @@ assert_not_contains(root_makefile "asan:" "non-standard asan compatibility targe
 assert_not_contains(root_makefile "__release-package-only" "obsolete release package-only internal target")
 assert_contains(root_makefile "__release-pipeline: __prerelease __release-matrix" "complete release pipeline graph")
 assert_contains(root_cmake "lifecycle-host" "target-independent lifecycle test label")
-assert_contains(release_script "run_step __lifecycle-version-contract\nrun_step __clean\nrun_step __release-pipeline" "release version contract, clean, shared pipeline order")
+assert_contains(release_script "run_step __clean\nrun_step __release-pipeline" "release clean and shared pipeline order")
 assert_contains(release_script "run_timed.sh" "per-phase release timing")
 string(REGEX MATCHALL "run_step __clean" release_clean_steps "${release_script}")
 list(LENGTH release_clean_steps release_clean_step_count)

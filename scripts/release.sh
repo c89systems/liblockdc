@@ -21,5 +21,11 @@ run_step() {
 cd "$repo_root"
 
 run_step __lifecycle-version-contract
+if [ "$dry_run" = "1" ]; then
+    printf '%s\n' '[release] check osxcross'
+elif ! "$script_dir/osxcross_available.sh"; then
+    printf '%s\n' 'release: arm64-apple-darwin requires a complete local osxcross toolchain' >&2
+    exit 1
+fi
 run_step __clean
 run_step __release-pipeline
