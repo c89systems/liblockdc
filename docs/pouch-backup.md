@@ -64,7 +64,9 @@ matching collections from the archive. A backup tombstone does not remove a
 destination-only live key. Set `replace_existing=true` when the archive should
 define the entire destination root. Replacement preserves saved history
 positions. A merge that changes a namespace's history requires its history
-consumers to rescan.
+consumers to rescan. Merge can proceed past an older history gap when that
+namespace's consumers will rescan. A gap in a namespace whose consumer
+positions would be preserved returns `pouch_history_unavailable`.
 
 Restore verifies and synchronizes a private candidate before switching the
 pathname. Both modes compare the destination against the captured cut just

@@ -1703,22 +1703,15 @@ static void verify_intact_history(lc_client *client, lc_index_seq acknowledged,
   lc_history_consumer_close(consumer);
 }
 
-static void upgrade_intact_history(const char *endpoint, const char *store,
-                                   const char *crypto_key, int ack_latest,
-                                   int later_record, lc_error *e) {
+static void seed_intact_checkpoint_gap(lc_client *client, int ack_latest,
+                                       int later_record, lc_error *e) {
   static const unsigned char updates[][12] = {"{\"phase\":1}", "{\"phase\":2}"};
-  lc_client *client = open_store_with_sync(endpoint, crypto_key, 2, 1, 1, e);
   lc_client_handle *runtime = NULL;
   lc_history_consumer *consumer;
   ps_namespace *bound = NULL;
   ps_namespace_status before, after;
   lc_pouch_state_write_options update = {0};
-  char archive[4096], restored[4120];
-  struct stat info;
-  int i, length;
-  length = snprintf(archive, sizeof(archive), "%s.archive", store);
-  require(length > 0 && (size_t)length < sizeof(archive),
-          "Archive path too long");
+  int i;
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   write_history_value(runtime->pouch, "lagging", "x", 1, e);
   check(ps_root_namespace_acquire(ps_pouch_state_root(runtime->pouch),
@@ -1747,6 +1740,18 @@ static void upgrade_intact_history(const char *endpoint, const char *store,
   lc_history_consumer_close(consumer);
   ps_namespace_release(bound);
   lc_client_handle_release(runtime);
+}
+
+static void upgrade_intact_history(const char *endpoint, const char *store,
+                                   const char *crypto_key, int ack_latest,
+                                   int later_record, lc_error *e) {
+  lc_client *client = open_store_with_sync(endpoint, crypto_key, 2, 1, 1, e);
+  char archive[4096], restored[4120];
+  struct stat info;
+  int length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  seed_intact_checkpoint_gap(client, ack_latest, later_record, e);
   if (ack_latest) {
     check(lc_client_pouch_backup(client, archive, NULL, e), e);
   } else {
@@ -1779,6 +1784,66 @@ static void upgrade_intact_history(const char *endpoint, const char *store,
   require(unlink(archive) == 0, "Cannot remove fixture archive");
   check(lc_client_pouch_backup(client, archive, NULL, e), e);
   client->close(client);
+}
+
+static void merge_intact_checkpoint_gap(const char *endpoint, const char *store,
+                                        lc_error *e) {
+  lc_client *target = open_history_store(endpoint, NULL, 1, 0, e);
+  lc_client *source;
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *consumer;
+  lc_history_consumer_position position;
+  lc_pouch_state_read_result value = {0};
+  char from[4120], archive[4096];
+  int length = snprintf(from, sizeof(from), "%s.source", endpoint);
+  require(length > 0 && (size_t)length < sizeof(from), "Source path too long");
+  length = snprintf(archive, sizeof(archive), "%s.archive", store);
+  require(length > 0 && (size_t)length < sizeof(archive),
+          "Archive path too long");
+  seed_intact_checkpoint_gap(target, 0, 0, e);
+  consumer = history_consumer(target, "lagging", 1, e);
+  source = open_store(from, NULL, 0, 1, e);
+  check(lc_client_pin_current((lc_client_handle *)source, &runtime, e), e);
+  write_history_value(runtime->pouch, "other", "x", 1, e);
+  check(lc_client_pouch_backup(source, archive, NULL, e), e);
+  require(lc_client_pouch_restore(target, archive, NULL, NULL, e) ==
+                  LC_ERR_PROTOCOL &&
+              e->server_code &&
+              !strcmp(e->server_code, "pouch_history_unavailable"),
+          "Merge must preserve pending history in untouched namespaces");
+  lc_error_cleanup(e);
+  verify_intact_history(target, 1, 3, e);
+
+  write_history_key(runtime->pouch, "lagging", following_history_key, "z", 1,
+                    e);
+  lc_client_handle_release(runtime);
+  require(unlink(archive) == 0, "Cannot remove fixture archive");
+  check(lc_client_pouch_backup(source, archive, NULL, e), e);
+  source->close(source);
+  check(lc_client_pouch_restore(target, archive, NULL, NULL, e), e);
+  require(lc_history_consumer_get_position(consumer, &position, e) != LC_OK &&
+              e->server_code &&
+              !strcmp(e->server_code, "pouch_history_rescan_required"),
+          "Merging a namespace with a gap must require a rescan");
+  lc_error_cleanup(e);
+  lc_history_consumer_close(consumer);
+  consumer = history_consumer(target, "lagging",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.current_index_seq == 4 &&
+              position.acknowledged_index_seq == position.current_index_seq,
+          "Rescan must start from the merged history position");
+  lc_history_consumer_close(consumer);
+  verify_intact_history(target, 4, 4, e);
+  check(lc_client_pin_current((lc_client_handle *)target, &runtime, e), e);
+  check(lc_pouch_state_read(runtime->pouch, "lagging", following_history_key,
+                            &value, e),
+        e);
+  require(value.found && value.index_seq == 4,
+          "Merge must publish the imported revision after the destination cut");
+  lc_pouch_state_read_result_cleanup(&runtime->allocator, &value);
+  lc_client_handle_release(runtime);
+  target->close(target);
 }
 
 static void expect_catalog_binding(ps_space *space, uint64_t owner,
@@ -2522,6 +2587,7 @@ int main(int argc, char **argv) {
       !strcmp(mode, "--upgrade-intact-history-interleaved");
   int intact = intact_latest || intact_interleaved ||
                !strcmp(mode, "--upgrade-intact-history-tail");
+  int merge_gap = !strcmp(mode, "--merge-intact-history-gap");
   int catalog_shared = !strcmp(mode, "--catalog-limits-shared");
   int catalog = catalog_shared || !strcmp(mode, "--catalog-limits");
   int catalog_upgrade = !strcmp(mode, "--upgrade-catalog-max");
@@ -2552,9 +2618,10 @@ int main(int argc, char **argv) {
   require(argc == 2 || checkpoint || private_format || upgrade || compacted ||
               checkpoint_history || sparse_history || pinned || workspace ||
               codec || torn || bad_tag || convert || control || certified ||
-              reclaimed || retention || intact || catalog || catalog_upgrade ||
-              pinned_metadata || sparse_backup || growing_history ||
-              upgrade_compression || aborted_upload || released_aborted_upload,
+              reclaimed || retention || intact || merge_gap || catalog ||
+              catalog_upgrade || pinned_metadata || sparse_backup ||
+              growing_history || upgrade_compression || aborted_upload ||
+              released_aborted_upload,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -2579,7 +2646,7 @@ int main(int argc, char **argv) {
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
-      certified || reclaimed || retention || intact || catalog ||
+      certified || reclaimed || retention || intact || merge_gap || catalog ||
       catalog_upgrade || pinned_metadata || sparse_backup || growing_history ||
       upgrade_compression || aborted_upload) {
     if (workspace)
@@ -2597,6 +2664,8 @@ int main(int argc, char **argv) {
     else if (intact)
       upgrade_intact_history(endpoint, store, crypto_key, intact_latest,
                              intact_interleaved, &e);
+    else if (merge_gap)
+      merge_intact_checkpoint_gap(endpoint, store, &e);
     else if (catalog)
       verify_catalog_limits(store, crypto_key, catalog_shared, &e);
     else if (catalog_upgrade)

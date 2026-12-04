@@ -113,7 +113,7 @@ if(LOCKDC_BUILD_TESTS)
     endforeach()
     foreach(mode IN ITEMS upgrade-intact-history-tail
         upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
-        upgrade-intact-history-retained
+        upgrade-intact-history-retained merge-intact-history-gap
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
         backup-sparse-history-without-cut backup-sparse-history-from-checkpoint
@@ -283,7 +283,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     endforeach()
     foreach(mode IN ITEMS upgrade-intact-history-tail
         upgrade-intact-history-interleaved upgrade-intact-history-acknowledged
-        upgrade-intact-history-retained
+        upgrade-intact-history-retained merge-intact-history-gap
         catalog-limits catalog-limits-shared upgrade-catalog-max
         backup-sparse-binary-history restore-growing-history
         backup-sparse-history-without-cut backup-sparse-history-from-checkpoint

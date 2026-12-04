@@ -19,7 +19,7 @@ struct ps_backup_namespace {
   ps_backup_collection *collections;
   backup_marker *markers;
   lc_pouch_retention_work retention;
-  int terminal;
+  int terminal, incomplete_history;
   char *name;
   struct ps_backup_namespace *next;
 };
@@ -28,12 +28,17 @@ struct ps_backup_view {
   lc_pouch *pouch;
   ps_backup_namespace *first, **next;
   ps_backup_cut cut;
-  int recover, change_codec;
+  int recover, change_codec, merge;
 };
 
 static int failure(lc_error *e, int code, const char *server_code,
                    const char *message) {
   return lc_error_set(e, code, 0, message, NULL, server_code, "pouch");
+}
+
+static int unavailable_history(int rc, const lc_error *e) {
+  return rc == LC_ERR_PROTOCOL && e && e->server_code &&
+         !strcmp(e->server_code, "pouch_history_unavailable");
 }
 
 static void namespace_close(lc_pouch *pouch, ps_backup_namespace *ns) {
@@ -144,9 +149,15 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
                                               &ns->acknowledged, e);
   if (rc == LC_OK && consumers)
     rc = lc_pouch_state_index_seq(view->pouch, name, &current, e);
-  if (rc == LC_OK && consumers && ns->acknowledged < current)
+  if (rc == LC_OK && consumers && ns->acknowledged < current) {
     rc = ps_namespace_history_view_open(ns->owner, ns->acknowledged,
                                         &ns->history, e);
+    if (view->merge && unavailable_history(rc, e)) {
+      ns->incomplete_history = 1;
+      lc_error_cleanup(e);
+      rc = LC_OK;
+    }
+  }
   if (rc != LC_OK)
     namespace_close(view->pouch, ns);
   else {
@@ -156,7 +167,7 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   return rc;
 }
 
-static int view_open(lc_pouch *pouch, int recover, int change_codec,
+static int view_open(lc_pouch *pouch, int recover, int change_codec, int merge,
                      ps_backup_view **out, lc_error *e) {
   ps_root *root = ps_pouch_state_root(pouch);
   ps_space *space;
@@ -173,6 +184,7 @@ static int view_open(lc_pouch *pouch, int recover, int change_codec,
   view->pouch = pouch;
   view->recover = recover;
   view->change_codec = change_codec;
+  view->merge = merge;
   view->next = &view->first;
   space = ps_root_space(root);
   if (recover) {
@@ -207,12 +219,16 @@ static int view_open(lc_pouch *pouch, int recover, int change_codec,
                        "Pouch root kept changing during backup capture");
 }
 int ps_backup_view_open(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
-  return view_open(pouch, 0, 0, out, e);
+  return view_open(pouch, 0, 0, 0, out, e);
+}
+
+int ps_backup_view_merge(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
+  return view_open(pouch, 0, 0, 1, out, e);
 }
 
 int ps_backup_view_upgrade(lc_pouch *pouch, int change_codec,
                            ps_backup_view **out, lc_error *e) {
-  return view_open(pouch, 1, change_codec, out, e);
+  return view_open(pouch, 1, change_codec, 0, out, e);
 }
 
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *view) {
@@ -322,6 +338,9 @@ int ps_backup_namespace_history(const ps_backup_namespace *ns,
                                 ps_namespace_record_fn fn, void *arg,
                                 lc_error *e) {
   history_visit visit;
+  if (ns->incomplete_history)
+    return failure(e, LC_ERR_PROTOCOL, "pouch_history_unavailable",
+                   "cannot verify all pending Pouch history");
   if (!ns->history)
     return LC_OK;
   visit.visit = fn;
@@ -360,15 +379,20 @@ static int seed_current(void *arg, uint64_t id,
 int ps_backup_namespace_seed_records(lc_pouch *pouch,
                                      const ps_backup_namespace *ns,
                                      ps_namespace_record_fn fn, void *arg,
-                                     lc_error *e) {
+                                     int *needs_rescan, lc_error *e) {
   seed_visit seed;
   int rc;
-  if (!ns->history)
+  if (!ns->history && !ns->incomplete_history)
     return ps_backup_namespace_records(pouch, ns, fn, arg, e);
   seed.visit = fn;
   seed.arg = arg;
   seed.acknowledged = seed.through = ns->acknowledged;
   rc = ps_backup_namespace_history(ns, seed_history, &seed, e);
+  if (needs_rescan && unavailable_history(rc, e)) {
+    *needs_rescan = 1;
+    lc_error_cleanup(e);
+    rc = LC_OK;
+  }
   if (rc == LC_OK)
     rc = ps_backup_namespace_records(pouch, ns, seed_current, &seed, e);
   return rc;

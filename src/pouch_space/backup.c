@@ -191,12 +191,10 @@ static int restore_candidate(lc_pouch *pouch, ps_backup_stage *stage,
   config.grow_on_write = 1;
   config.defer_workers = 1;
   rc = ps_pouch_state_open(path, 1, &pouch->allocator, &config, &candidate, e);
-  if (rc == LC_OK && merge)
-    rc = ps_backup_root_seed(pouch, view, candidate,
-                             ps_backup_stage_workspace(stage), 0, e);
   if (rc == LC_OK)
     rc = ps_backup_root_import(fd, candidate, key,
-                               ps_backup_stage_workspace(stage), merge, e);
+                               ps_backup_stage_workspace(stage), pouch,
+                               merge ? view : NULL, e);
   if (rc == LC_OK)
     rc = ps_flush(ps_root_space(ps_pouch_state_root(candidate)), e);
   lc_pouch_close(candidate);
@@ -219,11 +217,12 @@ static int restore_once(lc_pouch *pouch, ps_root *root, int fd,
   prepared_xa guard = {0};
   int cleanup, rc;
   rc = ps_backup_stage_open(pouch->root_path, &pouch->allocator, &stage, e);
-  if (rc == LC_OK)
-    rc = ps_backup_view_open(pouch, &view, e);
   guard.original = pouch;
   guard.ids = ids;
   guard.merge = !options || !options->replace_existing;
+  if (rc == LC_OK)
+    rc = guard.merge ? ps_backup_view_merge(pouch, &view, e)
+                     : ps_backup_view_open(pouch, &view, e);
   if (rc == LC_OK)
     rc = restore_candidate(pouch, stage, view, fd, key, guard.merge, &candidate,
                            e);

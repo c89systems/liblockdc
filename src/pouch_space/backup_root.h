@@ -9,11 +9,13 @@
 int ps_backup_root_write(int fd, lc_pouch *, const ps_backup_view *,
                          lc_pouch_crypto *archive_key, const char *workspace,
                          lc_error *);
-/* Import into an exclusively held new candidate. A failed read may have
- * advanced the candidate, which the caller discards on failure. */
+/* Import into an exclusively held new candidate. A merge seeds the destination
+ * view first and verifies that any incomplete history requires a rescan.
+ * The caller discards the candidate on failure. */
 int ps_backup_root_import(int fd, lc_pouch *candidate,
                           lc_pouch_crypto *archive_key, const char *workspace,
-                          int merge, lc_error *);
+                          lc_pouch *destination, const ps_backup_view *merge,
+                          lc_error *);
 /* Seed the private candidate from the pinned destination before an overlay.
  * A caller presents the view's cut again before installing the result. */
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *,
