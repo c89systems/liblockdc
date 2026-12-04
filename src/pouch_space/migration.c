@@ -595,7 +595,9 @@ static int existing_root(const char *path, const lc_allocator *allocator,
                          lc_error *e) {
   ps_pouch_state_options exclusive = *options;
   lc_pouch *temporary = NULL;
-  int rc = ps_pouch_state_open(path, 0, allocator, options, out, e);
+  int rc;
+  boundary("existing-root-open");
+  rc = ps_pouch_state_open(path, 0, allocator, options, out, e);
   if (!e->server_code ||
       strcmp(e->server_code, "pouch_root_conversion_exclusive"))
     return rc;
@@ -1407,7 +1409,8 @@ int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
       rc = existing_root(paths.root, allocator, &options, out, error);
   } else if (rc == LC_OK && !create && !directory &&
              options.logical.compression &&
-             strcmp(options.logical.compression, (*out)->compression)) {
+             strcmp(lc_pouch_compression_option(&options.logical),
+                    (*out)->compression)) {
     lc_pouch_close(*out);
     *out = NULL;
     rc = existing_root(paths.root, allocator, &options, out, error);

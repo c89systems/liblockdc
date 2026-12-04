@@ -1191,6 +1191,13 @@ static void upgrade_released_aborted_upload(const char *fixture,
   client->close(client);
 }
 
+static unsigned int existing_root_opens;
+
+static void count_existing_root_open(const char *phase) {
+  if (!strcmp(phase, "existing-root-open"))
+    ++existing_root_opens;
+}
+
 static void upgrade_compression_with_history(const char *endpoint,
                                              const char *store,
                                              const char *secret, lc_error *e) {
@@ -1237,9 +1244,20 @@ static void upgrade_compression_with_history(const char *endpoint,
   require(position.acknowledged_index_seq == 1 &&
               position.current_index_seq == 2,
           "Same-codec upgrade changed the history position");
-  check(lc_history_consumer_unregister(consumer, e), e);
   lc_history_consumer_close(consumer);
   lc_client_handle_release(runtime);
+  client->close(client);
+
+  existing_root_opens = 0;
+  ps_migration_test_hook = count_existing_root_open;
+  check(lc_client_open(&config, &client, e), e);
+  ps_migration_test_hook = NULL;
+  require(existing_root_opens == 1,
+          "An equivalent codec must keep the original open admission");
+  consumer = history_consumer(client, "lagging",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  check(lc_history_consumer_unregister(consumer, e), e);
+  lc_history_consumer_close(consumer);
   client->close(client);
 
   config.pouch_compression = "zlib";
