@@ -125,6 +125,12 @@ if(LOCKDC_BUILD_TESTS)
       set_tests_properties(pouch_space_metadata_${test_suffix} PROPERTIES
         TIMEOUT 30 LABELS "unit;local;pouch-space")
     endforeach()
+    add_test(NAME pouch_space_metadata_upgrade_released_aborted_upload
+      COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR}
+        --upgrade-released-aborted-upload
+        "${CMAKE_SOURCE_DIR}/tests/integration/fixtures/pouch-v0.32.0-aborted-upload.gz")
+    set_tests_properties(pouch_space_metadata_upgrade_released_aborted_upload
+      PROPERTIES TIMEOUT 30 LABELS "unit;local;pouch-space")
     add_test(NAME pouch_space_metadata_codec
       COMMAND pouch_space_metadata_crypto_test ${CMAKE_CURRENT_BINARY_DIR} --codec)
     add_test(NAME pouch_space_metadata_checkpoint

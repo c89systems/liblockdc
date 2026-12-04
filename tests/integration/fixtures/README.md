@@ -1,6 +1,6 @@
 # Published Pouch migration fixtures
 
-These archives contain synthetic layout 1 stores written by released SDKs.
+These fixtures contain synthetic stores written by released SDKs.
 CTest extracts a fresh copy for each run and uses the public `pouch://` receiver
 to migrate it. The fixture key is the all-zero test key in
 `test_pouch_multifile_admission.c`.
@@ -28,6 +28,15 @@ to migrate it. The fixture key is the all-zero test key in
   writer, set a debugger breakpoint on `lc_pouch_recode_build`, then kill the
   writer at that breakpoint. The released writer has persisted the intent
   before entering that function.
+- `pouch-v0.32.0-aborted-upload.gz` is a single-file encrypted container.
+  Register consumer `legacy-gap` at sequence 0 in namespace `default`, write
+  `first` with `lc_pouch_state_write`, acquire `expired` with a one-second
+  TTL, and acknowledge sequence 2. In the staged upload's source callback,
+  read the history position and wait for the lease to expire before returning
+  data. The released SDK reports sequence 3 during the private append and
+  rejects the upload. Write `{"record":2}` to `second` with
+  `lc_pouch_state_write` and close the lease and client. The pending commit is
+  at sequence 3. Use lonejson 0.50.0 and gzip the container with `gzip -n`.
 
 The fixture writers linked the static liblockdc libraries from the published
 x86_64 GNU SDKs. Their archive SHA-256 checksums are recorded below.
@@ -36,4 +45,5 @@ x86_64 GNU SDKs. Their archive SHA-256 checksums are recorded below.
 ef73caef7f06e629d90495304ed263541e01ed5d8785410b45af8424cc2d90fb  liblockdc-0.13.0-x86_64-linux-gnu.tar.gz
 b72adf5bc90de677d64b95409d9f52bbae48ea49e7ddeb484d7260449bf325b9  liblockdc-0.24.0-x86_64-linux-gnu.tar.gz
 b472304eb3259bd026cf6107ffc726ae70da013d5605954af37241ed8291d74d  liblockdc-0.31.0-x86_64-linux-gnu.tar.gz
+18f33b997b990d8efee733013cfc4a59da6b943fdc286d7161b1d549e199c5c9  liblockdc-0.32.0-x86_64-linux-gnu.tar.gz
 ```

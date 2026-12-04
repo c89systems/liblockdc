@@ -1114,6 +1114,83 @@ static void upgrade_after_aborted_upload(const char *endpoint, const char *path,
   client->close(client);
 }
 
+static void verify_released_upload_history(lc_client *client, lc_error *e) {
+  static const char expected[] = "{\"record\":2}";
+  lc_history_consumer_config config;
+  lc_history_consumer_position position;
+  lc_history_consumer *consumer = NULL;
+  lc_client_handle *runtime = NULL;
+  lc_pouch_state_read_result value = {0};
+  char bytes[sizeof(expected)];
+
+  lc_history_consumer_config_init(&config);
+  config.ns = "default";
+  config.consumer_id = "legacy-gap";
+  config.initial_acknowledged_index_seq = LC_HISTORY_CONSUMER_START_AT_CURRENT;
+  check(lc_client_new_history_consumer(client, &config, &consumer, e), e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(position.acknowledged_index_seq == 2 &&
+              position.current_index_seq == 3,
+          "The released writer's next committed sequence must remain pending");
+  lc_history_consumer_close(consumer);
+
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  check(lc_pouch_state_read(runtime->pouch, config.ns, "second", &value, e), e);
+  require(value.found && value.index_seq == 3 && value.body &&
+              lc_source_read(value.body, bytes, sizeof(bytes), e) ==
+                  sizeof(expected) - 1 &&
+              !memcmp(bytes, expected, sizeof(expected) - 1),
+          "The upgrade must preserve the pending revision and its body");
+  lc_pouch_state_read_result_cleanup(&runtime->allocator, &value);
+  lc_client_handle_release(runtime);
+}
+
+static void upgrade_released_aborted_upload(const char *fixture,
+                                            const char *endpoint,
+                                            const char *store, lc_error *e) {
+  static const char key_string[] =
+      "lc-pouch-key-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  char before[4096], after[4096], restored[4120], bytes[8192];
+  gzFile input;
+  FILE *output;
+  lc_client *client;
+  int count, length;
+
+  length = snprintf(before, sizeof(before), "%s.before", store);
+  require(length > 0 && (size_t)length < sizeof(before),
+          "Pre-upgrade archive path too long");
+  length = snprintf(after, sizeof(after), "%s.after", store);
+  require(length > 0 && (size_t)length < sizeof(after),
+          "Post-upgrade archive path too long");
+  length = snprintf(restored, sizeof(restored), "%s.restored", endpoint);
+  require(length > 0 && (size_t)length < sizeof(restored),
+          "Restore endpoint too long");
+  input = gzopen(fixture, "rb");
+  require(input != NULL, "Cannot open the released SDK fixture");
+  output = fopen(store, "wb");
+  require(output != NULL, "Cannot copy the released SDK fixture");
+  while ((count = gzread(input, bytes, sizeof(bytes))) > 0)
+    require(fwrite(bytes, 1, (size_t)count, output) == (size_t)count,
+            "Cannot write the released SDK fixture");
+  require(count == 0 && gzclose(input) == Z_OK && fclose(output) == 0,
+          "Cannot unpack the released SDK fixture");
+
+  client = open_store(endpoint, key_string, 2, 0, e);
+  verify_released_upload_history(client, e);
+  check(lc_client_pouch_backup(client, before, NULL, e), e);
+  client->close(client);
+
+  client = open_store(endpoint, key_string, 0, 0, e);
+  verify_released_upload_history(client, e);
+  check(lc_client_pouch_backup(client, after, NULL, e), e);
+  client->close(client);
+
+  client = open_store(restored, key_string, 0, 1, e);
+  check(lc_client_pouch_restore(client, after, NULL, NULL, e), e);
+  verify_released_upload_history(client, e);
+  client->close(client);
+}
+
 static void upgrade_compression_with_history(const char *endpoint,
                                              const char *store,
                                              const char *secret, lc_error *e) {
@@ -2393,6 +2470,8 @@ int main(int argc, char **argv) {
   size_t i;
   int n, exposed = 0;
   const char *mode = argc == 3 ? argv[2] : "";
+  int released_aborted_upload =
+      argc == 4 && !strcmp(argv[2], "--upgrade-released-aborted-upload");
   int private_format = !strcmp(mode, "--private-format");
   int upgrade = !strcmp(mode, "--upgrade-format");
   int compacted = !strcmp(mode, "--upgrade-compacted");
@@ -2457,7 +2536,7 @@ int main(int argc, char **argv) {
               codec || torn || bad_tag || convert || control || certified ||
               reclaimed || retention || intact || catalog || catalog_upgrade ||
               pinned_metadata || sparse_backup || growing_history ||
-              upgrade_compression || aborted_upload,
+              upgrade_compression || aborted_upload || released_aborted_upload,
           "Pass the testing directory");
   if (codec) {
     verify_codec();
@@ -2473,6 +2552,12 @@ int main(int argc, char **argv) {
   n = snprintf(endpoint, sizeof(endpoint), "pouch://%s/store", root);
   require(n > 0 && (size_t)n < sizeof(endpoint), "Fixture endpoint too long");
   store = endpoint + sizeof("pouch://") - 1;
+  if (released_aborted_upload) {
+    upgrade_released_aborted_upload(argv[3], endpoint, store, &e);
+    lc_error_cleanup(&e);
+    lc_test_tmp_cleanup_path(root, prefix);
+    return 0;
+  }
   check(lc_pouch_crypto_generate_key_string(&crypto_key, &e), &e);
   if (checkpoint || workspace || torn || bad_tag || convert || control ||
       compacted || checkpoint_history || sparse_history || pinned ||
