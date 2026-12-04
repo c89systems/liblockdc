@@ -67,6 +67,7 @@ assert_contains(deps_script [=[liblql.${liblql_abi_version}.${shared_ext}]=] "Da
 assert_contains(deps_script [=[liblql.so.${liblql_abi_version}]=] "Linux liblql ABI readiness path")
 assert_not_contains(deps_script "liblonejson.4.${shared_ext}" "stale Darwin lonejson ABI readiness path")
 assert_not_contains(deps_script "liblonejson.so.4" "stale Linux lonejson ABI readiness path")
+assert_not_contains(deps_script "^^" "Bash 4-only case expansion in dependency preparation")
 foreach(package_file
         pslog/install/lib/cmake/pslog/pslogConfig.cmake
         pslog/install/lib/cmake/pslog/pslogConfigVersion.cmake
@@ -74,6 +75,12 @@ foreach(package_file
         cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfigVersion.cmake)
     assert_contains(deps_script "\"$deps_root/${package_file}\"" "SDK readiness check for ${package_file}")
 endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env LOCKDC_DEPS_DRY_RUN=1
+    LOCKDC_BUILD_POSTGRES=oN bash "${LOCKDC_ROOT}/scripts/deps.sh" deps-arm64-apple-darwin-native
+    RESULT_VARIABLE native_deps_result OUTPUT_VARIABLE native_deps_stdout ERROR_VARIABLE native_deps_stderr)
+if(NOT native_deps_result EQUAL 0 OR NOT native_deps_stdout MATCHES "postgres=ON\n")
+    message(FATAL_ERROR "Native Darwin dependency selection failed\n${native_deps_stdout}\n${native_deps_stderr}")
+endif()
 assert_contains(host_test_script "LOCKDC_HOST_TEST_DRY_RUN" "host test dry-run support")
 assert_contains(host_test_script "deps-x86_64-linux-gnu" "host test provisions Bootlin GNU dependencies")
 assert_contains(host_test_script "deps-x86_64-linux-musl" "host test provisions Bootlin musl dependencies")

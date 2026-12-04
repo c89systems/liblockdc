@@ -14,9 +14,9 @@ case "${2:-}" in
     if [ -f "$cache" ]; then
       selection=$(sed -n '/^LOCKDC_BUILD_POSTGRES:[^=]*=/{p;q;}' "$cache")
       if [ -n "$selection" ]; then
-        selection=${selection#*=}
+        selection=$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<<"${selection#*=}")
         # Match CMake's boolean evaluation for an explicitly cached option.
-        case "${selection^^}" in
+        case "$selection" in
           ''|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) postgres_setting=OFF ;;
           *) postgres_setting=ON ;;
         esac
@@ -27,7 +27,8 @@ case "${2:-}" in
   *) echo 'expected --with-postgres, --without-postgres, or --for-build DIR after the preset' >&2; exit 2 ;;
 esac
 if [ "$#" -gt 2 ] && [ "${2:-}" != --for-build ]; then echo 'too many dependency arguments' >&2; exit 2; fi
-case "${postgres_setting^^}" in
+postgres_setting=$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<<"$postgres_setting")
+case "$postgres_setting" in
   ON|TRUE|1) build_postgres=ON ;;
   OFF|FALSE|0) build_postgres=OFF ;;
   *) echo 'LOCKDC_BUILD_POSTGRES must be ON or OFF' >&2; exit 2 ;;
