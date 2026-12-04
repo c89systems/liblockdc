@@ -27,7 +27,7 @@ preload the linked registration entry point. See the [Lua XA guide](../../docs/l
 for managed transactions, manual participant APIs and checked query adapters.
 
 The `lockdc` rock requires `lonejson >= 0.51.0-1`. SDK builds use lonejson
-0.52.0 for mapped state load/save and internal JSON response parsing.
+0.53.0 for mapped state load/save and internal JSON response parsing.
 
 When running from this repository after installing `lockdc` and `lonejson` into
 a local LuaRocks tree, run examples with the project-built Bootlin Lua runner:

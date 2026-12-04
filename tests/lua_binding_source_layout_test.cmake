@@ -110,7 +110,7 @@ endforeach()
 
 foreach(required_snippet
     "set -euo pipefail"
-    "https://github.com/c89systems/lonejson/releases/download/v0.52.0/lonejson-0.52.0-1.src.rock"
+    "https://github.com/c89systems/lonejson/releases/download/v0.53.0/lonejson-0.53.0-1.src.rock"
     "export LONEJSON_LIBDIR"
     "unset LD_LIBRARY_PATH"
     "unset LD_PRELOAD"

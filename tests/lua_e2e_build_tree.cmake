@@ -1,7 +1,7 @@
 # Included by the common E2E launcher. The scenario scripts run with the
 # CMake-built lockdc module and the pinned lonejson binding source.
 set(fixture "${LOCKDC_LUA_FIXTURE_ROOT}/native")
-set(lonejson_source "${fixture}/lonejson-0.52.0")
+set(lonejson_source "${fixture}/lonejson-0.53.0")
 if(LOCKDC_LUA_PREPARE_FIXTURE)
     include("${CMAKE_CURRENT_LIST_DIR}/acquire_lonejson_lua_rock.cmake")
     lockdc_acquire_lonejson_lua_rock(rock)
@@ -11,7 +11,7 @@ if(LOCKDC_LUA_PREPARE_FIXTURE)
     file(REMOVE_RECURSE "${fixture}")
     file(MAKE_DIRECTORY "${fixture}/lonejson")
     file(ARCHIVE_EXTRACT INPUT "${rock}" DESTINATION "${fixture}")
-    file(ARCHIVE_EXTRACT INPUT "${fixture}/lonejson-lua-0.52.0.tar.gz" DESTINATION "${fixture}")
+    file(ARCHIVE_EXTRACT INPUT "${fixture}/lonejson-lua-0.53.0.tar.gz" DESTINATION "${fixture}")
 
     set(lonejson_sdk "${LOCKDC_EXTERNAL_ROOT}/lonejson/install")
     set(lua_headers "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/include")

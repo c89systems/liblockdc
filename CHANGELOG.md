@@ -5,7 +5,7 @@
 - Encrypt application metadata in encrypted single-file Pouch stores. An
   ordinary `pouch://` open upgrades v0.32.0 encrypted containers in place
   under exclusive ownership. See [encrypted container upgrade](docs/pouch-storage.md#upgrade-a-v0320-encrypted-container).
-- Upgrade lonejson to 0.52.0 (ABI 29) across all seven SDK targets. The Lua rock
+- Upgrade lonejson to 0.53.0 (ABI 29) across all seven SDK targets. The Lua rock
   accepts lonejson 0.51.0-1 or newer. SSE handlers and JSON decoders now receive
   `data:` as bytes arrive.
 - Set the native CMake compatibility baselines to liblockdc 0.32.0 for the core
