@@ -495,6 +495,7 @@ typedef struct lc_client_config {
    * (none for new roots). Explicit "none"/"zlib" requests whole-root conversion
    * if different, before open returns. Other writers prevent conversion and
    * the open warns and adopts the stored mode. Conversion errors fail the open.
+   * For single-file roots an empty string is equivalent to "none".
    * Conversion uses one canonical-file replacement plus recovery metadata;
    * interrupted work resumes before clients are admitted, even with NULL.
    * Consumer service workers retain the mode actually opened.

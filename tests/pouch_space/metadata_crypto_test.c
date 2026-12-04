@@ -1224,13 +1224,13 @@ static void upgrade_compression_with_history(const char *endpoint,
               current.st_ino == original.st_ino,
           "Pinned compression change replaced the source");
 
-  config.pouch_compression = "none";
+  config.pouch_compression = "";
   check(lc_client_open(&config, &client, e), e);
   check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
   require(ps_space_metadata_sealed(
               ps_root_space(ps_pouch_state_root(runtime->pouch))) &&
               !strcmp(lc_pouch_compression_mode(runtime->pouch), "none"),
-          "Same-codec upgrade must seal metadata with the existing mode");
+          "An empty legacy codec setting must keep none and seal metadata");
   consumer = history_consumer(client, "lagging",
                               LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
   check(lc_history_consumer_get_position(consumer, &position, e), e);

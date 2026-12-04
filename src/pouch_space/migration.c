@@ -1248,9 +1248,10 @@ static int rewrite_metadata(lc_pouch *source, const char *path,
   target_options.logical.single_writer = 1;
   target_options.logical.query_indexing_enabled_set = 1;
   target_options.logical.background_compaction_enabled_set = 1;
-  target_options.logical.compression = requested->logical.compression
-                                           ? requested->logical.compression
-                                           : source->compression;
+  target_options.logical.compression =
+      requested->logical.compression
+          ? lc_pouch_compression_option(&requested->logical)
+          : source->compression;
   target_options.logical.segment_target_bytes = source->segment_target_bytes;
   target_options.crypto_source = source->crypto;
   target_options.grow_on_write = 1;

@@ -2202,8 +2202,7 @@ static const char *lc_pouch_option_string(const char *value,
   return fallback;
 }
 
-static const char *
-lc_pouch_compression_option(const lc_pouch_open_options *options) {
+const char *lc_pouch_compression_option(const lc_pouch_open_options *options) {
   const char *value;
 
   value = options != NULL ? options->compression : NULL;
