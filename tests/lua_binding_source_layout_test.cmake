@@ -33,6 +33,33 @@ foreach(required_path
     endif()
 endforeach()
 
+# A checkout-local archive cache cannot be used by the extracted lonejson rock.
+# Reject that override before replacing the existing Lua validation tree.
+set(cache_fixture "${LOCKDC_BINARY_DIR}/lua-archive-cache-preflight")
+file(MAKE_DIRECTORY "${cache_fixture}/tree")
+file(WRITE "${cache_fixture}/tree/previous" "existing tree\n")
+file(WRITE "${cache_fixture}/lua" "#!/bin/sh\nprintf 'Lua 5.5'\n")
+file(WRITE "${cache_fixture}/lua.h" "")
+file(WRITE "${cache_fixture}/smoke.lua" "")
+file(CHMOD "${cache_fixture}/lua" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+    "CPKT_DEPENDENCY_CACHE=${cache_fixture}/cache"
+    "LOCKDC_LUA_BIN=${cache_fixture}/lua"
+    "LOCKDC_LUAROCKS_BIN=false"
+    "LOCKDC_LUAROCKS_WORKDIR=${LOCKDC_ROOT}"
+    "LOCKDC_LUAROCKS_CC=${CMAKE_COMMAND}"
+    "LOCKDC_LUAROCKS_CFLAGS=-O2"
+    "LOCKDC_LUAROCKS_LUA_INCDIR=${cache_fixture}"
+    "LOCKDC_LONEJSON_SRC_ROCK=${cache_fixture}/missing.src.rock"
+    bash "${LOCKDC_ROOT}/scripts/validate_luarocks.sh" --prepare
+    "${cache_fixture}/tree" "${cache_fixture}" "${generated_rockspec_path}"
+    "${cache_fixture}/smoke.lua"
+    RESULT_VARIABLE cache_result ERROR_VARIABLE cache_error)
+if(cache_result EQUAL 0 OR NOT cache_error MATCHES "CPKT_DEPENDENCY_CACHE.*shared"
+        OR NOT EXISTS "${cache_fixture}/tree/previous")
+    message(FATAL_ERROR "LuaRocks must reject a local archive cache before modifying its tree: ${cache_error}")
+endif()
+
 file(READ "${generated_rockspec_path}" rockspec_text)
 file(READ "${LOCKDC_ROOT}/scripts/validate_luarocks.sh" validate_luarocks_script)
 file(READ "${LOCKDC_ROOT}/scripts/build_lua_rock.sh" build_luarock_script)

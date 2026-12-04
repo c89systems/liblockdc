@@ -49,6 +49,12 @@ require_path "$luarocks_workdir"
 lockdc_assert_generated_path "$luarocks_workdir" "$tree_dir"
 lockdc_assert_generated_path "$luarocks_workdir" "$luarocks_build_root"
 if [ "$mode" != run ]; then
+  archive_cache=${CPKT_DEPENDENCY_CACHE:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/cpkt/deps}
+  if [[ "$archive_cache" != /* ]] ||
+     lockdc_assert_generated_path "$luarocks_workdir" "$archive_cache" 2>/dev/null; then
+    printf 'LuaRocks validation requires CPKT_DEPENDENCY_CACHE to use the declared shared cpkt archive cache: %s\n' "$archive_cache" >&2
+    exit 1
+  fi
   luarocks_cc="${LOCKDC_LUAROCKS_CC:?LOCKDC_LUAROCKS_CC must name the selected Bootlin C compiler}"
   luarocks_cflags="${LOCKDC_LUAROCKS_CFLAGS:?LOCKDC_LUAROCKS_CFLAGS must contain the selected Bootlin C flags}"
   luarocks_lua_incdir="${LOCKDC_LUAROCKS_LUA_INCDIR:?LOCKDC_LUAROCKS_LUA_INCDIR must name the cpkt Lua headers}"
@@ -100,24 +106,6 @@ install_lonejson_dependency() (
           fi
           cp "$lonejson_rockspec" "$lonejson_source_dir/"
           cd "$lonejson_source_dir"
-          # A checkout-local archive cache belongs to the outer SDK build.
-          # The unpacked rock can reuse copies in its own validated cache.
-          case "${CPKT_DEPENDENCY_CACHE:-}" in
-            "$luarocks_workdir"/build/*|"$luarocks_workdir"/.cache/*)
-              rock_cache="$PWD/.cache/cpkt-archives"
-              if [ "$(uname -s)" = Linux ]; then
-                target_id=$(scripts/detect_native_bootlin_target.sh)
-                for archive in "$CPKT_DEPENDENCY_CACHE"/archives/sha256/*/cpkt-*-"$target_id".tar.gz; do
-                  [ -f "$archive" ] || continue
-                  digest_dir=${archive%/*}
-                  destination="$rock_cache/archives/sha256/${digest_dir##*/}"
-                  mkdir -p "$destination"
-                  cp "$archive" "$destination/"
-                done
-              fi
-              export CPKT_DEPENDENCY_CACHE="$rock_cache"
-              ;;
-          esac
           "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lonejson_rockspec"
         )
         return 0

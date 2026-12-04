@@ -81,6 +81,9 @@ Toolchains are shared under
 verified dependency archives under
 `${CPKT_DEPENDENCY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpkt/deps}`.
 Repository-local `.cache/` directories are disposable build and staging state.
+LuaRocks validation uses the declared shared archive cache for liblockdc and
+the extracted lonejson source. If `CPKT_DEPENDENCY_CACHE` is set, point it to
+that shared cache by absolute path before running LuaRocks validation.
 
 Darwin cross builds use a developer-supplied osxcross SDK under `OSXCROSS_ROOT`.
 The lifecycle selects the newest complete `arm64-apple-darwin25.x` collection;
