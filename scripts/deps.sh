@@ -171,7 +171,9 @@ manifest_path="$deps_root/manifest.txt"
 mkdir -p "$deps_root"
 cpktdb_paths=(
   "$deps_root/cpktdb/install/share/cpkt/packages/db.json"
+  "$deps_root/cpktdb/install/lib/cmake/CpktDB/Validate.cmake"
   "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfig.cmake"
+  "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfigVersion.cmake"
   "$deps_root/cpktdb/install/include/cpkt/postgres.h"
   "$deps_root/cpktdb/install/lib/libcpkt_postgres.a"
 )
@@ -799,11 +801,23 @@ required_paths=(
   "$deps_root/zlib/install/include/zconf.h"
   "$deps_root/curl/install/lib/libcurl.a"
   "$curl_shared_path"
+  "$deps_root/cpkt/install/lib/cmake/CpktSDK/Validate.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktCore/CpktCoreConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktCore/CpktCoreConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/CURL/CURLConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CURL/CURLConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/OpenSSL/OpenSSLConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/OpenSSL/OpenSSLConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/libssh2/libssh2-config.cmake"
+  "$deps_root/cpkt/install/lib/cmake/libssh2/libssh2-config-version.cmake"
   "$deps_root/cpkt/install/lib/cmake/nghttp2/nghttp2Config.cmake"
+  "$deps_root/cpkt/install/lib/cmake/nghttp2/nghttp2ConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/zlib/ZLIBConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/zlib/ZLIBConfigVersion.cmake"
+  "$deps_root/cpkt/install/lib/cmake/Lua/LuaConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/Lua/LuaConfigVersion.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktLuaRuntime/CpktLuaRuntimeConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktLuaRuntime/CpktLuaRuntimeConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/pkgconfig/libcurl.pc"
   "$deps_root/cpkt/install/lib/pkgconfig/openssl.pc"
   "$deps_root/cpkt/install/lib/pkgconfig/libssh2.pc"
@@ -813,6 +827,8 @@ required_paths=(
   "$deps_root/pslog/install/lib/libpslog.a"
   "$deps_root/pslog/install/include/pslog.h"
   "$pslog_shared_path"
+  "$deps_root/pslog/install/lib/cmake/pslog/pslogConfig.cmake"
+  "$deps_root/pslog/install/lib/cmake/pslog/pslogConfigVersion.cmake"
   "$deps_root/lonejson/install/lib/liblonejson.a"
   "$deps_root/lonejson/install/include/lonejson.h"
   "$lonejson_shared_path"
@@ -825,12 +841,18 @@ required_paths=(
   "$deps_root/liblql/install/lib/pkgconfig/liblql.pc"
   "$deps_root/liblql/install/lib/cmake/liblql/liblqlConfig.cmake"
   "$deps_root/liblql/install/lib/cmake/liblql/liblqlConfigVersion.cmake"
+  "$deps_root/liblql/install/lib/cmake/liblql/liblqlTargets.cmake"
+  "$deps_root/liblql/install/lib/cmake/liblql/liblqlTargets-release.cmake"
 )
 if [ "$build_postgres" = ON ]; then
-  required_paths+=("${cpktdb_paths[@]}")
+  required_paths+=("${cpktdb_paths[@]}" "$deps_root/cpkt/install/lib/cmake/OpenLDAP/OpenLDAPConfig.cmake")
 fi
 if [ "$preset" != "deps-arm64-apple-darwin" ]; then
-  required_paths+=("$deps_root/cpkt/install/lib/libcmocka.a")
+  required_paths+=(
+    "$deps_root/cpkt/install/lib/libcmocka.a"
+    "$deps_root/cpkt/install/lib/cmake/cmocka/cmocka-config.cmake"
+    "$deps_root/cpkt/install/lib/cmake/cmocka/cmocka-config-version.cmake"
+  )
 fi
 
 for path in "${required_paths[@]}"; do

@@ -67,6 +67,13 @@ assert_contains(deps_script [=[liblql.${liblql_abi_version}.${shared_ext}]=] "Da
 assert_contains(deps_script [=[liblql.so.${liblql_abi_version}]=] "Linux liblql ABI readiness path")
 assert_not_contains(deps_script "liblonejson.4.${shared_ext}" "stale Darwin lonejson ABI readiness path")
 assert_not_contains(deps_script "liblonejson.so.4" "stale Linux lonejson ABI readiness path")
+foreach(package_file
+        pslog/install/lib/cmake/pslog/pslogConfig.cmake
+        pslog/install/lib/cmake/pslog/pslogConfigVersion.cmake
+        cpkt/install/lib/cmake/CpktCore/CpktCoreConfigVersion.cmake
+        cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfigVersion.cmake)
+    assert_contains(deps_script "\"$deps_root/${package_file}\"" "SDK readiness check for ${package_file}")
+endforeach()
 assert_contains(host_test_script "LOCKDC_HOST_TEST_DRY_RUN" "host test dry-run support")
 assert_contains(host_test_script "deps-x86_64-linux-gnu" "host test provisions Bootlin GNU dependencies")
 assert_contains(host_test_script "deps-x86_64-linux-musl" "host test provisions Bootlin musl dependencies")
