@@ -22,6 +22,9 @@ static int authority_open(lc_collection_handle *c, const char *leaf,
     return -1;
   }
   fd = openat(directory, leaf, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  /* macOS can return ENOENT when another caller creates the same entry. */
+  if (fd < 0 && errno == ENOENT)
+    fd = openat(directory, leaf, O_RDWR | O_CLOEXEC);
   saved = errno;
   (void)close(directory);
   errno = saved;
