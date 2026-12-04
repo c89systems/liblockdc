@@ -166,11 +166,11 @@ static void walk_cases(const char *directory, const char *key) {
         lc_collection_read_storage guarded = {walk_guard_open, walk_guard_close,
                                               &guard, NULL};
         ok(ps_collection_walk_prepare(work, f->id, f->pouch->crypto, guarded,
-                                      &e),
+                                      NULL, NULL, &e),
            &e);
         REQUIRE(guard.reads && guard.count == units);
         REQUIRE(ps_collection_walk_prepare(work, f->id, f->pouch->crypto,
-                                           record_reads(f),
+                                           record_reads(f), NULL, NULL,
                                            NULL) == LC_ERR_INVALID);
         walk_plan_check(f, work, units, &e);
         if (!codec && !sync && units == 1) {
@@ -325,7 +325,7 @@ static void walk_capacity(const char *directory, const char *key) {
   ps_collection_conversion *work = NULL;
   walk_bind_fixture(f, &work, &e);
   ok(ps_collection_walk_prepare(work, f->id, f->pouch->crypto, record_reads(f),
-                                &e),
+                                NULL, NULL, &e),
      &e);
   ps_collection_walk *walk = NULL;
   ok(ps_collection_walk_open(work, f->id, &walk, &e), &e);
@@ -431,7 +431,7 @@ static size_t walk_fault_trial(const char *directory, const char *key,
   f->watch.calls = 0;
   f->watch.fail = mode ? cut : 0;
   int rc = ps_collection_walk_prepare(work, f->id, f->pouch->crypto,
-                                      record_reads(f), &e);
+                                      record_reads(f), NULL, NULL, &e);
   size_t calls = mode ? f->watch.calls : unit_allocations;
   unit_fail_allocation = f->watch.fail = 0;
   REQUIRE(rc == LC_OK || rc == LC_ERR_NOMEM || rc == LC_ERR_TRANSPORT);
@@ -449,7 +449,7 @@ static size_t walk_fault_trial(const char *directory, const char *key,
     REQUIRE(opened == LC_ERR_INVALID && rc != LC_OK);
     clear(&e);
     ok(ps_collection_walk_prepare(work, f->id, f->pouch->crypto,
-                                  record_reads(f), &e),
+                                  record_reads(f), NULL, NULL, &e),
        &e);
   }
   ps_collection_walk_close(walk);
@@ -473,7 +473,7 @@ static void walk_faults(const char *directory, const char *key) {
     ps_collection_conversion *work = NULL;
     walk_bind_fixture(f, &work, &e);
     ok(ps_collection_walk_prepare(work, f->id, f->pouch->crypto,
-                                  record_reads(f), &e),
+                                  record_reads(f), NULL, NULL, &e),
        &e);
     size_t calls = 1;
     for (size_t cut = 0; cut <= calls; ++cut) {

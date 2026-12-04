@@ -171,6 +171,7 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   ps_io io = {0};
   unsigned char head[LC_COLLECTION_HEAD_BYTES];
   ps_space *source_space = ps_root_space(ps_pouch_state_root(out->pouch));
+  int sealed = ps_space_metadata_sealed(source_space);
   int rc;
   if (!out->workspace)
     return failure(e, LC_ERR_INVALID,
@@ -179,14 +180,13 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
                                       out->pouch->crypto, out->key, &io,
                                       &workspace, &ns, e);
   if (rc == LC_OK)
-    rc = ps_collection_import_workspace(workspace, ns, source->name, source->id,
-                                        &source->head,
-                                        ps_backup_collection_parts, source, e);
+    rc = ps_collection_import_workspace(
+        workspace, ns, source->name, source->id, &source->head,
+        sealed ? NULL : ps_backup_collection_parts, source, e);
   if (rc == LC_OK)
-    rc = ps_backup_collection_rebuild(
-        workspace, ns, source->name, out->key,
-        ps_space_metadata_sealed(source_space) ? source : NULL, NULL,
-        &converted, e);
+    rc = ps_backup_collection_rebuild(workspace, ns, source->name, out->key,
+                                      sealed ? source : NULL, NULL, &converted,
+                                      e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = lc_collection_head_encode(&converted->head, head, e);
@@ -603,8 +603,8 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
   ps_space *source_space = ps_root_space(ps_pouch_state_root(seed->source));
   ps_space *target_space = ps_root_space(ps_pouch_state_root(seed->target));
   lc_collection_disk_head head = source->head;
-  int convert = ps_space_metadata_sealed(source_space) ||
-                ps_space_metadata_sealed(target_space);
+  int sealed = ps_space_metadata_sealed(source_space);
+  int convert = sealed || ps_space_metadata_sealed(target_space);
   int rc = LC_OK;
   if (!seed->preserve_leases)
     reset_collection_lease(&head);
@@ -618,12 +618,11 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
     if (rc == LC_OK)
       rc = ps_collection_import_workspace(
           workspace, ns, source->name, source->id, &head,
-          ps_backup_collection_parts, source, e);
+          sealed ? NULL : ps_backup_collection_parts, source, e);
     if (rc == LC_OK)
       rc = ps_backup_collection_rebuild(
           workspace, ns, source->name, seed->target->crypto,
-          ps_space_metadata_sealed(source_space) ? source : NULL, target_space,
-          &converted, e);
+          sealed ? source : NULL, target_space, &converted, e);
     if (rc == LC_OK) {
       parts = converted;
       head = converted->head;

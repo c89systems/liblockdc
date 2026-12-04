@@ -171,7 +171,8 @@ if(LOCKDC_BUILD_TESTS)
     endif()
     lc_configure_c_test_target(${backup_test}_test)
     if(backup_case STREQUAL "collection")
-      lc_wrap_unit_symbols(${backup_test}_test ps_pouch_state_open fsync rename)
+      lc_wrap_unit_symbols(${backup_test}_test ps_pouch_state_open
+        ps_collection_import_workspace fsync rename)
     endif()
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR NOT CMAKE_CROSSCOMPILING)
       add_test(NAME ${backup_test}

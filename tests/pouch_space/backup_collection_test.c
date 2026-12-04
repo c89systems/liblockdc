@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../support/lc_test_pouch_locks.h"
+#include "collections.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_crypto.h"
 #include "namespace.h"
@@ -111,6 +112,27 @@ int __wrap_ps_pouch_state_open(const char *path, int create,
   rc = __real_ps_pouch_state_open(path, create, a, &configured, out, e);
   fault->candidate_initialized = rc == LC_OK;
   return rc;
+}
+
+static int sealed_backup;
+
+int __real_ps_collection_import_workspace(lc_pouch *, ps_namespace *,
+                                          const char *, const char *,
+                                          const lc_collection_disk_head *,
+                                          ps_collection_import_parts_fn, void *,
+                                          lc_error *);
+int __wrap_ps_collection_import_workspace(lc_pouch *pouch, ps_namespace *ns,
+                                          const char *name, const char *id,
+                                          const lc_collection_disk_head *head,
+                                          ps_collection_import_parts_fn parts,
+                                          void *context, lc_error *e) {
+  if (sealed_backup && parts)
+    return lc_error_set(
+        e, LC_ERR_INVALID, 0,
+        "Sealed backup attempted to copy pinned input segments into scratch",
+        NULL, NULL, "test");
+  return __real_ps_collection_import_workspace(pouch, ns, name, id, head, parts,
+                                               context, e);
 }
 
 int __real_fsync(int fd);
@@ -788,7 +810,9 @@ int main(int argc, char **argv) {
   held = claim(source, "source-owner", &e);
   seed_workers(source, &e);
   backup_options.archive_key = archive_key;
+  sealed_backup = 1;
   check(source->pouch_backup(source, archive, &backup_options, &e), &e);
+  sealed_backup = 0;
   lc_lease_close(held);
   restore_options.archive_key = archive_key;
   restore_with_workers(target, peer, open_client(to, to_key, 0, &e), archive,

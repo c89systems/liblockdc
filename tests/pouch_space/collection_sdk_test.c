@@ -1380,8 +1380,8 @@ static void conversion_plan(const char *directory, int codec, int sync) {
     REQUIRE(f.error.server_code &&
             !strcmp(f.error.server_code, "collection_conversion_in_progress"));
     clear(&f.error);
-    ok(ps_collection_walk_prepare(work, c->id, root->crypto, c->reads,
-                                  &f.error),
+    ok(ps_collection_walk_prepare(work, c->id, root->crypto, c->reads, NULL,
+                                  NULL, &f.error),
        &f.error);
     ps_collection_walk *walk = NULL;
     ok(ps_collection_walk_open(work, c->id, &walk, &f.error), &f.error);

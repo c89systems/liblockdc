@@ -18,6 +18,7 @@ int ps_collection_import(lc_pouch *, ps_namespace *, const char *, const char *,
                          ps_collection_import_parts_fn, void *, lc_error *);
 /* A private conversion workspace can carry byte parts protected by another
  * root's metadata scope. The conversion verifies those parts before cutover. */
+/* A pinned external source needs only identity and head in its workspace. */
 int ps_collection_import_workspace(lc_pouch *, ps_namespace *, const char *,
                                    const char *,
                                    const lc_collection_disk_head *,

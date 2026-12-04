@@ -1588,8 +1588,7 @@ static int import_part(void *context, lc_u64 id, lc_pouch_record_io input,
     output = ps_collection_segment_io(part.segment);
     from_sealed = lc_pouch_record_io_protection(input, &source);
     to_sealed = lc_pouch_record_io_protection(output, &target);
-    /* A scratch import preserves regions byte for byte. The rekey reader
-     * reads sealed records through the original, pinned segment capability. */
+    /* A scratch import preserves regions byte for byte. */
     if (work->workspace)
       rc = copy_part_bytes(input, output, work->buffer, 0, end, e);
     else if (from_sealed != to_sealed)
@@ -1628,15 +1627,14 @@ static int import_candidate(lc_pouch *target, ps_namespace *ns,
   work.owner = owner;
   work.head = head;
   work.workspace = !verify;
-  work.buffer = lc_alloc_with_allocator(&target->allocator, PS_CHUNK);
-  rc = work.buffer ? LC_OK
-                   : failure(e, LC_ERR_NOMEM, NULL,
-                             "cannot allocate collection import buffer");
-  if (rc == LC_OK)
-    rc = create_identity(owner, id, e);
-  if (rc == LC_OK)
-    rc = parts(context, import_part, &work, e);
-  lc_free_with_allocator(&target->allocator, work.buffer);
+  rc = create_identity(owner, id, e);
+  if (rc == LC_OK && parts) {
+    work.buffer = lc_alloc_with_allocator(&target->allocator, PS_CHUNK);
+    rc = work.buffer ? parts(context, import_part, &work, e)
+                     : failure(e, LC_ERR_NOMEM, NULL,
+                               "cannot allocate collection import buffer");
+    lc_free_with_allocator(&target->allocator, work.buffer);
+  }
   if (rc == LC_OK)
     rc = control_store(owner, head, e);
   if (rc == LC_OK)
@@ -1675,6 +1673,9 @@ int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
                                    const lc_collection_disk_head *head,
                                    ps_collection_import_parts_fn parts,
                                    void *context, int replace, lc_error *e) {
+  if (!parts)
+    return failure(e, LC_ERR_INVALID, NULL,
+                   "collection import requires canonical parts");
   return import_candidate(target, ns, name, id, head, parts, context, replace,
                           1, e);
 }

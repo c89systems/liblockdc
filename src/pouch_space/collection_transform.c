@@ -111,7 +111,7 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
   int rc;
   for (i = 0U; i < TRANSFORM_HANDLES; ++i) {
     h = &c->handles[i];
-    if (h->segment && h->id == id && h->target == target) {
+    if (h->id && h->id == id && h->target == target) {
       if (create)
         return failure(e, LC_ERR_INVALID,
                        "conversion output identity already exists");
@@ -120,7 +120,7 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
       return LC_OK;
     }
     if (!h->pins && h != c->output &&
-        (!slot || !h->segment || (slot->segment && h->used < slot->used)))
+        (!slot || !h->id || (slot->id && h->used < slot->used)))
       slot = h;
   }
   if (!slot)
@@ -133,7 +133,10 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
   else if (target)
     rc =
         ps_collection_conversion_candidate_open(c->work, id, &slot->segment, e);
-  else {
+  else if (!target && c->source_part) {
+    lc_u64 tail;
+    rc = c->source_part(c->source_context, id, &slot->input, &tail, e);
+  } else {
     rc = ps_collection_conversion_source_get(c->work, id, &binding, e);
     if (rc == LC_OK)
       rc = lc_collection_record_leaf(id, leaf, e);
@@ -146,9 +149,7 @@ static int handle_get(ps_collection_transform *c, lc_u64 id, int target,
   if (rc == LC_OK && c->scratch && target)
     ps_collection_segment_metadata_scope(slot->segment, c->target_meta);
   if (rc == LC_OK) {
-    if (!target && c->source_part)
-      rc = c->source_part(c->source_context, id, &slot->input, e);
-    else
+    if (target || !c->source_part)
       slot->input = ps_collection_segment_io(slot->segment);
   }
   if (rc == LC_OK) {
@@ -269,6 +270,8 @@ static int prune_prefix(ps_collection_transform *c, lc_error *e) {
   ps_collection_conversion_progress p;
   lc_u64 previous = 0U, id, bytes = 0U, removed;
   int rc = LC_OK;
+  if (c->source_part)
+    return LC_OK;
   ps_collection_conversion_status(c->work, &p);
   if (!p.source_segment)
     return LC_OK;
@@ -540,7 +543,7 @@ static int bootstrap(ps_collection_transform *c, lc_u64 preferred,
   rc = ps_collection_conversion_meta_read(c->work, 0U, header, 96U, &plan, e);
   if (rc != LC_OK)
     return rc;
-  if (!plan) {
+  if (!plan && !c->source_part) {
     rc =
         ps_collection_resources_capture(c->space, c->collection, &resources, e);
     for (i = 0U; rc == LC_OK && i < resources.count; ++i) {
@@ -564,12 +567,13 @@ static int bootstrap(ps_collection_transform *c, lc_u64 preferred,
         rc = ps_collection_segment_seal(h->segment, e);
     }
     ps_collection_resources_clear(&resources);
-    if (rc == LC_OK)
-      rc = ps_collection_walk_prepare(c->work, c->id, c->pouch->crypto,
-                                      source_access(c), e);
-    if (rc != LC_OK)
-      return rc;
   }
+  if (rc == LC_OK && !plan)
+    rc = ps_collection_walk_prepare(c->work, c->id, c->pouch->crypto,
+                                    source_access(c), c->source_part,
+                                    c->source_context, e);
+  if (rc != LC_OK)
+    return rc;
   return ps_collection_walk_open(c->work, c->id, &c->walk, e);
 }
 static int bind_candidate(void *context, const void *name, size_t length,

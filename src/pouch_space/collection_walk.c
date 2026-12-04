@@ -16,6 +16,8 @@ typedef struct walk_vector {
 typedef struct walk_build {
   ps_collection_conversion *work;
   lc_collection_read_storage input;
+  ps_collection_source_part_fn source_part;
+  const void *source_context;
   lc_pouch_crypto *crypto;
   const char *id;
   walk_vector frames, refs;
@@ -125,15 +127,28 @@ static int mark(void *context, const lc_collection_chunk_ref *ref,
   }
   return add(&b->refs, &item, e);
 }
-static int alias(walk_build *b, const lc_pouch_collection_record *r,
-                 lc_u64 segment, lc_error *e) {
-  lc_pouch_collection_record body;
+static int source_tail(walk_build *b, lc_u64 id, lc_u64 *tail, lc_error *e) {
   ps_catalog_info binding;
   ps_owned_status status;
   lc_pouch_record_io input;
   ps_space *space;
   uint64_t collection;
-  lc_u64 id = 0U;
+  int rc;
+  if (b->source_part)
+    return b->source_part(b->source_context, id, &input, tail, e);
+  ps_collection_conversion_context(b->work, &space, &collection);
+  rc = ps_collection_conversion_source_get(b->work, id, &binding, e);
+  if (rc == LC_OK)
+    rc = ps_owned_inspect(space, binding.stream, &binding.target, &status, e);
+  if (rc == LC_OK)
+    *tail = status.tail;
+  return rc;
+}
+static int alias(walk_build *b, const lc_pouch_collection_record *r,
+                 lc_u64 segment, lc_error *e) {
+  lc_pouch_collection_record body;
+  lc_pouch_record_io input;
+  lc_u64 id = 0U, tail;
   void *pin = NULL;
   char previous_leaf[64];
   int rc = lc_collection_record_segment(r->payload_container, &id, e);
@@ -144,17 +159,13 @@ static int alias(walk_build *b, const lc_pouch_collection_record *r,
                                   segment, r->record_offset) >= 0)))
     rc = fail(e, LC_ERR_PROTOCOL,
               "collection metadata history does not precede reference");
-  ps_collection_conversion_context(b->work, &space, &collection);
   if (rc == LC_OK)
-    rc = ps_collection_conversion_source_get(b->work, id, &binding, e);
-  if (rc == LC_OK)
-    rc = ps_owned_inspect(space, binding.stream, &binding.target, &status, e);
+    rc = source_tail(b, id, &tail, e);
   if (rc == LC_OK)
     rc = b->input.open(b->input.context, id, &input, &pin, e);
   if (rc == LC_OK)
-    rc = lc_pouch_collection_record_read(input, r->payload_record_offset,
-                                         status.tail, r->payload_container,
-                                         &body, e);
+    rc = lc_pouch_collection_record_read(input, r->payload_record_offset, tail,
+                                         r->payload_container, &body, e);
   if (rc == LC_OK)
     rc = lc_pouch_collection_record_check_body(r, &body, e);
   if (pin)
@@ -163,16 +174,13 @@ static int alias(walk_build *b, const lc_pouch_collection_record *r,
   if (rc == LC_OK && r->previous_segment) {
     rc = lc_collection_record_leaf(r->previous_segment, previous_leaf, e);
     if (rc == LC_OK)
-      rc = ps_collection_conversion_source_get(b->work, r->previous_segment,
-                                               &binding, e);
-    if (rc == LC_OK)
-      rc = ps_owned_inspect(space, binding.stream, &binding.target, &status, e);
+      rc = source_tail(b, r->previous_segment, &tail, e);
     if (rc == LC_OK)
       rc =
           b->input.open(b->input.context, r->previous_segment, &input, &pin, e);
     if (rc == LC_OK)
-      rc = lc_pouch_collection_record_read(
-          input, r->previous_offset, status.tail, previous_leaf, &body, e);
+      rc = lc_pouch_collection_record_read(input, r->previous_offset, tail,
+                                           previous_leaf, &body, e);
     if (rc == LC_OK && (body.position != r->position || body.deleted ||
                         body.generation >= r->generation ||
                         strcmp(body.append_id, r->append_id)))
@@ -322,10 +330,12 @@ static void item_decode(const unsigned char *p, ps_collection_walk_item *r) {
 }
 int ps_collection_walk_prepare(ps_collection_conversion *work, const char *id,
                                lc_pouch_crypto *crypto,
-                               lc_collection_read_storage input, lc_error *e) {
+                               lc_collection_read_storage input,
+                               ps_collection_source_part_fn source_part,
+                               const void *source_context, lc_error *e) {
   walk_build *b = NULL;
   walk_vector tokens = {0};
-  ps_collection_resources sources;
+  ps_collection_resources sources = {0};
   ps_collection_resource *source;
   ps_collection_conversion_progress progress;
   lc_collection_disk_head head;
@@ -369,7 +379,9 @@ int ps_collection_walk_prepare(ps_collection_conversion *work, const char *id,
     }
     selected += head.snapshot_extra_parts + 1U;
   }
-  rc = ps_collection_resources_capture(space, collection, &sources, e);
+  rc = source_part
+           ? LC_OK
+           : ps_collection_resources_capture(space, collection, &sources, e);
   if (rc != LC_OK) {
     ps_collection_resources_clear(&sources);
     goto done;
@@ -377,6 +389,8 @@ int ps_collection_walk_prepare(ps_collection_conversion *work, const char *id,
   b->work = work;
   b->id = id;
   b->input = input;
+  b->source_part = source_part;
+  b->source_context = source_context;
   b->crypto = crypto;
   /* Bind and inspect every source before a dependency iterator can address it.
    * Catalog capture order is arbitrary, so scan by canonical coordinates. */
@@ -394,19 +408,18 @@ int ps_collection_walk_prepare(ps_collection_conversion *work, const char *id,
                                                 &source->binding, e);
     ++source_count;
   }
-  if (rc == LC_OK && source_count != selected)
+  if (rc == LC_OK && !source_part && source_count != selected)
     rc = fail(e, LC_ERR_PROTOCOL, "collection selected topology is incomplete");
+  if (source_part)
+    source_count = (size_t)selected;
   for (index = 0U; rc == LC_OK && index < selected; ++index) {
     lc_u64 sid;
-    ps_catalog_info binding;
     if (head.snapshot && index <= head.snapshot_extra_parts)
       sid = (head.snapshot + index) | LC_COLLECTION_SNAPSHOT_BIT;
     else
       sid = head.tail_segment + index -
             (head.snapshot ? head.snapshot_extra_parts + 1U : 0U);
-    rc = ps_collection_conversion_source_get(work, sid, &binding, e);
-    if (rc == LC_OK)
-      rc = ps_owned_inspect(space, binding.stream, &binding.target, &status, e);
+    rc = source_tail(b, sid, &status.tail, e);
     start = sid == head.tail_segment ? head.tail_offset : 0U;
     if (rc == LC_OK && start > status.tail)
       rc = fail(e, LC_ERR_PROTOCOL, "collection selected tail exceeds source");

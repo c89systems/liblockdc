@@ -211,12 +211,13 @@ int ps_backup_collection_workspace_close(const char *path, lc_pouch *pouch,
 }
 
 static int source_part(const void *arg, lc_u64 id, lc_pouch_record_io *out,
-                       lc_error *e) {
+                       lc_u64 *tail, lc_error *e) {
   const ps_backup_collection *source = arg;
   size_t i;
   for (i = 0; i < source->count; ++i)
     if (source->parts[i].id == id) {
       *out = ps_collection_segment_io(source->parts[i].view);
+      *tail = source->parts[i].bytes;
       return LC_OK;
     }
   return failure(e, LC_ERR_PROTOCOL,
@@ -234,6 +235,7 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
   ps_catalog_view *binding = NULL;
   ps_catalog_info info;
   ps_backup_collection *original = NULL;
+  const ps_backup_collection *input;
   char id[LC_XID_STRING_SIZE];
   ps_space *space = ns->root->space;
   size_t length = strlen(name), i;
@@ -245,14 +247,15 @@ int ps_backup_collection_rebuild(lc_pouch *pouch, ps_namespace *ns,
     rc = failure(e, LC_ERR_PROTOCOL, "backup workspace collection is missing");
   if (rc == LC_OK)
     rc = ps_catalog_view_info(binding, &info, e);
-  if (rc == LC_OK)
+  if (rc == LC_OK && !sealed_source)
     rc = capture_collection(space, name, length, &info, 0, &original, e);
-  if (rc == LC_OK && !original)
+  input = sealed_source ? sealed_source : original;
+  if (rc == LC_OK && !input)
     rc = failure(e, LC_ERR_PROTOCOL, "backup workspace collection was dropped");
   if (rc == LC_OK)
-    rc = ps_migration_fund(space, original->bytes, e);
+    rc = ps_migration_fund(space, input->bytes, e);
   if (rc == LC_OK)
-    memcpy(id, original->id, sizeof(id));
+    memcpy(id, input->id, sizeof(id));
   ps_backup_collections_close(original);
   if (rc == LC_OK)
     rc = ps_collection_conversion_open(space, info.stream.owner, target, 1,
