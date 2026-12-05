@@ -29,8 +29,20 @@ fi
 format_dir=$(mktemp -d "${TMPDIR:-/tmp}/lockdc-format.XXXXXX")
 trap 'rm -rf "$format_dir"' EXIT
 
+list_sources() (
+  cd -- "$repo_root" || exit
+  if [ -e .git ]; then
+    git ls-files -z --cached --others --exclude-standard -- '*.c' '*.h'
+  else
+    # Source archives and standalone source directories have no Git index.
+    find . \( \( -name '.*' ! -name . \) -o -path ./build -o -path ./dist \
+      -o -path ./stash -o -path ./logs -o -name 'cmake-build-*' \) -prune \
+      -o -type f \( -name '*.c' -o -name '*.h' \) -print0
+  fi
+)
+
 sources="$format_dir/sources"
-if ! (cd "$repo_root" && rg --files --null -g '*.c' -g '*.h') > "$sources" ||
+if ! list_sources > "$sources" ||
    [ ! -s "$sources" ]; then
   printf 'cannot enumerate C sources: %s\n' "$repo_root" >&2
   exit 2
@@ -39,6 +51,10 @@ fi
 index=0
 status=0
 while IFS= read -r -d '' source; do
+  source=${source#./}
+  if [ ! -f "$repo_root/$source" ] || [ -L "$repo_root/$source" ]; then
+    continue
+  fi
   index=$((index + 1))
   formatted="$format_dir/$index"
   "$formatter" "$repo_root/$source" > "$formatted"
@@ -51,4 +67,8 @@ while IFS= read -r -d '' source; do
     fi
   fi
 done < "$sources"
+if [ "$index" = 0 ]; then
+  printf 'cannot enumerate C sources: %s\n' "$repo_root" >&2
+  exit 2
+fi
 exit "$status"

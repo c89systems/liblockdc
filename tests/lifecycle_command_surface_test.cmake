@@ -244,30 +244,41 @@ foreach(entry __prerelease __release-pipeline)
 endforeach()
 
 set(format_fixture "${LOCKDC_BINARY_DIR}/lifecycle-format-test")
-file(MAKE_DIRECTORY "${format_fixture}")
+file(REMOVE_RECURSE "${format_fixture}")
+file(MAKE_DIRECTORY "${format_fixture}/bin" "${format_fixture}/build")
 file(WRITE "${format_fixture}/source.c" "int unformatted;\n")
+file(WRITE "${format_fixture}/build/generated.c" "int generated;\n")
 file(WRITE "${format_fixture}/formatter" "#!/bin/sh\nprintf 'int formatted;\\n'\n")
 file(CHMOD "${format_fixture}/formatter" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+find_program(format_test_bash NAMES bash REQUIRED)
+foreach(format_tool cmp cp dirname find mktemp rm)
+    find_program(format_tool_path NAMES "${format_tool}" REQUIRED NO_CACHE)
+    file(CREATE_LINK "${format_tool_path}" "${format_fixture}/bin/${format_tool}" SYMBOLIC)
+    unset(format_tool_path)
+endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    "TMPDIR=${format_fixture}" "CLANG_FORMAT=${format_fixture}/formatter"
-    bash "${format_script_path}" --check "${format_fixture}"
+    "PATH=${format_fixture}/bin" "TMPDIR=${format_fixture}" "CLANG_FORMAT=${format_fixture}/formatter"
+    "${format_test_bash}" "${format_script_path}" --check "${format_fixture}"
     RESULT_VARIABLE result ERROR_VARIABLE error)
 file(READ "${format_fixture}/source.c" source_after_check)
 if(NOT result EQUAL 1 OR NOT error MATCHES "formatting differs: source.c"
+   OR error MATCHES "generated.c"
    OR NOT source_after_check STREQUAL "int unformatted;\n")
     message(FATAL_ERROR "Check-only formatting must reject and preserve the source: ${error}")
 endif()
 
-file(MAKE_DIRECTORY "${format_fixture}/bin")
-file(WRITE "${format_fixture}/bin/rg" "#!/bin/sh\nexit 2\n")
-file(CHMOD "${format_fixture}/bin/rg" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+file(REMOVE "${format_fixture}/bin/find")
+file(WRITE "${format_fixture}/bin/find" "#!/bin/sh\nprintf './source.c\\000'\nexit 2\n")
+file(CHMOD "${format_fixture}/bin/find" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env
-    "PATH=${format_fixture}/bin:$ENV{PATH}" "TMPDIR=${format_fixture}"
+    "PATH=${format_fixture}/bin" "TMPDIR=${format_fixture}"
     "CLANG_FORMAT=${format_fixture}/formatter"
-    bash "${format_script_path}" --check "${format_fixture}"
+    "${format_test_bash}" "${format_script_path}" "${format_fixture}"
     RESULT_VARIABLE result ERROR_VARIABLE error)
-if(NOT result EQUAL 2 OR NOT error MATCHES "cannot enumerate C sources")
-    message(FATAL_ERROR "Check-only formatting must reject failed source enumeration: ${error}")
+file(READ "${format_fixture}/source.c" source_after_failure)
+if(NOT result EQUAL 2 OR NOT error MATCHES "cannot enumerate C sources"
+   OR NOT source_after_failure STREQUAL "int unformatted;\n")
+    message(FATAL_ERROR "Formatting must reject partial source enumeration before editing: ${error}")
 endif()
 
 # Exercise the real Make recipe with tiny CTest inventories: passing tests run
