@@ -389,7 +389,7 @@ static void fault_discard(void *p, uint64_t at) {
   f->inner.ops->discard(f->inner.context, at);
 }
 static const lc_pouch_record_io_ops fault_ops = {
-    NULL, fault_append, fault_patch, fault_tail, fault_discard};
+    NULL, fault_append, fault_patch, fault_tail, fault_discard, NULL};
 
 typedef struct run {
   char path[1200];

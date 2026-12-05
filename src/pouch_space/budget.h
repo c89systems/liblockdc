@@ -76,8 +76,8 @@ int ps_budget_plan_piece(ps_budget_plan *, uint64_t logical_bytes,
  * its bounded frame and changed-key checkpoint. Both empty-source coverage
  * publications are included, along with a
  * raw-key retention identity and its bounded claim/finish publications. */
-int ps_budget_plan_maintenance(ps_budget_plan *, uint64_t deletion_bytes,
-                               lc_error *);
+int ps_budget_plan_maintenance(ps_space *, ps_budget_plan *,
+                               uint64_t deletion_bytes, lc_error *);
 int ps_budget_plan_span(ps_budget_plan *, uint64_t bytes, lc_error *);
 /* Preferred geometric reservation may over-allocate its last grant. Account
  * for that payload without inventing extra descriptor entries for the spare. */

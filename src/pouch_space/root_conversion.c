@@ -204,9 +204,7 @@ static int collection_id(root_conversion *c, const conversion_item *item,
                          char *id, lc_error *e) {
   ps_collection_segment *identity = NULL;
   ps_owned_status status;
-  unsigned char bytes[LC_COLLECTION_CATALOG_BYTES];
   char name[LC_COLLECTION_NAME_BYTES];
-  struct iovec part;
   int rc;
   if (!item->info.stream.owner || item->info.stream.key ||
       item->info.stream.kind != PS_STREAM)
@@ -216,16 +214,12 @@ static int collection_id(root_conversion *c, const conversion_item *item,
                                   &item->info.target, NULL, NULL, &identity, e);
   if (rc == LC_OK)
     rc = ps_collection_segment_status(identity, &status, NULL, e);
-  if (rc == LC_OK && (!status.sealed || status.tail != sizeof(bytes)))
+  if (rc == LC_OK && !status.sealed)
     rc = failure(e, LC_ERR_PROTOCOL,
                  "conversion collection identity is incomplete");
-  part.iov_base = bytes;
-  part.iov_len = sizeof(bytes);
   if (rc == LC_OK)
-    rc = lc_pouch_record_io_read(ps_collection_segment_io(identity), 0U, &part,
-                                 1, e);
-  if (rc == LC_OK)
-    rc = lc_collection_catalog_decode(bytes, id, name, e);
+    rc = ps_collection_identity_read(identity, item->info.stream.owner, id,
+                                     name, e);
   if (rc == LC_OK && strcmp(name, item->name))
     rc = failure(e, LC_ERR_PROTOCOL, "conversion collection name has changed");
   ps_collection_segment_close(identity);
@@ -434,16 +428,10 @@ static int require_history_released(root_conversion *c, lc_error *e) {
   int rc = items_load(c, 0, PS_CATALOG_NAMESPACE, &items, e);
   for (i = 0; rc == LC_OK && i < items.count; ++i) {
     ps_namespace *ns = NULL;
-    int registered = 0;
     rc = ps_root_namespace_acquire(c->root, items.items[i].name, 0, &ns, e);
     if (rc == LC_OK)
-      rc = ps_history_markers_present(ns, &registered, e);
+      rc = ps_history_check_codec_change(ns, e);
     ps_namespace_release(ns);
-    if (rc == LC_OK && registered)
-      rc = lc_error_set(
-          e, LC_ERR_PENDING, 0,
-          "codec conversion requires unregistering namespace history consumers",
-          items.items[i].name, "pouch_history_pinned", "pouch");
   }
   items_clear(&items);
   return rc;

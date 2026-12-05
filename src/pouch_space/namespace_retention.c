@@ -1,4 +1,5 @@
 #include "lc_api_internal.h"
+#include "metadata_value.h"
 #include "namespace_internal.h"
 #include "space_internal.h"
 #include <string.h>
@@ -150,6 +151,7 @@ int ps_namespace_retention_hint_ensure(ps_namespace *ns, lc_error *e) {
 typedef struct retention_snapshot {
   unsigned char header[WORK_HEADER];
   ps_ref identity;
+  ps_metadata_value_reader value;
   uint64_t fencing, version;
   int phase;
 } retention_snapshot;
@@ -159,34 +161,38 @@ typedef struct retention_snapshot {
 static unsigned int future_progress(int phase, uint64_t fencing) {
   return phase == LC_POUCH_RETENTION_ACTIVE ? (fencing ? 1U : 2U) : 0U;
 }
-static int read_exact(ps_reader *reader, void *bytes, size_t count,
-                      lc_error *e) {
-  size_t got = 0;
-  int rc = ps_read(reader, bytes, count, &got, e);
-  return rc != LC_OK ? rc
-         : got == count
-             ? LC_OK
-             : failure(e, LC_ERR_PROTOCOL, "incomplete retention control");
-}
-static int progress_plan(ps_budget_plan *plan, unsigned int writes,
-                         lc_error *e) {
+static int plan_progress(ps_space *space, ps_budget_plan *plan,
+                         unsigned int writes, lc_error *e) {
   int rc = LC_OK;
-  memset(plan, 0, sizeof(*plan));
-  plan->maintenance = 1;
   while (rc == LC_OK && writes--)
-    rc = ps_budget_plan_value(plan, WORK_PROGRESS, e);
+    rc = ps_metadata_value_plan(space, plan, WORK_PROGRESS, e);
   return rc;
 }
-static int snapshot(ps_namespace *, ps_reader **, retention_snapshot *,
-                    lc_error *);
+static int read_progress(ps_namespace *ns, ps_reader *reader,
+                         unsigned char bytes[WORK_PROGRESS], lc_error *e) {
+  ps_metadata_value_reader value;
+  int rc = ps_metadata_value_reader_init(
+      &value, ns->root->space, control(ns, WORK_PROGRESS_SLOT), reader, e);
+  if (rc == LC_OK && value.bytes != WORK_PROGRESS)
+    rc = failure(e, LC_ERR_PROTOCOL, "invalid retention progress size");
+  if (rc == LC_OK)
+    rc = ps_metadata_value_read_at(&value, 0, bytes, WORK_PROGRESS, e);
+  ps_metadata_value_reader_cleanup(&value);
+  return rc;
+}
+static int snapshot(ps_namespace *, retention_snapshot *, lc_error *);
+static void snapshot_close(retention_snapshot *captured) {
+  ps_metadata_value_reader_cleanup(&captured->value);
+  ps_reader_close(captured->value.reader);
+  memset(&captured->value, 0, sizeof(captured->value));
+}
 int ps_ns_retention_recovery_needed(ps_space *s, uint64_t owner) {
   ps_key key = {0, WORK_IDENTITY_SLOT, PS_CONTROL};
   key.owner = owner;
   return ps_internal_lookup(s, key) != NULL;
 }
 int ps_ns_retention_restore(struct ps_namespace_data *d, lc_error *e) {
-  ps_reader *reader = NULL;
-  ps_budget_plan plan;
+  ps_budget_plan plan = {0};
   ps_ref identity;
   uint64_t bytes;
   retention_snapshot captured;
@@ -196,10 +202,10 @@ int ps_ns_retention_restore(struct ps_namespace_data *d, lc_error *e) {
   if (rc != LC_OK || !present)
     return rc;
   /* Only live work retains a completion claim. Finished work may already have
-   * released its workspace to producers. Read its bounded header/progress,
-   * never materialize its key or any application body during root admission. */
-  rc = snapshot(d->ns, &reader, &captured, e);
-  ps_reader_close(reader);
+   * released its workspace to producers. Authenticate its bounded identity
+   * and progress without reading any application body. */
+  rc = snapshot(d->ns, &captured, e);
+  snapshot_close(&captured);
   if (rc == LC_ERR_PROTOCOL) {
     /* Malformed work is consumed as a namespace-local protocol error, without
      * hiding its discovery marker or starving unrelated namespaces at open. */
@@ -207,15 +213,16 @@ int ps_ns_retention_restore(struct ps_namespace_data *d, lc_error *e) {
     return LC_OK;
   }
   if (rc == LC_OK && captured.phase == LC_POUCH_RETENTION_ACTIVE) {
-    rc = progress_plan(&plan, future_progress(captured.phase, captured.fencing),
-                       e);
+    plan.maintenance = 1;
+    rc = plan_progress(d->ns->root->space, &plan,
+                       future_progress(captured.phase, captured.fencing), e);
     if (rc == LC_OK)
       rc = ps_budget_open(d->ns->root->space, &plan, &d->retention_budget, e);
   }
   return rc;
 }
-static int snapshot(ps_namespace *ns, ps_reader **out,
-                    retention_snapshot *captured, lc_error *e) {
+static int snapshot(ps_namespace *ns, retention_snapshot *captured,
+                    lc_error *e) {
   unsigned char *header = captured->header;
   ps_ref *identity = &captured->identity;
   ps_reader *reader = NULL, *progress = NULL;
@@ -228,15 +235,15 @@ static int snapshot(ps_namespace *ns, ps_reader **out,
   size_t i;
   int rc = ps_values_capture(ns->root->space, ns->identity.owner, PS_CONTROL,
                              PS_CONTROL, &values, e);
-  *out = NULL;
   memset(captured, 0, sizeof(*captured));
   /* Identity and progress must name the same selected prefix. Payload reads
    * happen after capture without publication authority or a namespace mutex. */
   for (i = 0; rc == LC_OK && i < ps_values_count(values); ++i) {
     rc = ps_values_info(values, i, &key, &ref, &length, e);
-    if (rc == LC_OK && (key.key == 3 || key.key == WORK_PROGRESS_SLOT))
-      rc =
-          ps_values_read_open(values, i, key.key == 3 ? &reader : &progress, e);
+    if (rc == LC_OK &&
+        (key.key == WORK_IDENTITY_SLOT || key.key == WORK_PROGRESS_SLOT))
+      rc = ps_values_read_open(
+          values, i, key.key == WORK_IDENTITY_SLOT ? &reader : &progress, e);
   }
   ps_values_close(values);
   if (rc == LC_OK && !reader) {
@@ -244,14 +251,20 @@ static int snapshot(ps_namespace *ns, ps_reader **out,
     return LC_OK;
   }
   if (rc == LC_OK)
-    rc = read_exact(reader, header, WORK_HEADER, e);
+    rc = ps_metadata_value_reader_init(&captured->value, ns->root->space,
+                                       control(ns, WORK_IDENTITY_SLOT), reader,
+                                       e);
+  if (rc == LC_OK && captured->value.bytes < WORK_HEADER)
+    rc = failure(e, LC_ERR_PROTOCOL, "incomplete retention control");
+  if (rc == LC_OK)
+    rc = ps_metadata_value_read_at(&captured->value, 0, header, WORK_HEADER, e);
   if (rc == LC_OK) {
     memcpy(xid, header + 40, LC_XID_STRING_LENGTH);
     xid[LC_XID_STRING_LENGTH] = 0;
     if (memcmp(header, "LCPSRTWK", 8) ||
         get64(header + 8) != ns->identity.owner || !get64(header + 32) ||
         get64(header + 32) > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
-        ps_read_size(reader) != WORK_HEADER + get64(header + 32) ||
+        captured->value.bytes != WORK_HEADER + get64(header + 32) ||
         !lc_xid_is_valid(xid) ||
         (header[60] != LC_POUCH_RETENTION_ACTIVE &&
          header[60] != LC_POUCH_RETENTION_FINISHED) ||
@@ -267,9 +280,7 @@ static int snapshot(ps_namespace *ns, ps_reader **out,
     captured->version = get64(header + 24);
     ps_read_reference(reader, identity);
     if (progress) {
-      rc = ps_read_size(progress) == WORK_PROGRESS
-               ? read_exact(progress, bytes, sizeof(bytes), e)
-               : failure(e, LC_ERR_PROTOCOL, "invalid retention progress size");
+      rc = read_progress(ns, progress, bytes, e);
       if (rc == LC_OK && (memcmp(bytes, "LCPSRTPR", 8) ||
                           get64(bytes + 8) != ns->identity.owner ||
                           (get64(bytes + 40) != LC_POUCH_RETENTION_ACTIVE &&
@@ -290,16 +301,17 @@ static int snapshot(ps_namespace *ns, ps_reader **out,
     }
   }
   ps_reader_close(progress);
-  if (rc == LC_OK)
-    *out = reader;
-  else
-    ps_reader_close(reader);
+  if (rc != LC_OK) {
+    if (captured->value.reader)
+      snapshot_close(captured);
+    else
+      ps_reader_close(reader);
+  }
   return rc;
 }
 int ps_namespace_retention_work_load(ps_namespace *ns, const lc_allocator *a,
                                      lc_pouch_retention_work *out,
                                      lc_error *e) {
-  ps_reader *reader = NULL;
   retention_snapshot captured;
   const unsigned char *header = captured.header;
   size_t length;
@@ -310,15 +322,16 @@ int ps_namespace_retention_work_load(ps_namespace *ns, const lc_allocator *a,
   rc = retention_read(ns, &present, e);
   if (rc != LC_OK || !present)
     return rc;
-  rc = snapshot(ns, &reader, &captured, e);
-  if (rc == LC_OK && reader) {
+  rc = snapshot(ns, &captured, e);
+  if (rc == LC_OK && captured.value.reader) {
     length = (size_t)get64(header + 32);
     out->txn_id = lc_alloc_with_allocator(a, LC_XID_STRING_SIZE);
     out->key = lc_alloc_with_allocator(a, length + 1);
     if (!out->txn_id || !out->key)
       rc = failure(e, LC_ERR_NOMEM, "cannot allocate retention work");
     if (rc == LC_OK)
-      rc = read_exact(reader, out->key, length, e);
+      rc = ps_metadata_value_read_at(&captured.value, WORK_HEADER, out->key,
+                                     length, e);
     if (rc == LC_OK && (memchr(out->key, 0, length) ||
                         get64(header + 64) !=
                             (uint64_t)crc32(0L, (const unsigned char *)out->key,
@@ -332,7 +345,7 @@ int ps_namespace_retention_work_load(ps_namespace *ns, const lc_allocator *a,
       out->state_version = captured.version;
     }
   }
-  ps_reader_close(reader);
+  snapshot_close(&captured);
   if (rc == LC_OK) {
     out->present = 1;
     out->phase = captured.phase;
@@ -343,19 +356,21 @@ int ps_namespace_retention_work_load(ps_namespace *ns, const lc_allocator *a,
   }
   return rc;
 }
-static int same_work(ps_reader *reader, const unsigned char *header,
+static int same_work(retention_snapshot *captured,
                      const lc_pouch_retention_work *work, size_t length,
                      int *same, lc_error *e) {
+  const unsigned char *header = captured->header;
   unsigned char bytes[4096];
   size_t offset = 0, take;
   int rc = LC_OK;
-  *same = reader && get64(header + 32) == length &&
+  *same = captured->value.reader && get64(header + 32) == length &&
           !memcmp(header + 40, work->txn_id, LC_XID_STRING_LENGTH);
   while (rc == LC_OK && *same && offset < length) {
     take = length - offset;
     if (take > sizeof(bytes))
       take = sizeof(bytes);
-    rc = read_exact(reader, bytes, take, e);
+    rc = ps_metadata_value_read_at(&captured->value, WORK_HEADER + offset,
+                                   bytes, take, e);
     if (rc == LC_OK && memcmp(bytes, work->key + offset, take))
       *same = 0;
     offset += take;
@@ -375,15 +390,20 @@ static int clear_work(struct ps_namespace_data *d, lc_error *e) {
 }
 static int publish_progress(struct ps_namespace_data *d, const ps_ref *identity,
                             const lc_pouch_retention_work *work, lc_error *e) {
+  ps_space *space = d->ns->root->space;
+  ps_key key = control(d->ns, WORK_PROGRESS_SLOT);
   ps_writer *writer = NULL;
-  ps_budget_plan plan;
+  ps_budget_plan plan = {0};
   unsigned char bytes[WORK_PROGRESS] = {0};
+  struct iovec part;
   unsigned int future = future_progress(work->phase, work->fencing_token);
-  int rc = progress_plan(&plan, future + 1, e);
+  int rc;
+  plan.maintenance = 1;
+  rc = plan_progress(space, &plan, future + 1, e);
   if (rc == LC_OK)
-    rc = d->retention_budget ? ps_budget_resize(d->retention_budget, &plan, e)
-                             : ps_budget_open(d->ns->root->space, &plan,
-                                              &d->retention_budget, e);
+    rc = d->retention_budget
+             ? ps_budget_resize(d->retention_budget, &plan, e)
+             : ps_budget_open(space, &plan, &d->retention_budget, e);
   if (rc == LC_OK) {
     memcpy(bytes, "LCPSRTPR", 8);
     put64(bytes + 8, d->ns->identity.owner);
@@ -393,16 +413,20 @@ static int publish_progress(struct ps_namespace_data *d, const ps_ref *identity,
     put64(bytes + 48, work->fencing_token);
     put64(bytes + 56, work->state_version);
     put64(bytes + 72, (uint64_t)crc32(0L, bytes, 72));
-    rc = ps_begin(d->ns->root->space, d->retention_budget,
-                  control(d->ns, WORK_PROGRESS_SLOT), &writer, e);
+    rc = ps_begin(space, d->retention_budget, key, &writer, e);
   }
-  if (rc == LC_OK)
-    rc = ps_write(writer, bytes, sizeof(bytes), e);
+  if (rc == LC_OK) {
+    part.iov_base = bytes;
+    part.iov_len = sizeof(bytes);
+    rc = ps_metadata_value_write(space, key, writer, &part, 1, e);
+  }
   if (rc == LC_OK)
     rc = ps_publish(writer, NULL, e);
   ps_writer_close(writer);
   if (rc == LC_OK && future) {
-    rc = progress_plan(&plan, future, e);
+    memset(&plan, 0, sizeof(plan));
+    plan.maintenance = 1;
+    rc = plan_progress(space, &plan, future, e);
     if (rc == LC_OK)
       rc = ps_budget_resize(d->retention_budget, &plan, e);
   }
@@ -415,7 +439,8 @@ int ps_namespace_retention_work_store(ps_namespace *ns,
   ps_budget_plan plan = {0};
   ps_budget *budget = NULL;
   ps_writer *writer = NULL;
-  ps_reader *reader = NULL;
+  struct iovec parts[2];
+  uint64_t stored;
   retention_snapshot captured;
   unsigned char *header = captured.header;
   size_t length = 0;
@@ -443,10 +468,10 @@ int ps_namespace_retention_work_store(ps_namespace *ns,
   if (rc == LC_OK && work->phase == LC_POUCH_RETENTION_IDLE)
     rc = clear_work(d, e);
   else if (rc == LC_OK) {
-    rc = snapshot(ns, &reader, &captured, e);
+    rc = snapshot(ns, &captured, e);
     if (rc == LC_OK)
-      rc = same_work(reader, header, work, length, &same, e);
-    ps_reader_close(reader);
+      rc = same_work(&captured, work, length, &same, e);
+    snapshot_close(&captured);
     if (rc == LC_OK && same &&
         !(captured.phase == LC_POUCH_RETENTION_FINISHED &&
           work->phase == LC_POUCH_RETENTION_ACTIVE)) {
@@ -456,13 +481,13 @@ int ps_namespace_retention_work_store(ps_namespace *ns,
         rc = publish_progress(d, &captured.identity, work, e);
     } else if (rc == LC_OK) {
       plan.maintenance = 1;
-      rc = ps_budget_plan_value(&plan, WORK_HEADER + length, e);
+      rc = ps_metadata_value_bound(ns->root->space, WORK_HEADER + length,
+                                   &stored, e);
+      if (rc == LC_OK)
+        rc = ps_budget_plan_value(&plan, stored, e);
       future = future_progress(work->phase, work->fencing_token);
-      if (rc == LC_OK && future) {
-        unsigned int writes = future;
-        while (rc == LC_OK && writes--)
-          rc = ps_budget_plan_value(&plan, WORK_PROGRESS, e);
-      }
+      if (rc == LC_OK)
+        rc = plan_progress(ns->root->space, &plan, future, e);
       if (rc == LC_OK) {
         rc = ps_budget_open(ns->root->space, &plan, &budget, e);
         if (rc == LC_ERR_INVALID) {
@@ -484,12 +509,18 @@ int ps_namespace_retention_work_store(ps_namespace *ns,
         put64(header + 64, (uint64_t)crc32(0L, (const unsigned char *)work->key,
                                            (uInt)length));
         put64(header + 72, (uint64_t)crc32(0L, header, 72));
-        rc = ps_begin(ns->root->space, budget, control(ns, 3), &writer, e);
+        rc = ps_begin(ns->root->space, budget, control(ns, WORK_IDENTITY_SLOT),
+                      &writer, e);
       }
-      if (rc == LC_OK)
-        rc = ps_write(writer, header, WORK_HEADER, e);
-      if (rc == LC_OK)
-        rc = ps_write(writer, work->key, length, e);
+      if (rc == LC_OK) {
+        parts[0].iov_base = header;
+        parts[0].iov_len = WORK_HEADER;
+        parts[1].iov_base = work->key;
+        parts[1].iov_len = length;
+        rc = ps_metadata_value_write(ns->root->space,
+                                     control(ns, WORK_IDENTITY_SLOT), writer,
+                                     parts, 2, e);
+      }
       if (rc == LC_OK)
         rc = ps_publish(writer, NULL, e);
       ps_writer_close(writer);
@@ -498,7 +529,9 @@ int ps_namespace_retention_work_store(ps_namespace *ns,
         d->retention_budget = budget;
         budget = NULL;
         if (work->phase == LC_POUCH_RETENTION_ACTIVE) {
-          rc = progress_plan(&plan, future, e);
+          memset(&plan, 0, sizeof(plan));
+          plan.maintenance = 1;
+          rc = plan_progress(ns->root->space, &plan, future, e);
           if (rc == LC_OK)
             rc = ps_budget_resize(d->retention_budget, &plan, e);
         }

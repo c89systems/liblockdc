@@ -2,6 +2,9 @@
 #include "collection_conversion_internal.h"
 #include "control.h"
 #include "lc_api_internal.h"
+#include "metadata_value.h"
+#include "record_io.h"
+#include "wire.h"
 #include <string.h>
 
 #define INTENT_BYTES (144U + LC_COLLECTION_HEAD_BYTES)
@@ -70,21 +73,26 @@ static ps_key key(uint64_t owner, lc_u64 id, unsigned int kind) {
 static int load_value(ps_collection_conversion *w, lc_u64 id, void *bytes,
                       size_t length, int optional, int *present, lc_error *e) {
   ps_reader *reader = NULL;
+  ps_metadata_value_reader value = {0};
+  ps_key slot = key(w->owner, id, PS_CONTROL);
   ps_ref ref;
   uint64_t size;
   int found, rc;
-  rc = ps_value_info(w->space, key(w->owner, id, PS_CONTROL), &ref, &size,
-                     &found, e);
+  rc = ps_value_info(w->space, slot, &ref, &size, &found, e);
   if (rc == LC_OK && !found && !optional)
     rc = failure(e, LC_ERR_PROTOCOL, "collection conversion page is missing");
+  if (rc == LC_OK && found)
+    rc = ps_metadata_value_size(w->space, size, &size, e);
   if (rc == LC_OK && found && size != length)
     rc = failure(e, LC_ERR_PROTOCOL,
                  "collection conversion value has wrong size");
   if (rc == LC_OK && found)
-    rc =
-        ps_read_open(w->space, key(w->owner, id, PS_CONTROL), &ref, &reader, e);
+    rc = ps_read_open(w->space, slot, &ref, &reader, e);
   if (rc == LC_OK && found)
-    rc = ps_read_at(reader, 0U, bytes, length, e);
+    rc = ps_metadata_value_reader_init(&value, w->space, slot, reader, e);
+  if (rc == LC_OK && found)
+    rc = ps_metadata_value_read_at(&value, 0U, bytes, length, e);
+  ps_metadata_value_reader_cleanup(&value);
   ps_reader_close(reader);
   if (rc == LC_OK && present)
     *present = found;
@@ -93,13 +101,33 @@ static int load_value(ps_collection_conversion *w, lc_u64 id, void *bytes,
 static int store_value(ps_collection_conversion *w, lc_u64 id,
                        const void *bytes, size_t length, lc_error *e) {
   ps_writer *writer = NULL;
-  int rc = ps_begin(w->space, NULL, key(w->owner, id, PS_CONTROL), &writer, e);
+  ps_key slot = key(w->owner, id, PS_CONTROL);
+  struct iovec part;
+  int rc = ps_begin(w->space, NULL, slot, &writer, e);
+  part.iov_base = (void *)bytes;
+  part.iov_len = length;
   if (rc == LC_OK)
-    rc = ps_write(writer, bytes, length, e);
+    rc = ps_metadata_value_write(w->space, slot, writer, &part, 1, e);
   if (rc == LC_OK)
     rc = ps_publish(writer, NULL, e);
   ps_writer_close(writer);
   return rc;
+}
+
+static int protect_intent(ps_space *space, uint64_t owner, unsigned char *bytes,
+                          int write, lc_error *e) {
+  lc_pouch_record_protection protection = {0};
+  unsigned char binding[16] = "LCPSCCIN";
+  struct iovec part;
+  ps_record_protection(space, &protection);
+  if (!protection.transform)
+    return LC_OK;
+  ps_wire_put64(binding + 8, owner);
+  part.iov_base = bytes;
+  part.iov_len = INTENT_BYTES;
+  return protection.transform(protection.context, write, binding,
+                              sizeof(binding), &part, 1, bytes + INTENT_BYTES,
+                              e);
 }
 static int binding_get(ps_space *s, uint64_t owner, const void *name,
                        size_t length, ps_catalog_info *out, int *found,
@@ -313,8 +341,7 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
                                   ps_collection_conversion **out, lc_error *e) {
   ps_collection_conversion *w;
   ps_owned_status status;
-  ps_reader *reader = NULL;
-  unsigned char *p;
+  unsigned char p[INTENT_BYTES + LC_POUCH_METADATA_ENVELOPE_BYTES] = {0};
   char *key_id = NULL;
   struct iovec part;
   unsigned int flags;
@@ -330,7 +357,8 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
                    "cannot allocate collection conversion workspace");
   w->space = s;
   w->collection = collection;
-  p = w->scratch;
+  part.iov_base = p;
+  part.iov_len = ps_space_metadata_sealed(s) ? sizeof(p) : INTENT_BYTES;
   flags = (lc_pouch_crypto_enabled(target) ? 1U : 0U) |
           (lc_pouch_crypto_compression_enabled(target) ? 2U : 0U);
   rc = flags & 1U ? lc_pouch_crypto_key_id(target, &key_id, e) : LC_OK;
@@ -359,14 +387,14 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
     }
     if (rc == LC_OK)
       rc = ps_collection_segment_status(w->anchor, &status, NULL, e);
-    if (rc == LC_OK && (!status.sealed || status.tail != INTENT_BYTES))
+    if (rc == LC_OK && (!status.sealed || status.tail != part.iov_len))
       rc = failure(e, LC_ERR_PROTOCOL,
                    "collection conversion intent is incomplete");
-    part.iov_base = p;
-    part.iov_len = INTENT_BYTES;
     if (rc == LC_OK)
       rc = lc_pouch_record_io_read(ps_collection_segment_io(w->anchor), 0U,
                                    &part, 1, e);
+    if (rc == LC_OK)
+      rc = protect_intent(s, w->owner, p, 0, e);
     if (rc == LC_OK && (memcmp(p, "LCPSCCIN", 8U) ||
                         get(p + 8U) != collection || get(p + 16U) != w->owner ||
                         get(p + 24U) > 3U || !memchr(p + 56U, 0, 80U)))
@@ -382,16 +410,10 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
       rc = lc_collection_head_decode(p + 144U, &w->source, e);
     }
   } else if (rc == LC_OK) {
-    rc = ps_read_open(s, key(collection, 1U, PS_CONTROL), NULL, &reader, e);
-    if (rc == LC_OK && ps_read_size(reader) != LC_COLLECTION_HEAD_BYTES)
-      rc = failure(e, LC_ERR_PROTOCOL,
-                   "collection conversion source head is invalid");
-    if (rc == LC_OK) {
-      ps_read_reference(reader, &w->source_ref);
-      rc = ps_read_at(reader, 0U, p + 144U, LC_COLLECTION_HEAD_BYTES, e);
-    }
+    rc =
+        ps_collection_head_select(s, collection, &w->source_ref, &w->source, e);
     if (rc == LC_OK)
-      rc = lc_collection_head_decode(p + 144U, &w->source, e);
+      rc = lc_collection_head_encode(&w->source, p + 144U, e);
     if (rc == LC_OK)
       rc = ps_catalog_allocate_id(s, &w->owner, e);
     if (rc == LC_OK && w->owner == collection)
@@ -409,11 +431,11 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
       put(p + 48U, w->source_ref.incarnation);
       if (key_id)
         memcpy(p + 56U, key_id, strlen(key_id));
-      part.iov_base = p;
-      part.iov_len = INTENT_BYTES;
+      rc = protect_intent(s, w->owner, p, 1, e);
+    }
+    if (rc == LC_OK)
       rc = lc_pouch_record_io_append(ps_collection_segment_io(w->anchor), &part,
                                      1, e);
-    }
     if (rc == LC_OK)
       rc = ps_collection_segment_seal(w->anchor, e);
     if (rc == LC_OK)
@@ -423,7 +445,6 @@ int ps_collection_conversion_open(ps_space *s, uint64_t collection,
                           NULL, key(w->owner, 0U, PS_STREAM), &status.ref,
                           &w->binding, e);
   }
-  ps_reader_close(reader);
   lc_free_with_allocator(NULL, key_id);
   if (rc == LC_OK)
     rc = progress_load(w, e);

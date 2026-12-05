@@ -1,3 +1,4 @@
+#include "checkpoint_record.h"
 #include "frame.h"
 #include "lc_api_internal.h"
 #include "lc_intcompat.h"
@@ -29,6 +30,7 @@ struct ps_namespace_window {
   ps_namespace *ns;
   ps_stream_window *reader;
   ps_reader *value;
+  ps_metadata_value_reader metadata;
   uint64_t start, end;
   unsigned int references;
 };
@@ -47,8 +49,9 @@ struct ps_namespace_view {
   lc_pouch_storage_namespace_info projection;
   const lc_pouch_storage_state_refresh *refresh;
   size_t matched_slots;
+  lc_pouch_generation acknowledged;
   enum ps_checkpoint_capture_mode capture;
-  int suffix, registered, incremental;
+  int suffix, registered, incremental, history;
 };
 typedef struct namespace_observation {
   lc_pouch_storage_namespace_info projection;
@@ -69,6 +72,7 @@ static int failure(lc_error *e, int rc, const char *message) {
                       "pouch");
 }
 static int checkpoint_ready(struct ps_namespace_data *, lc_error *);
+static int history_unavailable(const ps_namespace_view *, lc_error *);
 static int lock_current(struct ps_namespace_data *, int *, lc_error *);
 static void unlock_current(struct ps_namespace_data *, int);
 static ps_key head_key(uint64_t owner) {
@@ -1362,14 +1366,15 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
   ps_namespace_append *append;
   segment *s = NULL;
   uint64_t selected;
-  uint64_t span;
+  uint64_t span, inner = minimum;
   ps_budget_plan checkpoint = {0};
   int rc, exact = 0, pressured, early = 0;
   int nosync;
+  int importing = mode == PS_APPEND_IMPORT_PREFIX;
   int metadata = mode == PS_APPEND_METADATA;
   int complete =
       mode == PS_APPEND_COMPLETE || mode == PS_APPEND_MAINTENANCE || metadata;
-  int framed = complete || mode == PS_APPEND_FRAMED_PREFIX;
+  int framed = complete || mode == PS_APPEND_FRAMED_PREFIX || importing;
   int maintenance =
       mode == PS_APPEND_MAINTENANCE || mode == PS_APPEND_MAINTENANCE_PREFIX;
   if (out)
@@ -1378,17 +1383,22 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     return failure(e, LC_ERR_INVALID, "namespace append requires output");
   if (mode < PS_APPEND_PREFIX || mode > PS_APPEND_METADATA ||
       (mode != PS_APPEND_PREFIX && !minimum) ||
-      (batch &&
-       (mode == PS_APPEND_PREFIX || mode == PS_APPEND_FRAMED_PREFIX)) ||
+      (batch && !complete && mode != PS_APPEND_MAINTENANCE_PREFIX) ||
       ((mode == PS_APPEND_MAINTENANCE_PREFIX || metadata) && !batch))
     return failure(
         e, LC_ERR_INVALID,
         "namespace complete append requires a positive span and valid mode");
-  if (minimum > (uint64_t)LC_I64_MAX ||
-      (framed && minimum > (uint64_t)LC_I64_MAX - PS_FRAME_BYTES))
+  if (ns->root->space->sealed_metadata) {
+    uint64_t records = batch ? batch->count : 1;
+    if (records > (LC_U64_MAX - inner) / LC_POUCH_METADATA_ENVELOPE_BYTES)
+      return failure(e, LC_ERR_INVALID, "namespace metadata exceeds span");
+    inner += records * LC_POUCH_METADATA_ENVELOPE_BYTES;
+  }
+  if (inner > (uint64_t)LC_I64_MAX ||
+      (framed && inner > (uint64_t)LC_I64_MAX - PS_FRAME_BYTES))
     return failure(e, LC_ERR_INVALID,
                    "namespace append minimum exceeds local offset limit");
-  span = framed ? minimum + PS_FRAME_BYTES : minimum;
+  span = framed ? inner + PS_FRAME_BYTES : inner;
   rc = data_get(ns, &d, 0, e);
   if (rc != LC_OK)
     return rc;
@@ -1410,7 +1420,8 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     rc = failure(
         e, LC_ERR_PENDING,
         "canonical metadata needs ordinary space in the active segment");
-  if (rc == LC_OK && pressured)
+  /* Archive history can precede the markers that will pin these sources. */
+  if (rc == LC_OK && pressured && !importing)
     rc = ps_ns_reclaim_before_append(d, e);
   nosync = ps_internal_exclusive_nosync(ns->root->space);
   /* NoSync can retain funded changes until the existing byte limits.
@@ -1469,7 +1480,7 @@ int ps_namespace_append_begin(ps_namespace *ns, uint64_t target,
     if (rc == LC_OK && (complete || mode == PS_APPEND_MAINTENANCE_PREFIX))
       append->writer.limit = append->writer.start + span;
     if (rc == LC_OK && framed)
-      rc = ps_record_frame_begin(&append->writer, complete ? minimum : 0, e);
+      rc = ps_record_frame_begin(&append->writer, complete ? inner : 0, e);
     if (rc == LC_OK)
       rc = ps_checkpoint_delta_bind(append->delta, &append->writer, s->id,
                                     s->leaf, e);
@@ -1626,8 +1637,10 @@ int ps_namespace_read_open(ps_namespace *ns, unsigned int kind, uint64_t id,
   if (!observed.ready) {
     if (kind == PS_CATALOG_SNAPSHOT) {
       rc = ps_key_checkpoint_read(d->checkpoint, id, &window->value, e);
-      if (rc == LC_OK && (offset > ps_read_size(window->value) ||
-                          bytes > ps_read_size(window->value) - offset))
+      if (rc == LC_OK)
+        rc = ps_checkpoint_record_reader(&window->metadata, window->value, e);
+      if (rc == LC_OK && (offset > window->metadata.bytes ||
+                          bytes > window->metadata.bytes - offset))
         rc = failure(e, LC_ERR_INVALID,
                      "checkpoint read exceeds metadata value");
     } else {
@@ -1668,13 +1681,21 @@ static int window_read(void *context, uint64_t offset,
                      "namespace read exceeds captured window");
     end += parts[i].iov_len;
   }
-  io = window->value ? ps_record_value_input(window->value)
+  io = window->value ? ps_metadata_value_input(&window->metadata)
                      : ps_record_window_input(window->reader);
   return lc_pouch_record_io_read(io, offset, parts, count, e);
 }
+static void namespace_window_protection(void *context,
+                                        lc_pouch_record_protection *out) {
+  ps_namespace_window *window = context;
+  /* A checkpoint value authenticates its own envelope before exposing its
+   * decoded record. Only a canonical stream has per-record envelopes here. */
+  if (window && !window->value)
+    ps_record_window_protection(window->reader, out);
+}
 lc_pouch_record_io ps_namespace_read_input(ps_namespace_window *window) {
-  static const lc_pouch_record_io_ops ops = {window_read, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      window_read, NULL, NULL, NULL, NULL, namespace_window_protection};
   lc_pouch_record_io io;
   io.ops = &ops;
   io.context = window;
@@ -1687,31 +1708,34 @@ void ps_namespace_read_close(ps_namespace_window *window) {
   if (!window || __atomic_sub_fetch(&window->references, 1, __ATOMIC_ACQ_REL))
     return;
   ps_stream_window_close(window->reader);
+  ps_metadata_value_reader_cleanup(&window->metadata);
   ps_reader_close(window->value);
   ps_namespace_release(window->ns);
   lc_free_with_allocator(NULL, window);
 }
-static int history_segment(const ps_ns_resource *segment, uint64_t active) {
-  /* Repacked spans contain retained bodies, but earlier compaction removed
-   * their replay prefix before the current history registration. */
+static int history_segment(const ps_ns_resource *segment, uint64_t active,
+                           const ps_checkpoint_info *start) {
   return segment->kind == PS_CATALOG_SEGMENT && segment->id <= active &&
-         !segment->unselected && !segment->sparse;
+         !segment->unselected && (!start || segment->id >= start->segment);
 }
 
 static int view_open(ps_namespace *ns,
                      const lc_pouch_storage_namespace_info *expected,
                      uint64_t resume_segment, uint64_t start,
                      enum ps_checkpoint_capture_mode capture,
-                     const lc_pouch_storage_state_refresh *refresh, int history,
+                     const lc_pouch_storage_state_refresh *refresh,
+                     const lc_pouch_generation *acknowledged,
                      ps_namespace_view **out, lc_error *e) {
   struct ps_namespace_data *d;
   ps_namespace_view *view;
   namespace_observation observed = {0};
+  const ps_checkpoint_info *history_start = NULL;
   ps_coordination *coordination;
   ps_stream_info info;
+  ps_history_cut history_cut;
   size_t i, part = 0;
   uint64_t first, count;
-  int rc, entered;
+  int rc, entered, cut_loaded = 0, history = acknowledged != NULL;
   if (out)
     *out = NULL;
   if (!out)
@@ -1726,6 +1750,7 @@ static int view_open(ps_namespace *ns,
   view->capture = capture;
   view->refresh = refresh;
   view->suffix = expected != NULL || history;
+  view->history = history;
   ps_namespace_retain(ns);
   observed.view = view;
   observed.expected = expected;
@@ -1749,17 +1774,22 @@ static int view_open(ps_namespace *ns,
   if (rc == LC_OK) {
     if (expected || history)
       ps_key_checkpoint_info(d->checkpoint, &view->coverage);
-    else
+    if (!expected && (!history || view->coverage.state_index > *acknowledged))
       rc = ps_key_checkpoint_capture(d->checkpoint, capture, &view->metadata,
                                      &view->coverage, e);
   }
   if (rc == LC_OK)
     rc = projection(d, &view->coverage, &view->projection, e);
   if (history) {
+    /* A consumer that has acknowledged the selected checkpoint only needs
+     * its canonical suffix. The covered prefix may already have holes. */
+    if (view->coverage.epoch && view->coverage.state_index <= *acknowledged)
+      history_start = &view->coverage;
+    view->acknowledged = *acknowledged;
     first = 0;
     count = 0;
     for (i = 0; i < d->count; ++i)
-      if (history_segment(d->items[i], d->active))
+      if (history_segment(d->items[i], d->active, history_start))
         ++count;
   } else if (expected) {
     if (rc == LC_OK && !same_projection(expected, &view->projection))
@@ -1799,7 +1829,7 @@ static int view_open(ps_namespace *ns,
        * fully reclaimed segments can leave gaps before the checkpoint. */
       do {
         s = d->items[part++];
-      } while (!history_segment(s, d->active));
+      } while (!history_segment(s, d->active, history_start));
     } else
       s = ps_ns_find(d, PS_CATALOG_SEGMENT, first + i);
     if (!s) {
@@ -1807,10 +1837,14 @@ static int view_open(ps_namespace *ns,
       break;
     }
     c->id = s->id;
-    c->start = history                               ? 0
-               : expected || s->id == resume_segment ? start
-               : s->id == view->coverage.segment     ? view->coverage.offset
-                                                     : 0;
+    if (history)
+      c->start = history_start && s->id == history_start->segment
+                     ? history_start->offset
+                     : 0;
+    else if (expected || s->id == resume_segment)
+      c->start = start;
+    else if (s->id == view->coverage.segment)
+      c->start = view->coverage.offset;
     strcpy(c->leaf, s->leaf);
     rc = ps_stream_status(s->stream, &info, e);
     if (rc == LC_OK) {
@@ -1819,7 +1853,32 @@ static int view_open(ps_namespace *ns,
       if (c->tail > info.tail || c->start > c->tail)
         rc = failure(e, LC_ERR_PROTOCOL,
                      "namespace capture exceeds selected stream range");
-      else
+      else if (history && !history_start) {
+        rc = ps_stream_history_window_open(s->stream, c->tail, &c->start,
+                                           &c->reader, e);
+        if (rc == LC_OK && c->start && c->start < c->tail) {
+          if (!cut_loaded) {
+            rc = ps_ns_history_cut_load(ns, &history_cut, NULL, e);
+            cut_loaded = rc == LC_OK;
+          }
+          if (rc != LC_OK)
+            break;
+          /* A run boundary may land inside a body. Only a recorded cut can
+           * start replay. The current checkpoint also certifies its suffix
+           * on older stores without a cut, and supplies any covered slots. */
+          if (c->id == history_cut.segment && history_cut.offset >= c->start &&
+              history_cut.offset <= c->tail)
+            c->start = history_cut.offset;
+          else if (c->id < view->coverage.segment)
+            c->start = c->tail;
+          else if (c->id == view->coverage.segment &&
+                   view->coverage.offset >= c->start &&
+                   view->coverage.offset <= c->tail)
+            c->start = view->coverage.offset;
+          else
+            rc = history_unavailable(view, e);
+        }
+      } else
         rc = ps_stream_window_open(s->stream, c->start, c->tail - c->start,
                                    &c->reader, e);
     }
@@ -1833,15 +1892,18 @@ static int view_open(ps_namespace *ns,
 }
 int ps_namespace_view_open(ps_namespace *ns, ps_namespace_view **out,
                            lc_error *e) {
-  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, 0, out, e);
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, NULL, out,
+                   e);
 }
-int ps_namespace_history_view_open(ps_namespace *ns, ps_namespace_view **out,
-                                   lc_error *e) {
-  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL, 1, out, e);
+int ps_namespace_history_view_open(ps_namespace *ns,
+                                   lc_pouch_generation acknowledged,
+                                   ps_namespace_view **out, lc_error *e) {
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_FULL, NULL,
+                   &acknowledged, out, e);
 }
 int ps_namespace_state_view_open(ps_namespace *ns, ps_namespace_view **out,
                                  lc_error *e) {
-  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, NULL, 0, out,
+  return view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, NULL, NULL, out,
                    e);
 }
 int ps_namespace_view_suffix_open(ps_namespace *ns,
@@ -1853,8 +1915,8 @@ int ps_namespace_view_suffix_open(ps_namespace *ns,
       *out = NULL;
     return failure(e, LC_ERR_INVALID, "namespace suffix requires a boundary");
   }
-  return view_open(ns, info, 0, start, PS_CHECKPOINT_CAPTURE_FULL, NULL, 0, out,
-                   e);
+  return view_open(ns, info, 0, start, PS_CHECKPOINT_CAPTURE_FULL, NULL, NULL,
+                   out, e);
 }
 void ps_namespace_view_projection(const ps_namespace_view *view,
                                   lc_pouch_storage_namespace_info *out) {
@@ -1866,6 +1928,11 @@ typedef struct replay_input {
   uint64_t end, offset;
   size_t used;
 } replay_input;
+static void namespace_replay_protection(void *context,
+                                        lc_pouch_record_protection *out) {
+  replay_input *input = context;
+  ps_record_window_protection(input->window, out);
+}
 static int replay_read(void *context, uint64_t offset,
                        const struct iovec *parts, int count, lc_error *e) {
   replay_input *input = context;
@@ -1905,26 +1972,38 @@ static int replay_read(void *context, uint64_t offset,
   }
   return LC_OK;
 }
+
+static int history_unavailable(const ps_namespace_view *view, lc_error *e) {
+  return lc_error_set(e, LC_ERR_PROTOCOL, 0,
+                      "cannot verify all pending Pouch history", view->ns->name,
+                      "pouch_history_unavailable", "pouch");
+}
+
 typedef struct checkpoint_visit {
   enum ps_checkpoint_capture_mode capture;
   ps_namespace_record_fn visit;
   const lc_pouch_storage_state_refresh *refresh;
   void *context;
 } checkpoint_visit;
+static int read_checkpoint_slot(ps_key key, ps_reader *reader,
+                                const lc_allocator *allocator,
+                                lc_pouch_state_entry *record, lc_error *e) {
+  char leaf[PS_NS_LEAF_BYTES];
+  if (!lc_pouch_namespace_format_snapshot_leaf(key.key, leaf, sizeof(leaf)))
+    return failure(e, LC_ERR_PROTOCOL, "invalid checkpoint slot label");
+  return ps_checkpoint_record_read(reader, allocator, leaf, record, e);
+}
 static int visit_checkpoint_slot(void *context, ps_key key, ps_reader *reader,
                                  lc_error *e) {
   checkpoint_visit *selected = context;
   lc_allocator allocator = {0};
   lc_pouch_state_entry record = {0};
-  char leaf[PS_NS_LEAF_BYTES];
   int rc;
   if (key.kind == PS_NAMESPACE_CHECKPOINT ||
       (selected->capture == PS_CHECKPOINT_CAPTURE_STATE &&
        key.kind == PS_KEY_DECISION))
     return LC_OK;
-  if (!lc_pouch_namespace_format_snapshot_leaf(key.key, leaf, sizeof(leaf)))
-    return failure(e, LC_ERR_PROTOCOL, "invalid checkpoint slot label");
-  rc = ps_checkpoint_record_read(reader, &allocator, leaf, &record, e);
+  rc = read_checkpoint_slot(key, reader, &allocator, &record, e);
   if (rc == LC_OK) {
     if (selected->refresh)
       rc = selected->refresh->selected(selected->context, key.key, &record, e);
@@ -1934,6 +2013,104 @@ static int visit_checkpoint_slot(void *context, ps_key key, ps_reader *reader,
   lc_pouch_state_entry_cleanup(&allocator, &record);
   return rc;
 }
+
+typedef struct history_slot {
+  lc_pouch_generation sequence;
+  size_t position;
+} history_slot;
+typedef struct history_replay {
+  const ps_namespace_view *view;
+  ps_namespace_record_fn visit;
+  void *context;
+  history_slot *slots;
+  size_t count, next;
+  lc_pouch_generation seen, watermark;
+  int loaded;
+} history_replay;
+
+static int read_history_slot(const ps_values *values, size_t position,
+                             lc_pouch_state_entry *record, lc_error *e) {
+  lc_allocator allocator = {0};
+  ps_reader *reader = NULL;
+  ps_key key;
+  ps_ref ref;
+  uint64_t bytes;
+  int rc = ps_values_info(values, position, &key, &ref, &bytes, e);
+  if (rc != LC_OK || key.kind == PS_NAMESPACE_CHECKPOINT)
+    return rc;
+  rc = ps_values_read_open(values, position, &reader, e);
+  if (rc == LC_OK)
+    rc = read_checkpoint_slot(key, reader, &allocator, record, e);
+  ps_reader_close(reader);
+  return rc;
+}
+
+static int history_slot_order(const void *a, const void *b) {
+  const history_slot *left = a, *right = b;
+  return left->sequence < right->sequence ? -1
+                                          : left->sequence != right->sequence;
+}
+
+/* Intact stream history needs no checkpoint reads. On the first gap, keep
+ * only the order of eligible slots and reopen a record when it is emitted. */
+static int load_history_slots(history_replay *history, lc_error *e) {
+  const ps_namespace_view *view = history->view;
+  size_t i, count = ps_values_count(view->metadata);
+  int rc = LC_OK;
+  history->loaded = 1;
+  if (!count)
+    return LC_OK;
+  history->slots =
+      lc_calloc_with_allocator(NULL, count, sizeof(*history->slots));
+  if (!history->slots)
+    return failure(e, LC_ERR_NOMEM, "cannot order checkpoint history slots");
+  for (i = 0; rc == LC_OK && i < count; ++i) {
+    lc_pouch_state_entry record = {0};
+    rc = read_history_slot(view->metadata, i, &record, e);
+    if (rc == LC_OK && record.index_seq > history->seen &&
+        record.index_seq <= view->coverage.state_index &&
+        record.record_type != LC_POUCH_STATE_RECORD_HIGH_WATER) {
+      history_slot *slot = &history->slots[history->count++];
+      slot->sequence = record.index_seq;
+      slot->position = i;
+    }
+    lc_pouch_state_entry_cleanup(NULL, &record);
+  }
+  if (rc == LC_OK && history->count > 1)
+    qsort(history->slots, history->count, sizeof(*history->slots),
+          history_slot_order);
+  return rc;
+}
+
+static int visit_history_through(history_replay *history,
+                                 lc_pouch_generation limit, lc_error *e) {
+  const ps_namespace_view *view = history->view;
+  int rc = LC_OK;
+  if (limit <= history->seen)
+    return LC_OK;
+  if (!history->loaded)
+    rc = load_history_slots(history, e);
+  while (rc == LC_OK && history->next < history->count) {
+    const history_slot *slot = &history->slots[history->next];
+    lc_pouch_state_entry record = {0};
+    if (slot->sequence > limit)
+      break;
+    ++history->next;
+    if (slot->sequence <= history->seen)
+      continue;
+    if (slot->sequence - history->seen != 1)
+      return history_unavailable(view, e);
+    rc = read_history_slot(view->metadata, slot->position, &record, e);
+    if (rc == LC_OK)
+      rc = history->visit(history->context, 0, &record, e);
+    lc_pouch_state_entry_cleanup(NULL, &record);
+    history->seen = slot->sequence;
+  }
+  if (rc == LC_OK && history->seen < limit)
+    rc = history_unavailable(view, e);
+  return rc;
+}
+
 static int view_visit(ps_namespace_view *view, int verify, int selected,
                       ps_namespace_record_fn visit, void *context,
                       lc_error *e) {
@@ -1943,15 +2120,23 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
   uint64_t cursor, inner, next;
   ps_frame frame;
   size_t i;
+  history_replay history = {0};
   int rc = LC_OK, found, truncated;
-  static const lc_pouch_record_io_ops ops = {replay_read, NULL, NULL, NULL,
-                                             NULL};
+  static const lc_pouch_record_io_ops ops = {
+      replay_read, NULL, NULL, NULL, NULL, namespace_replay_protection};
   replay_input input;
   lc_pouch_record_io io;
   checkpoint_visit checkpoint;
   if (!view || !visit)
     return failure(e, LC_ERR_INVALID,
                    "namespace replay requires view and callback");
+  if (view->history) {
+    history.view = view;
+    history.visit = visit;
+    history.context = context;
+    history.seen = view->acknowledged;
+    history.watermark = view->coverage.state_index;
+  }
   memset(&input, 0, sizeof(input));
   io.ops = &ops;
   io.context = &input;
@@ -1988,6 +2173,16 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         if (rc == LC_OK && !found)
           rc = failure(e, LC_ERR_PROTOCOL,
                        "namespace canonical prefix is incomplete");
+        if (rc == LC_OK && history.view && record.index_seq > history.seen) {
+          if (record.record_type == LC_POUCH_STATE_RECORD_HIGH_WATER) {
+            /* A copied projection can carry a watermark without the event. */
+            if (record.index_seq > history.watermark)
+              history.watermark = record.index_seq;
+          } else {
+            rc = visit_history_through(&history, record.index_seq - 1, e);
+            history.seen = record.index_seq;
+          }
+        }
         if (rc == LC_OK)
           rc = visit(context, c->id, &record, e);
         if (rc != LC_OK)
@@ -2000,6 +2195,9 @@ static int view_visit(ps_namespace_view *view, int verify, int selected,
         cursor = inner;
     }
   }
+  if (rc == LC_OK && history.view)
+    rc = visit_history_through(&history, history.watermark, e);
+  lc_free_with_allocator(NULL, history.slots);
   lc_pouch_state_entry_cleanup(&allocator, &record);
   lc_free_with_allocator(NULL, scratch);
   lc_free_with_allocator(NULL, input.buffer);
@@ -2021,7 +2219,7 @@ int ps_namespace_refresh_state(ps_namespace *ns,
   ps_namespace_view *view = NULL;
   lc_pouch_storage_state_slot *slots = NULL;
   size_t i, count, retained = 0;
-  int rc = view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, refresh, 0,
+  int rc = view_open(ns, NULL, 0, 0, PS_CHECKPOINT_CAPTURE_STATE, refresh, NULL,
                      &view, e);
   if (rc == LC_OK && view->incremental &&
       view->matched_slots != refresh->previous_count)

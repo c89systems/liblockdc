@@ -13,6 +13,14 @@ typedef struct ps_backup_namespace ps_backup_namespace;
  * advance. Capture may return PENDING if writers continuously change the cut.
  */
 int ps_backup_view_open(lc_pouch *, ps_backup_view **, lc_error *);
+/* Merge can defer a history gap until it can verify the consumer rescan. */
+int ps_backup_view_merge(lc_pouch *, ps_backup_view **, lc_error *);
+/* Capture after recovering uncheckpointed collection tails on a root opened
+ * solely for offline migration. The caller holds exclusive lifetime access.
+ * A codec change requires every captured namespace to be free of history pins.
+ */
+int ps_backup_view_upgrade(lc_pouch *, int change_codec, ps_backup_view **,
+                           lc_error *);
 void ps_backup_view_close(ps_backup_view *);
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *);
 typedef int (*ps_backup_namespace_fn)(void *, const ps_backup_namespace *,
@@ -36,5 +44,10 @@ int ps_backup_namespace_records(lc_pouch *, const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
 int ps_backup_namespace_history(const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
+/* Seed pending history and the remaining current state. A merge can proceed
+ * past a gap only if it can later verify that the consumers must rescan. */
+int ps_backup_namespace_seed_records(lc_pouch *, const ps_backup_namespace *,
+                                     ps_namespace_record_fn, void *,
+                                     int *needs_rescan, lc_error *);
 
 #endif

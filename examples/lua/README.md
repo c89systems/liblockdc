@@ -18,18 +18,16 @@ Static-only SDK bundles are for `vectis` or other embedded-Lua build graphs,
 not for a normal `luarocks install` flow.
 
 `liblockdc` owns this Lua dependency layout. Downstream consumers such as
-`vectis` should use the `lockdc` Lua module and the `lonejson` Lua rock version
-declared by `lockdc` rather than repackaging a separate `lockd` Lua client or a
-competing JSON binding.
+`vectis` should use the `lockdc` Lua module and meet the `lonejson` Lua rock
+requirement declared by `lockdc`.
 
 PostgreSQL XA additionally uses the optional `lockdc-postgres` rock and the
 native provider/cpktdb SDKs. Core Lua remains usable without them. Static hosts
 preload the linked registration entry point. See the [Lua XA guide](../../docs/lua.md#optional-postgresql-participation)
 for managed transactions, manual participant APIs and checked query adapters.
 
-For this release line, the `lockdc` rock declares `lonejson == 0.50.0-1`. That
-matches the native `lonejson 0.50.0` dependency used by the C SDK for mapped
-state load/save and internal JSON response parsing.
+The `lockdc` rock requires `lonejson >= 0.51.0-1`. SDK builds use lonejson
+0.53.0 for mapped state load/save and internal JSON response parsing.
 
 When running from this repository after installing `lockdc` and `lonejson` into
 a local LuaRocks tree, run examples with the project-built Bootlin Lua runner:

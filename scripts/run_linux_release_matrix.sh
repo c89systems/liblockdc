@@ -8,6 +8,11 @@ make_bin=${MAKE:-make}
 cd "$repo_root"
 unset LD_LIBRARY_PATH
 
+if ! "$script_dir/osxcross_available.sh"; then
+  printf '%s\n' 'release-matrix: arm64-apple-darwin requires a complete local osxcross toolchain' >&2
+  exit 1
+fi
+
 "$script_dir/run_timed.sh" "release-matrix build" "$make_bin" __build-release
 
 for preset in x86_64-linux-gnu-release x86_64-linux-musl-release; do

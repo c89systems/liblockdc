@@ -39,7 +39,7 @@ Use `pouch+multifile://` to open that receiver explicitly. See
 PostgreSQL's client/facade SDK is optional. Core builds default to
 `-DLOCKDC_BUILD_POSTGRES=OFF` and require no cpktdb installation. To prepare the
 optional provider SDK, native participant and its validation targets, use
-`LOCKDC_BUILD_POSTGRES=ON make deps` or
+`LOCKDC_BUILD_POSTGRES=ON make deps-debug` or
 `scripts/deps.sh deps-x86_64-linux-gnu --with-postgres`, then configure with
 `-DLOCKDC_BUILD_POSTGRES=ON`. The [C participant guide](postgres.md) describes
 its explicit static/shared linkage, registration, borrows and recovery. The core
@@ -49,7 +49,15 @@ using two PostgreSQL servers and one Pouch store. For a clean release that
 includes provider SDKs, set `LOCKDC_BUILD_POSTGRES=ON`; fresh library
 configurations use the same selection as dependency provisioning. An existing
 CMake cache or explicit `-DLOCKDC_BUILD_POSTGRES=OFF` takes precedence over the
-environment default.
+environment default. When Make prepares dependencies for an existing build,
+it uses that build's cached PostgreSQL selection for dependency provisioning
+as well. Core-only builds can share the dependency directory with PostgreSQL
+builds and preserve the provenance of an already prepared provider SDK.
+
+The PostgreSQL XA integration tests use the host's rootless Podman
+configuration to start their test pod. Podman must be able to start its
+infrastructure container. The tests print Podman's startup error when that
+configuration is incomplete.
 
 ## Build prerequisites
 
@@ -73,6 +81,9 @@ Toolchains are shared under
 verified dependency archives under
 `${CPKT_DEPENDENCY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/cpkt/deps}`.
 Repository-local `.cache/` directories are disposable build and staging state.
+LuaRocks validation uses the declared shared archive cache for liblockdc and
+the extracted lonejson source. If `CPKT_DEPENDENCY_CACHE` is set, point it to
+that shared cache by absolute path before running LuaRocks validation.
 
 Darwin cross builds use a developer-supplied osxcross SDK under `OSXCROSS_ROOT`.
 The lifecycle selects the newest complete `arm64-apple-darwin25.x` collection;
@@ -91,19 +102,25 @@ use `LD_LIBRARY_PATH` or a host Lua interpreter.
 
 ## Dependencies
 
-| Dependency | Version | Use |
+| Dependency | Build pin | Use |
 | --- | --- | --- |
 | [cpkt](https://github.com/c89systems/cpkt) | 0.7.0 | Core SDK dependencies and Lua runtime |
 | [cpktdb](https://github.com/c89systems/cpktdb) | 0.4.0 | Optional PostgreSQL C89 facade and database SDK |
-| lonejson | 0.50.0 (ABI 29) | JSON parsing, mapping, and streaming |
+| lonejson | 0.53.0 (ABI 29) | JSON parsing, mapping, and streaming |
 | libpslog | 0.13.0 | SDK diagnostics |
 | liblql | 0.4.1 | Pouch query support |
 | cmocka | 2.0.2 | Unit tests only; target-specific static library from cpkt |
 
-Lonejson 0.50.0 uses ABI 29, introduced in 0.49.0 with the push-fed value visitor
-on the runtime receiver. Consumers upgrading from ABI 28 must rebuild against
-the matching SDK, including Lua native modules. Check the status of mapped-record
-init/reset/cleanup calls. See the [upgrade notes](../CHANGELOG.md#upgrading-from-030x).
+Release builds use checksum-verified inputs. The installed CMake and pkg-config
+files request minimum compatible dependency versions. For lonejson the native
+baseline is 0.50.0, and the 0.53.0 build pin uses the same ABI 29. Consumers upgrading from ABI 28
+must rebuild against the matching SDK, including Lua native modules. Check the
+status of mapped-record init/reset/cleanup calls. See the
+[upgrade notes](../CHANGELOG.md#upgrading-from-030x).
+
+The `lockdc` and `lockdc_postgres` CMake packages accept baselines starting
+at liblockdc 0.32.0 for core ABI 10. The PostgreSQL package requests a compatible
+core SDK from that same baseline in both CMake and pkg-config.
 
 OpenSSL, curl, zlib, nghttp2, libssh2, and Lua come from cpkt. cmocka comes from
 cpkt's target-specific SDK and remains a test-only dependency.

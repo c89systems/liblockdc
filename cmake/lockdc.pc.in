@@ -7,6 +7,6 @@ Name: lockdc
 Description: lockd client library for C
 Version: @PROJECT_VERSION@
 Cflags: -I${includedir} -DLONEJSON_WITH_JWT -DLONEJSON_WITH_OIDC
-Requires: pslog lonejson libcurl libssh2 openssl libnghttp2 zlib liblql
+Requires: pslog >= @LOCKDC_PSLOG_MIN_VERSION@, lonejson >= @LOCKDC_LONEJSON_MIN_VERSION@, libcurl >= @LOCKDC_CURL_MIN_VERSION@, libssh2 >= @LOCKDC_LIBSSH2_MIN_VERSION@, openssl >= @LOCKDC_OPENSSL_MIN_VERSION@, libnghttp2 >= @LOCKDC_NGHTTP2_MIN_VERSION@, zlib >= @LOCKDC_ZLIB_MIN_VERSION@, liblql >= @LOCKDC_LIBLQL_MIN_VERSION@
 Libs: -L${libdir} -llockdc
 Libs.private: @LOCKDC_PC_PRIVATE_EXTRA_LIBS@

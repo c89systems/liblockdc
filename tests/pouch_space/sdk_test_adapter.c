@@ -70,6 +70,7 @@ static int factory(void *context, const char *path, const lc_allocator *a,
     }
   }
   options.logical.durable_sync = sync;
+  options.seal_metadata = 1;
   if (getenv("POUCH_SPACE_TEST_WATCH")) {
     int watch = 0;
     rc = setting("POUCH_SPACE_TEST_WATCH", 1, &watch, e);

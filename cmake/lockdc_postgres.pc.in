@@ -6,5 +6,5 @@ Name: lockdc-postgres
 Description: Optional native PostgreSQL XA participant for liblockdc
 Version: @PROJECT_VERSION@
 Cflags: -I${includedir}
-Requires: lockdc cpkt-postgres
+Requires: lockdc >= @LOCKDC_COMPATIBLE_SINCE@, cpkt-postgres >= @LOCKDC_CPKT_POSTGRES_MIN_VERSION@
 Libs: -L${libdir} -llockdc_postgres

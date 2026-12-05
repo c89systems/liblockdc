@@ -4,6 +4,9 @@
 #include "lc_api_internal.h"
 #include "lc_pouch_recode.h"
 #include "migration.h"
+#include "pouch_internal.h"
+#include "root.h"
+#include "root_internal.h"
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -12,6 +15,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 #define REQUIRE(test)                                                          \
   do {                                                                         \
@@ -80,6 +86,104 @@ static void require_same_entry(const char *path, const struct stat *before) {
           after.st_dev == before->st_dev && after.st_ino == before->st_ino);
 }
 
+#ifdef __linux__
+static const char selinux_name[] = "security.selinux";
+static const char original_label[] = "system_u:object_r:pouch_custom_t:s0";
+static const char staging_label[] = "system_u:object_r:var_lib_t:s0";
+static struct {
+  int active, deny, copied;
+  unsigned int writes;
+  struct stat original, labelled;
+} selinux_fixture;
+
+ssize_t __real_fgetxattr(int, const char *, void *, size_t);
+int __real_fsetxattr(int, const char *, const void *, size_t, int);
+ssize_t __wrap_fgetxattr(int fd, const char *name, void *value, size_t size) {
+  struct stat info;
+  const char *label;
+  size_t bytes;
+  if (!selinux_fixture.active || strcmp(name, selinux_name))
+    return __real_fgetxattr(fd, name, value, size);
+  REQUIRE(fstat(fd, &info) == 0);
+  label = (info.st_ino == selinux_fixture.original.st_ino &&
+           info.st_dev == selinux_fixture.original.st_dev) ||
+                  (selinux_fixture.copied &&
+                   info.st_ino == selinux_fixture.labelled.st_ino &&
+                   info.st_dev == selinux_fixture.labelled.st_dev)
+              ? original_label
+              : staging_label;
+  bytes = strlen(label) + 1;
+  if (value) {
+    REQUIRE(size >= bytes);
+    memcpy(value, label, bytes);
+  }
+  return (ssize_t)bytes;
+}
+
+int __wrap_fsetxattr(int fd, const char *name, const void *value, size_t size,
+                     int flags) {
+  struct stat info;
+  if (!selinux_fixture.active || strcmp(name, selinux_name))
+    return __real_fsetxattr(fd, name, value, size, flags);
+  REQUIRE(fstat(fd, &info) == 0);
+  REQUIRE(info.st_ino != selinux_fixture.original.st_ino ||
+          info.st_dev != selinux_fixture.original.st_dev);
+  REQUIRE(size == sizeof(original_label) &&
+          !memcmp(value, original_label, size));
+  ++selinux_fixture.writes;
+  if (selinux_fixture.deny) {
+    errno = EACCES;
+    return -1;
+  }
+  selinux_fixture.labelled = info;
+  selinux_fixture.copied = 1;
+  return 0;
+}
+
+static void metadata_selinux(const char *base, lc_error *e) {
+  char prefix[1024], pattern[1100], directory[1100], root[1200];
+  ps_pouch_state_options old = {.grow_on_write = 1, .defer_workers = 1};
+  lc_pouch *pouch = NULL;
+  char *secret = NULL;
+  REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-selinux-", base) <
+          (int)sizeof(prefix));
+  REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+          (int)sizeof(pattern));
+  REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+  REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+          (int)sizeof(root));
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  old.logical.crypto_key = secret;
+  old.logical.background_compaction_enabled_set = 1;
+  old.logical.query_indexing_enabled_set = 1;
+  ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+  replace(pouch, "labelled data", e);
+  lc_pouch_close(pouch);
+  pouch = NULL;
+  REQUIRE(lstat(root, &selinux_fixture.original) == 0);
+  selinux_fixture.active = 1;
+  selinux_fixture.deny = 1;
+  REQUIRE(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e) ==
+              LC_ERR_TRANSPORT &&
+          !pouch && e->server_code &&
+          !strcmp(e->server_code, "pouch_upgrade_access"));
+  lc_error_cleanup(e);
+  REQUIRE(selinux_fixture.writes == 1 && !selinux_fixture.copied);
+  require_same_entry(root, &selinux_fixture.original);
+
+  selinux_fixture.deny = 0;
+  ok(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e), e);
+  REQUIRE(selinux_fixture.writes == 2 && selinux_fixture.copied);
+  require_same_entry(root, &selinux_fixture.labelled);
+  read_value(pouch, "labelled data", e);
+  lc_pouch_close(pouch);
+  selinux_fixture.active = 0;
+  REQUIRE(lc_test_pouch_inventory(directory, 0));
+  lc_test_tmp_cleanup_path(directory, prefix);
+  lc_pouch_crypto_key_string_free(secret);
+}
+#endif
+
 static void verify_staging_lock(const char *directory, const char *root,
                                 const lc_pouch_open_options *options,
                                 lc_error *e) {
@@ -98,6 +202,16 @@ static void verify_staging_lock(const char *directory, const char *root,
   ok(ps_pouch_open_managed(root, NULL, options, 0, &pouch, e), e);
   read_value(pouch, "after linked creation", e);
   lc_pouch_close(pouch);
+  REQUIRE(chmod(path, original.st_mode & 0777) == 0);
+  require_same_entry(path, &original);
+
+  REQUIRE(chmod(path, 0000) == 0 && lstat(path, &changed) == 0);
+  REQUIRE(ps_backup_stage_open(root, NULL, &stage, e) == LC_ERR_TRANSPORT &&
+          !stage && e->server_code &&
+          !strcmp(e->server_code, "pouch_staging_lock_access") && e->detail &&
+          !strcmp(e->detail, path));
+  lc_error_cleanup(e);
+  require_same_entry(path, &changed);
   REQUIRE(chmod(path, original.st_mode & 0777) == 0);
   require_same_entry(path, &original);
 }
@@ -152,6 +266,222 @@ static void require_refusal(const char *root, const lc_pouch_open_options *opts,
   REQUIRE(!reason ||
           (error->server_code && !strcmp(error->server_code, reason)));
   lc_error_cleanup(error);
+}
+
+static int stop_conversion(void *arg, const char *phase, lc_error *e) {
+  (void)arg;
+  (void)e;
+  if (!strcmp(phase, "setup"))
+    _exit(88);
+  return LC_OK;
+}
+
+static int reject_conversion(void *arg, const char *phase, lc_error *e) {
+  (void)phase;
+  ++*(int *)arg;
+  return lc_error_set(e, LC_ERR_PROTOCOL, 0, "unexpected conversion", NULL,
+                      NULL, "pouch");
+}
+
+static void metadata_optout(const char *base, lc_error *e) {
+  char prefix[1024], pattern[1100], directory[1100], root[1200];
+  ps_pouch_state_options old = {0};
+  lc_pouch *pouch = NULL;
+  struct stat before;
+  char *secret = NULL;
+  pid_t child;
+  int status, attempts = 0;
+  REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-optout-", base) <
+          (int)sizeof(prefix));
+  REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+          (int)sizeof(pattern));
+  REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+  REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+          (int)sizeof(root));
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  old.logical.crypto_key = secret;
+  old.logical.compression = "none";
+  old.logical.durable_sync = 1;
+  old.grow_on_write = old.defer_workers = 1;
+  ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+  replace(pouch, "before codec conversion", e);
+  lc_pouch_close(pouch);
+  pouch = NULL;
+  child = fork();
+  REQUIRE(child >= 0);
+  if (!child) {
+    old.logical.compression = "zlib";
+    ps_root_conversion_test_hook = stop_conversion;
+    ok(ps_pouch_state_open(root, 0, NULL, &old, &pouch, e), e);
+    _exit(89);
+  }
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 88);
+  REQUIRE(lstat(root, &before) == 0);
+  old.logical.compression = NULL;
+  ps_root_conversion_test_context = &attempts;
+  ps_root_conversion_test_hook = reject_conversion;
+  REQUIRE(ps_pouch_open_managed(root, NULL, &old.logical, 1, &pouch, e) ==
+              LC_ERR_UNSUPPORTED &&
+          !pouch && e->server_code &&
+          !strcmp(e->server_code, "pouch_migration_disabled") && !attempts);
+  ps_root_conversion_test_hook = NULL;
+  ps_root_conversion_test_context = NULL;
+  lc_error_cleanup(e);
+  require_same_entry(root, &before);
+  ok(ps_pouch_open_managed(root, NULL, &old.logical, 0, &pouch, e), e);
+  read_value(pouch, "before codec conversion", e);
+  lc_pouch_close(pouch);
+  lc_pouch_crypto_key_string_free(secret);
+  lc_test_tmp_cleanup_path(directory, prefix);
+}
+
+static void metadata_restart(const char *base, lc_error *e) {
+  static const char *const cuts[] = {"metadata-candidate-ready",
+                                     "metadata-access-ready",
+                                     "metadata-published"};
+  lc_pouch_open_options logical = {0};
+  ps_pouch_state_options old = {0};
+  char *secret = NULL;
+  size_t i;
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  logical.crypto_key = secret;
+  logical.background_compaction_enabled_set = 1;
+  logical.query_indexing_enabled_set = 1;
+  logical.durable_sync = 1;
+  old.logical = logical;
+  old.grow_on_write = 1;
+  old.defer_workers = 1;
+  for (i = 0; i < sizeof(cuts) / sizeof(cuts[0]); ++i) {
+    char prefix[1024], pattern[1100], directory[1100], root[1200];
+    lc_pouch *pouch = NULL;
+    struct stat initial, interrupted, recovered;
+    int status;
+    int published = i == sizeof(cuts) / sizeof(cuts[0]) - 1;
+    pid_t child;
+    REQUIRE(snprintf(prefix, sizeof(prefix), "%s/metadata-restart-", base) <
+            (int)sizeof(prefix));
+    REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+            (int)sizeof(pattern));
+    REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+    REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+            (int)sizeof(root));
+    ok(ps_pouch_state_open(root, 1, NULL, &old, &pouch, e), e);
+    replace(pouch, "before metadata upgrade", e);
+    REQUIRE(chmod(root, 0660) == 0);
+#ifdef __linux__
+    /* A named user with read access under a read/write ACL mask. */
+    static const unsigned char access_acl[] = {
+        2, 0,  0,   0,   1,   0,   6,  0, 255, 255, 255, 255, 2,   0,  4,
+        0, 88, 27,  0,   0,   4,   0,  6, 0,   255, 255, 255, 255, 16, 0,
+        6, 0,  255, 255, 255, 255, 32, 0, 0,   0,   255, 255, 255, 255};
+    int acl_supported = setxattr(root, "system.posix_acl_access", access_acl,
+                                 sizeof(access_acl), 0) == 0;
+    REQUIRE(acl_supported || errno == ENOTSUP);
+#endif
+    REQUIRE(lstat(root, &initial) == 0);
+    REQUIRE(ps_pouch_metadata_upgrade(root, NULL, &old, e) != LC_OK);
+    lc_error_cleanup(e);
+    require_same_entry(root, &initial);
+    read_value(pouch, "before metadata upgrade", e);
+    lc_pouch_close(pouch);
+    pouch = NULL;
+    REQUIRE(ps_pouch_open_managed(root, NULL, &logical, 1, &pouch, e) ==
+                LC_ERR_UNSUPPORTED &&
+            !pouch && e->server_code &&
+            !strcmp(e->server_code, "pouch_migration_disabled"));
+    lc_error_cleanup(e);
+    require_same_entry(root, &initial);
+    child = fork();
+    REQUIRE(child >= 0);
+    if (!child) {
+      cut = cuts[i];
+      ps_migration_test_hook = crash_at;
+      ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+      _exit(89);
+    }
+    REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+            WEXITSTATUS(status) == 88);
+    REQUIRE(lstat(root, &interrupted) == 0);
+    REQUIRE((initial.st_ino != interrupted.st_ino) == published);
+    if (!published) {
+      ok(ps_pouch_state_open(root, 0, NULL, &old, &pouch, e), e);
+      read_value(pouch, "before metadata upgrade", e);
+      replace(pouch, "old store still writable", e);
+      lc_pouch_close(pouch);
+    }
+    ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+    read_value(
+        pouch,
+        published ? "before metadata upgrade" : "old store still writable", e);
+    lc_pouch_close(pouch);
+    REQUIRE(lstat(root, &recovered) == 0 && recovered.st_ino != initial.st_ino);
+    REQUIRE((recovered.st_mode & 0777) == 0660 &&
+            recovered.st_uid == initial.st_uid &&
+            recovered.st_gid == initial.st_gid);
+#ifdef __linux__
+    if (acl_supported) {
+      unsigned char restored[sizeof(access_acl)];
+      REQUIRE(getxattr(root, "system.posix_acl_access", restored,
+                       sizeof(restored)) == (ssize_t)sizeof(restored) &&
+              !memcmp(access_acl, restored, sizeof(restored)));
+    }
+#endif
+    if (published)
+      require_same_entry(root, &interrupted);
+    REQUIRE(lc_test_pouch_inventory(directory, 0));
+    lc_test_tmp_cleanup_path(directory, prefix);
+  }
+  lc_pouch_crypto_key_string_free(secret);
+}
+
+static void encrypted_exchange(const char *base, lc_error *e) {
+  char prefix[1024], pattern[1100], directory[1100], root[1200];
+  char *secret = NULL;
+  lc_pouch_open_options logical = {0};
+  ps_pouch_state_options physical = {0};
+  lc_pouch *pouch = NULL;
+  pid_t child;
+  int status;
+  REQUIRE(snprintf(prefix, sizeof(prefix), "%s/encrypted-exchange-", base) <
+          (int)sizeof(prefix));
+  REQUIRE(snprintf(pattern, sizeof(pattern), "%sXXXXXX", prefix) <
+          (int)sizeof(pattern));
+  REQUIRE(lc_test_tmp_mkdtemp(pattern, directory, sizeof(directory), prefix));
+  REQUIRE(snprintf(root, sizeof(root), "%s/store", directory) <
+          (int)sizeof(root));
+  ok(lc_pouch_crypto_generate_key_string(&secret, e), e);
+  logical.crypto_key = secret;
+  logical.background_compaction_enabled_set = 1;
+  logical.query_indexing_enabled_set = 1;
+  logical.durable_sync = 1;
+  physical.logical = logical;
+  physical.defer_workers = 1;
+  ok(lc_pouch_open(root, NULL, &logical, &pouch, e), e);
+  replace(pouch, "encrypted import", e);
+  lc_pouch_close(pouch);
+  pouch = NULL;
+  child = fork();
+  REQUIRE(child >= 0);
+  if (!child) {
+    cut = "root-exchanged";
+    ps_migration_test_hook = crash_at;
+    ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+    _exit(89);
+  }
+  REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 88);
+  /* Open exactly the file published by the interrupted exchange. */
+  ok(ps_pouch_state_open(root, 0, NULL, &physical, &pouch, e), e);
+  REQUIRE(ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(pouch))));
+  read_value(pouch, "encrypted import", e);
+  lc_pouch_close(pouch);
+  ok(ps_pouch_open_managed(root, NULL, &logical, 0, &pouch, e), e);
+  read_value(pouch, "encrypted import", e);
+  lc_pouch_close(pouch);
+  REQUIRE(lc_test_pouch_inventory(directory, 0));
+  lc_pouch_crypto_key_string_free(secret);
+  lc_test_tmp_cleanup_path(directory, prefix);
 }
 
 static void refuse_stage_directory(const char *root, const char *stage,
@@ -261,7 +591,23 @@ int main(int argc, char **argv) {
   options.background_compaction_enabled_set = 1;
   options.query_indexing_enabled_set = 1;
   options.durable_sync = 1;
-  REQUIRE(argc == 2);
+  REQUIRE(argc == 2 || argc == 3);
+  if (argc == 3) {
+    if (!strcmp(argv[2], "encrypted-exchange"))
+      encrypted_exchange(argv[1], &error);
+    else if (!strcmp(argv[2], "metadata-optout"))
+      metadata_optout(argv[1], &error);
+#ifdef __linux__
+    else if (!strcmp(argv[2], "metadata-selinux"))
+      metadata_selinux(argv[1], &error);
+#endif
+    else {
+      REQUIRE(!strcmp(argv[2], "metadata-access"));
+      metadata_restart(argv[1], &error);
+    }
+    lc_error_cleanup(&error);
+    return 0;
+  }
   creation_link_recovery(argv[1], &error);
   for (size_t i = 0; i <= phase_count; ++i) {
     char prefix[1024], template[1100], directory[1100], root[1200];

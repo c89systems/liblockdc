@@ -8,13 +8,29 @@ postgres_setting=${LOCKDC_BUILD_POSTGRES:-OFF}
 case "${2:-}" in
   --with-postgres) postgres_setting=ON ;;
   --without-postgres) postgres_setting=OFF ;;
+  --for-build)
+    [ "$#" -eq 3 ] && [ -n "$3" ] || { echo '--for-build requires a build directory' >&2; exit 2; }
+    cache="$3/CMakeCache.txt"
+    if [ -f "$cache" ]; then
+      selection=$(sed -n '/^LOCKDC_BUILD_POSTGRES:[^=]*=/{p;q;}' "$cache")
+      if [ -n "$selection" ]; then
+        selection=$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<<"${selection#*=}")
+        # Match CMake's boolean evaluation for an explicitly cached option.
+        case "$selection" in
+          ''|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) postgres_setting=OFF ;;
+          *) postgres_setting=ON ;;
+        esac
+      fi
+    fi
+    ;;
   '') ;;
-  *) echo 'expected --with-postgres or --without-postgres after the preset' >&2; exit 2 ;;
+  *) echo 'expected --with-postgres, --without-postgres, or --for-build DIR after the preset' >&2; exit 2 ;;
 esac
-if [ "$#" -gt 2 ]; then echo 'too many dependency arguments' >&2; exit 2; fi
+if [ "$#" -gt 2 ] && [ "${2:-}" != --for-build ]; then echo 'too many dependency arguments' >&2; exit 2; fi
+postgres_setting=$(LC_ALL=C tr '[:lower:]' '[:upper:]' <<<"$postgres_setting")
 case "$postgres_setting" in
-  ON|on|TRUE|true|1) build_postgres=ON ;;
-  OFF|off|FALSE|false|0) build_postgres=OFF ;;
+  ON|TRUE|1) build_postgres=ON ;;
+  OFF|FALSE|0) build_postgres=OFF ;;
   *) echo 'LOCKDC_BUILD_POSTGRES must be ON or OFF' >&2; exit 2 ;;
 esac
 
@@ -27,6 +43,8 @@ liblql_abi_version=${LOCKDC_LIBLQL_ABI_VERSION:-0}
 
 # shellcheck source=assert_generated_path.sh
 source "$script_dir/assert_generated_path.sh"
+# shellcheck source=deps_manifest.sh
+source "$script_dir/deps_manifest.sh"
 
 dependency_target_id=${preset#deps-}
 dependency_target_id=${dependency_target_id%-native}
@@ -131,6 +149,7 @@ case "$preset" in
   *)
     echo "usage: scripts/deps.sh [deps-x86_64-linux-gnu|deps-x86_64-linux-musl|deps-aarch64-linux-gnu|deps-aarch64-linux-gnu-native|deps-aarch64-linux-musl|deps-armhf-linux-gnu|deps-armhf-linux-musl|deps-arm64-apple-darwin|deps-arm64-apple-darwin-native]" >&2
     echo "       append --with-postgres to provision the optional cpktdb SDK" >&2
+    echo "       append --for-build DIR to use the consuming project's cached PostgreSQL setting" >&2
     exit 2
     ;;
 esac
@@ -151,6 +170,14 @@ fi
 
 manifest_path="$deps_root/manifest.txt"
 mkdir -p "$deps_root"
+cpktdb_paths=(
+  "$deps_root/cpktdb/install/share/cpkt/packages/db.json"
+  "$deps_root/cpktdb/install/lib/cmake/CpktDB/Validate.cmake"
+  "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfig.cmake"
+  "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfigVersion.cmake"
+  "$deps_root/cpktdb/install/include/cpkt/postgres.h"
+  "$deps_root/cpktdb/install/lib/libcpkt_postgres.a"
+)
 
 resolve_cmake_cache_string() {
   local var_name=$1
@@ -214,6 +241,8 @@ case "$cpkt_asset_name" in
     ;;
 esac
 
+prepared_postgres=$build_postgres
+cpktdb_manifest=
 if [ "$build_postgres" = ON ]; then
   cpktdb_version=$(resolve_cmake_cache_string LOCKDC_CPKTDB_VERSION "${LOCKDC_CPKTDB_VERSION:-}")
   cpktdb_asset_name="cpktdb-$cpktdb_version-$dependency_target_id.tar.gz"
@@ -245,31 +274,37 @@ if [ "$build_postgres" = ON ]; then
       exit 1
       ;;
   esac
+  cpktdb_manifest="cpktdb_version=$cpktdb_version
+cpktdb_asset_name=$cpktdb_asset_name
+cpktdb_asset_hash=$cpktdb_asset_hash"
+elif cpktdb_manifest=$(installed_cpktdb_manifest "$manifest_path" "$dependency_target_id" "${cpktdb_paths[@]}"); then
+  # Core-only consumers share this prefix with PostgreSQL-enabled builds.
+  prepared_postgres=ON
 fi
 
 lonejson_asset_name="liblonejson-$lonejson_version-$dependency_target_id.tar.gz"
 lonejson_download_url="https://github.com/c89systems/lonejson/releases/download/v$lonejson_version/$lonejson_asset_name"
 case "$lonejson_asset_name" in
-  liblonejson-0.50.0-x86_64-linux-gnu.tar.gz)
-    lonejson_asset_hash=c0b855e40cc21a39a3d4bb5366f0e7f3629e53c956a0e675dea69791a7d7b936
+  liblonejson-0.53.0-x86_64-linux-gnu.tar.gz)
+    lonejson_asset_hash=71711c22fdfbc9e8eb8505b3fdb3e7d8a37e6ffbb9415b8a1c9a3c97dcf610f1
     ;;
-  liblonejson-0.50.0-x86_64-linux-musl.tar.gz)
-    lonejson_asset_hash=e736ab07a9694558fab51d1b7403a2d0ce8884900be9d0bcee7ca1903489ef12
+  liblonejson-0.53.0-x86_64-linux-musl.tar.gz)
+    lonejson_asset_hash=8584e1e50a644e8a4c494ac525d109587bf4f66dbce8491470915e43fcab2d73
     ;;
-  liblonejson-0.50.0-aarch64-linux-gnu.tar.gz)
-    lonejson_asset_hash=0bcc6d753b65bf122d7941fca0e4671f0dfdb508c4cfff968fe628357db7b04e
+  liblonejson-0.53.0-aarch64-linux-gnu.tar.gz)
+    lonejson_asset_hash=e8efdcc701737638dc07544b031ed118af068a24754bbdb011be9409e6d450d5
     ;;
-  liblonejson-0.50.0-aarch64-linux-musl.tar.gz)
-    lonejson_asset_hash=d18d291a2c6a731aa54205673633221e388e4fbea3e5e2ee15caf8a0c653b04b
+  liblonejson-0.53.0-aarch64-linux-musl.tar.gz)
+    lonejson_asset_hash=64b43aaaf616243b76aea5aeaac326d3c7cd00d38303d0217338946457d7825f
     ;;
-  liblonejson-0.50.0-armhf-linux-gnu.tar.gz)
-    lonejson_asset_hash=5ea12a2dc327811101bad13dff23182c54a2bfa7133e87352442147706e6b094
+  liblonejson-0.53.0-armhf-linux-gnu.tar.gz)
+    lonejson_asset_hash=f50f034612b07c8850952566e4e2adb1c0ee8a72fd2e7359f499508b74aeead2
     ;;
-  liblonejson-0.50.0-armhf-linux-musl.tar.gz)
-    lonejson_asset_hash=d11abea1a1e0e387426b230fb19c7ef35086b351b40245a10efb12784ee64797
+  liblonejson-0.53.0-armhf-linux-musl.tar.gz)
+    lonejson_asset_hash=4e2e9c278662cd79caa57b92b162f3243264191e0ece6ed2b81a40929507ed86
     ;;
-  liblonejson-0.50.0-arm64-apple-darwin.tar.gz)
-    lonejson_asset_hash=efc25f93d2768fb57f89d54025711ae3f82f7feeba1c776b25108b43356d8031
+  liblonejson-0.53.0-arm64-apple-darwin.tar.gz)
+    lonejson_asset_hash=76379260d330092d64e3121ca74462e60e842fd6ec27fa5f0250e0cce7d20739
     ;;
   *)
     printf 'unsupported lonejson release asset: %s\n' "$lonejson_asset_name" >&2
@@ -442,6 +477,7 @@ fingerprint=$(
       cat "$repo_root/cmake/prune_dependency_install_tree.cmake"
     fi
     cat "$repo_root/scripts/deps.sh"
+    cat "$repo_root/scripts/deps_manifest.sh"
     if [ -d "$repo_root/cmake/toolchains" ]; then
       find "$repo_root/cmake/toolchains" -maxdepth 1 -type f | sort | while read -r file; do
         cat "$file"
@@ -465,7 +501,7 @@ toolchain_target_triple=$toolchain_target_triple
 cpkt_version=$cpkt_version
 cpkt_asset_name=$cpkt_asset_name
 cpkt_asset_hash=$cpkt_asset_hash
-postgres=$build_postgres
+postgres=$prepared_postgres
 openssl_version=$openssl_version
 zlib_version=$zlib_version
 curl_version=$curl_version
@@ -481,18 +517,10 @@ cmocka_version=$cmocka_version
 pslog_version=$pslog_version
 pslog_asset_name=$pslog_asset_name
 pslog_asset_hash=$pslog_asset_hash"
-if [ "$build_postgres" = ON ]; then
+if [ -n "$cpktdb_manifest" ]; then
   manifest="$manifest
-cpktdb_version=$cpktdb_version
-cpktdb_asset_name=$cpktdb_asset_name
-cpktdb_asset_hash=$cpktdb_asset_hash"
+$cpktdb_manifest"
 fi
-
-manifest_value() {
-  local key=$1
-  local manifest_file=$2
-  sed -n "s/^${key}=//p" "$manifest_file" | head -n1
-}
 
 stage_dependency_license() {
   local install_subdir=$1
@@ -774,11 +802,23 @@ required_paths=(
   "$deps_root/zlib/install/include/zconf.h"
   "$deps_root/curl/install/lib/libcurl.a"
   "$curl_shared_path"
+  "$deps_root/cpkt/install/lib/cmake/CpktSDK/Validate.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktCore/CpktCoreConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktCore/CpktCoreConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/CURL/CURLConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CURL/CURLConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/OpenSSL/OpenSSLConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/OpenSSL/OpenSSLConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/libssh2/libssh2-config.cmake"
+  "$deps_root/cpkt/install/lib/cmake/libssh2/libssh2-config-version.cmake"
   "$deps_root/cpkt/install/lib/cmake/nghttp2/nghttp2Config.cmake"
+  "$deps_root/cpkt/install/lib/cmake/nghttp2/nghttp2ConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/cmake/zlib/ZLIBConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/zlib/ZLIBConfigVersion.cmake"
+  "$deps_root/cpkt/install/lib/cmake/Lua/LuaConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/Lua/LuaConfigVersion.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktLuaRuntime/CpktLuaRuntimeConfig.cmake"
+  "$deps_root/cpkt/install/lib/cmake/CpktLuaRuntime/CpktLuaRuntimeConfigVersion.cmake"
   "$deps_root/cpkt/install/lib/pkgconfig/libcurl.pc"
   "$deps_root/cpkt/install/lib/pkgconfig/openssl.pc"
   "$deps_root/cpkt/install/lib/pkgconfig/libssh2.pc"
@@ -788,6 +828,8 @@ required_paths=(
   "$deps_root/pslog/install/lib/libpslog.a"
   "$deps_root/pslog/install/include/pslog.h"
   "$pslog_shared_path"
+  "$deps_root/pslog/install/lib/cmake/pslog/pslogConfig.cmake"
+  "$deps_root/pslog/install/lib/cmake/pslog/pslogConfigVersion.cmake"
   "$deps_root/lonejson/install/lib/liblonejson.a"
   "$deps_root/lonejson/install/include/lonejson.h"
   "$lonejson_shared_path"
@@ -800,17 +842,18 @@ required_paths=(
   "$deps_root/liblql/install/lib/pkgconfig/liblql.pc"
   "$deps_root/liblql/install/lib/cmake/liblql/liblqlConfig.cmake"
   "$deps_root/liblql/install/lib/cmake/liblql/liblqlConfigVersion.cmake"
+  "$deps_root/liblql/install/lib/cmake/liblql/liblqlTargets.cmake"
+  "$deps_root/liblql/install/lib/cmake/liblql/liblqlTargets-release.cmake"
 )
 if [ "$build_postgres" = ON ]; then
-  required_paths+=(
-    "$deps_root/cpktdb/install/share/cpkt/packages/db.json"
-    "$deps_root/cpktdb/install/lib/cmake/CpktPostgres/CpktPostgresConfig.cmake"
-    "$deps_root/cpktdb/install/include/cpkt/postgres.h"
-    "$deps_root/cpktdb/install/lib/libcpkt_postgres.a"
-  )
+  required_paths+=("${cpktdb_paths[@]}" "$deps_root/cpkt/install/lib/cmake/OpenLDAP/OpenLDAPConfig.cmake")
 fi
 if [ "$preset" != "deps-arm64-apple-darwin" ]; then
-  required_paths+=("$deps_root/cpkt/install/lib/libcmocka.a")
+  required_paths+=(
+    "$deps_root/cpkt/install/lib/libcmocka.a"
+    "$deps_root/cpkt/install/lib/cmake/cmocka/cmocka-config.cmake"
+    "$deps_root/cpkt/install/lib/cmake/cmocka/cmocka-config-version.cmake"
+  )
 fi
 
 for path in "${required_paths[@]}"; do
@@ -854,8 +897,9 @@ cmake_extra_args+=("-DLOCKDC_CPKT_VERSION=$cpkt_version")
 if [ "$build_postgres" = ON ]; then
   cmake_extra_args+=("-DLOCKDC_CPKTDB_VERSION=$cpktdb_version")
 fi
-cmake --preset "$cmake_preset" --fresh "${cmake_extra_args[@]}"
-cmake --build --preset "$cmake_preset" --target lc_deps
+deps_configure_dir="$deps_build_root/configure"
+cmake --preset "$cmake_preset" -B "$deps_configure_dir" "${cmake_extra_args[@]}"
+cmake --build "$deps_configure_dir" --target lc_deps
 stage_dependency_license "pslog" "libpslog" "$deps_root/pslog/install/share/doc/libpslog/LICENSE"
 stage_dependency_license "lonejson" "lonejson" "$deps_root/lonejson/install/share/doc/liblonejson/LICENSE"
 stage_dependency_license "liblql" "liblql" "$deps_root/liblql/install/share/doc/liblql/LICENSE"

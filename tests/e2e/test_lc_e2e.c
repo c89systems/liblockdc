@@ -2838,6 +2838,8 @@ typedef struct e2e_consumer_context {
   int error_events;
   int start_events;
   int stop_events;
+  int first_acknowledged;
+  int ack_error_reported;
   int first_delivery_mode;
   int expect_state;
   int read_payload;
@@ -2852,7 +2854,6 @@ typedef struct e2e_consumer_context {
   int enqueue_count;
   size_t worker_count;
   int max_failures;
-  int expected_minimum_count;
   int queue_stats_available;
   long queue_stats_waiting_consumers;
   long queue_stats_pending_candidates;
@@ -3194,6 +3195,9 @@ static int e2e_consumer_handle(void *context, lc_consumer_message *delivery,
     if (rc != LC_OK) {
       return rc;
     }
+    pthread_mutex_lock(&consumer_context->mutex);
+    consumer_context->first_acknowledged = 1;
+    pthread_mutex_unlock(&consumer_context->mutex);
     return LC_ERR_TRANSPORT;
   }
   if (consumer_context->first_delivery_mode ==
@@ -3212,6 +3216,9 @@ static int e2e_consumer_on_error(void *context, const lc_consumer_error *event,
   consumer_context = (e2e_consumer_context *)context;
   pthread_mutex_lock(&consumer_context->mutex);
   consumer_context->error_events += 1;
+  if (event != NULL && event->attempt == 0 &&
+      consumer_context->first_acknowledged)
+    consumer_context->ack_error_reported = 1;
   consumer_context->last_error_code =
       event != NULL && event->cause != NULL ? event->cause->code : LC_OK;
   consumer_context->last_error_http_status =
@@ -3257,7 +3264,8 @@ static void e2e_consumer_on_stop(void *context,
 }
 
 static void wait_for_consumer_handled(e2e_consumer_context *consumer_context,
-                                      int minimum_count) {
+                                      int minimum_count,
+                                      int wait_for_ack_error) {
   int maximum_retries;
   int retries;
 
@@ -3269,6 +3277,7 @@ static void wait_for_consumer_handled(e2e_consumer_context *consumer_context,
   for (;;) {
     pthread_mutex_lock(&consumer_context->mutex);
     if (consumer_context->handled >= minimum_count &&
+        (!wait_for_ack_error || consumer_context->ack_error_reported) &&
         (!consumer_context->expect_state || consumer_context->saw_state)) {
       pthread_mutex_unlock(&consumer_context->mutex);
       return;
@@ -3278,8 +3287,8 @@ static void wait_for_consumer_handled(e2e_consumer_context *consumer_context,
       fail_msg(
           "consumer retry timed out: backend=%s queue=%s mode=%s "
           "enqueue_count=%d worker_count=%lu max_failures=%d "
-          "expected_minimum_count=%d handled=%d start_events=%d "
-          "stop_events=%d error_events=%d last_error_code=%d "
+          "expected_minimum_count=%d handled=%d ack_error_reported=%d "
+          "start_events=%d stop_events=%d error_events=%d last_error_code=%d "
           "last_error_http_status=%ld last_error_server_code=%s "
           "last_error_message=%s last_visibility_timeout_seconds=%ld "
           "payload=%s state_json=%s state_key=%s "
@@ -3293,8 +3302,8 @@ static void wait_for_consumer_handled(e2e_consumer_context *consumer_context,
               consumer_context->first_delivery_mode),
           consumer_context->enqueue_count,
           (unsigned long)consumer_context->worker_count,
-          consumer_context->max_failures,
-          consumer_context->expected_minimum_count, consumer_context->handled,
+          consumer_context->max_failures, minimum_count,
+          consumer_context->handled, consumer_context->ack_error_reported,
           consumer_context->start_events, consumer_context->stop_events,
           consumer_context->error_events, consumer_context->last_error_code,
           consumer_context->last_error_http_status,
@@ -3422,6 +3431,12 @@ static void run_consumer_service_variant_with_max_failures(
   for (i = 0; i < enqueue_count; ++i) {
     lc_source *src;
 
+    /* The pinned S3 server can fetch the next message while the first
+     * subscription is being cancelled. Deliver the second on the restart. */
+    if (i == 1 && backend == &e2e_backend_s3 &&
+        first_delivery_mode == E2E_CONSUMER_FIRST_DELIVERY_ACK_ERROR)
+      wait_for_consumer_handled(&consumer_context, 1, 1);
+
     src = NULL;
     rc = lc_source_from_memory(payload, sizeof(payload), &src, &error);
     assert_lc_ok(rc, &error);
@@ -3444,8 +3459,7 @@ static void run_consumer_service_variant_with_max_failures(
     } else if (first_delivery_mode == E2E_CONSUMER_FIRST_DELIVERY_FAIL_TWICE) {
       minimum_count += 2;
     }
-    consumer_context.expected_minimum_count = minimum_count;
-    wait_for_consumer_handled(&consumer_context, minimum_count);
+    wait_for_consumer_handled(&consumer_context, minimum_count, 0);
   }
 
   e2e_consumer_capture_queue_stats(client, queue_name, &consumer_context);
@@ -7806,8 +7820,7 @@ static void test_pouch_direct_consumer_service_with_state(void **state) {
   rc = service->start(service, &error);
   assert_lc_ok(rc, &error);
 
-  consumer_context.expected_minimum_count = 1;
-  wait_for_consumer_handled(&consumer_context, 1);
+  wait_for_consumer_handled(&consumer_context, 1, 0);
 
   rc = (service->stop)(service);
   assert_int_equal(rc, LC_OK);

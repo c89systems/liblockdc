@@ -150,7 +150,8 @@ static void discard(void *p, uint64_t at) {
 }
 static lc_pouch_record_io observing(observed *o,
                                     lc_pouch_record_io underlying) {
-  static const lc_pouch_record_io_ops ops = {rd, wr, patch, tail, discard};
+  static const lc_pouch_record_io_ops ops = {rd,   wr,      patch,
+                                             tail, discard, NULL};
   lc_pouch_record_io io = {&ops, o};
   memset(o, 0, sizeof(*o));
   o->underlying = underlying;
@@ -507,14 +508,17 @@ static void faults(const char *path) {
   lc_pouch_record_header header;
   REQUIRE(pread(fd, saved, sizeof(saved), 0) == (ssize_t)sizeof(saved));
   ok(lc_pouch_record_header_decode(saved, &header, &e), &e);
-  for (int flags = 1; flags <= 2; ++flags) {
-    header.flags = (unsigned long)flags;
+  const unsigned long invalid_flags[] = {LC_POUCH_RECORD_FLAG_PENDING,
+                                         LC_POUCH_RECORD_FLAG_SEALED_META, 4};
+  for (size_t i = 0; i < sizeof(invalid_flags) / sizeof(invalid_flags[0]);
+       ++i) {
+    header.flags = invalid_flags[i];
     lc_pouch_record_header_encode(&header, wire);
     REQUIRE(pwrite(fd, wire, sizeof(wire), 0) == (ssize_t)sizeof(wire));
     int rc = lc_pouch_state_record_read(underlying, &allocator, leaf, 0, end, 1,
                                         0, NULL, &decoded, &next, &found,
                                         &truncated, &e);
-    REQUIRE(flags == 1 ? rc == LC_OK && truncated : rc == LC_ERR_PROTOCOL);
+    REQUIRE(i == 0 ? rc == LC_OK && truncated : rc == LC_ERR_PROTOCOL);
     REQUIRE(!found && decoded.key == NULL);
     clear(&e);
     REQUIRE(lc_pouch_state_record_read(underlying, &allocator, leaf, 0, end, 0,

@@ -31,6 +31,10 @@ int lc_collection_unit_read(lc_pouch_record_io, lc_u64, lc_u64,
 int lc_collection_unit_read_prefix(lc_pouch_record_io, lc_u64, lc_u64,
                                    lc_collection_unit *, void *, size_t,
                                    lc_error *);
+int lc_collection_unit_transform_meta(const lc_pouch_record_protection *,
+                                      int write, uint64_t offset,
+                                      const unsigned char *, unsigned char *,
+                                      lc_error *);
 int lc_collection_unit_write_meta(lc_pouch_record_io, lc_u64,
                                   const lc_collection_unit *, lc_error *);
 /* This evidence describes logical identity, never physical offsets or mutable

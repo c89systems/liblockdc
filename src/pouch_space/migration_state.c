@@ -10,6 +10,7 @@ typedef struct state_import {
   lc_pouch *source;
   lc_pouch *target;
   ps_namespace *destination;
+  const char *workspace;
 } state_import;
 
 static int import_entry(void *context, const lc_pouch_state_entry *entry,
@@ -89,8 +90,8 @@ static int import_namespace(void *context, const char *ns, lc_error *e) {
   if (rc == LC_OK)
     rc = lc_pouch_import_terminal_reclaim(work->source, work->target, ns, e);
   if (rc == LC_OK)
-    rc = ps_pouch_import_legacy_collections(work->source, work->target,
-                                            work->destination, ns, e);
+    rc = ps_pouch_import_legacy_collections(
+        work->source, work->target, work->destination, ns, work->workspace, e);
   if (work->destination) {
     ps_namespace_release(work->destination);
     work->destination = NULL;
@@ -98,7 +99,8 @@ static int import_namespace(void *context, const char *ns, lc_error *e) {
   return rc;
 }
 
-int ps_pouch_import_legacy(lc_pouch *source, lc_pouch *target, lc_error *e) {
+int ps_pouch_import_legacy(lc_pouch *source, lc_pouch *target,
+                           const char *workspace, lc_error *e) {
   state_import work;
   if (!source || source->storage.ops || !source->single_writer ||
       !ps_pouch_state_root(target) || !target->single_writer)
@@ -109,5 +111,6 @@ int ps_pouch_import_legacy(lc_pouch *source, lc_pouch *target, lc_error *e) {
   work.source = source;
   work.target = target;
   work.destination = NULL;
+  work.workspace = workspace;
   return lc_pouch_storage_namespaces_visit(source, import_namespace, &work, e);
 }

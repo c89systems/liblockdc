@@ -8,11 +8,11 @@ while retaining those URLs as a supported compatibility mechanism.
 
 Select Pouch through a single absolute `pouch://` endpoint, for example
 `pouch:///var/lib/my-service/lockd-root`. The configured root is a file on
-platforms with container support. Eligible legacy directories migrate in
-place under exclusive ownership. Set `disable_migration=true` to leave a
-legacy directory in place and receive `pouch_migration_disabled`. New and
-existing container roots can open with either setting. See
-[the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
+platforms with container support. Eligible legacy directories and v0.32.0
+encrypted containers migrate in place under exclusive ownership. Set
+`disable_migration=true` to receive `pouch_migration_disabled` when a root
+requires either upgrade. See [multifile import](pouch-storage.md#upgrade-a-multifile-root)
+and [encrypted container upgrade](pouch-storage.md#upgrade-a-v0320-encrypted-container).
 
 Pouch opens in exclusive single-writer mode by default. Set
 `lc_pouch_settings.single_writer=0` with `LC_POUCH_SETTING_SINGLE_WRITER` for
@@ -149,8 +149,8 @@ Common legacy options are:
   [compression changes](pouch-compression.md).
 - `crypto_key_file=/path/to/pouch.key` with `crypto_generate_key_file=true` for
   encrypted local roots
-- `disable_migration=true` to make open reject a legacy directory without
-  changing it
+- `disable_migration=true` to refuse a legacy directory or an encrypted
+  container that requires a metadata upgrade
 - `durable_sync=true` for root-scoped durable group commit.
   `pouch+multifile://` also accepts `fsync_batch_max_ops=<u64>` as a group size limit.
 - `segment_target_bytes=<u64>` for rolling segment sizing

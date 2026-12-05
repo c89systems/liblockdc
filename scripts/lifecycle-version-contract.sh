@@ -3,79 +3,47 @@ set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd -P)
-make_bin=${MAKE:-make}
-reserved_tag=v99.99.99
-dry_run=${LOCKDC_LIFECYCLE_VERSION_CONTRACT_DRY_RUN:-0}
+cd "$repo_root"
 
-if [ "$dry_run" = "1" ]; then
-  printf '[lifecycle-version-contract] reserved_tag=%s\n' "$reserved_tag"
-  printf '[lifecycle-version-contract] source_dir=%s\n' "$repo_root"
-  exit 0
-fi
-
-cleanup_reserved_tag() {
-  git -C "$repo_root" tag -d "$reserved_tag" >/dev/null 2>&1 || true
-}
-
-print_release_version() {
-  "$make_bin" -s -C "$repo_root" print-release-version
-}
-
-cleanup_reserved_tag
-
-exact_release_tags=$(git -C "$repo_root" tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' || true)
-exact_lightweight_count=0
-exact_lightweight_tag=
-
-if [ -n "$exact_release_tags" ]; then
-  while IFS= read -r tag; do
-    case "$tag" in
-      v[0-9]*.[0-9]*.[0-9]*)
-        ;;
-      *)
-        continue
-        ;;
-    esac
-    if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-      continue
-    fi
-    tag_type=$(git -C "$repo_root" cat-file -t "$tag")
-    if [ "$tag_type" != "commit" ]; then
-      printf 'lifecycle-version-contract: exact release tag %s must be lightweight, got %s\n' "$tag" "$tag_type" >&2
-      exit 1
-    fi
-    exact_lightweight_count=$((exact_lightweight_count + 1))
-    exact_lightweight_tag=$tag
-  done <<EOF
-$exact_release_tags
-EOF
-fi
-
-if [ "$exact_lightweight_count" -gt 1 ]; then
-  printf 'lifecycle-version-contract: multiple exact lightweight release tags point at HEAD\n' >&2
-  exit 1
-fi
-
-if [ "$exact_lightweight_count" -eq 1 ]; then
-  expected_version=${exact_lightweight_tag#v}
-  actual_version=$(print_release_version)
-  if [ "$actual_version" != "$expected_version" ]; then
-    printf 'lifecycle-version-contract: version probe resolved %s, expected %s\n' "$actual_version" "$expected_version" >&2
+fail() {
+    printf 'lifecycle-version-contract: %s\n' "$*" >&2
     exit 1
-  fi
-  exit 0
+}
+
+[ -z "${LOCKDC_VERSION_OVERRIDE:-}" ] ||
+    fail 'unset the candidate version override before running make release'
+[ -z "${LOCKDC_VERSION_SOURCE_DIR:-}" ] ||
+    fail 'unset the version source override before running make release'
+
+git_root=$(git rev-parse --show-toplevel 2>/dev/null) ||
+    fail 'release requires the project Git checkout'
+[ "$(CDPATH= cd -- "$git_root" && pwd -P)" = "$repo_root" ] ||
+    fail 'release requires the project Git checkout'
+default_ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD) ||
+    fail 'the origin default branch is required (set the origin/HEAD tracking ref)'
+case "$default_ref" in
+    refs/remotes/origin/*) default_branch=${default_ref#refs/remotes/origin/} ;;
+    *) fail 'origin/HEAD must identify a branch of origin' ;;
+esac
+head_ref=$(git symbolic-ref --quiet HEAD) ||
+    fail "HEAD must be attached to the default branch $default_branch"
+[ "$head_ref" = "refs/heads/$default_branch" ] ||
+    fail "release requires the default branch $default_branch"
+
+status=$(git --no-optional-locks status --porcelain --untracked-files=normal)
+[ -z "$status" ] || fail 'release requires a clean worktree'
+
+head=$(git rev-parse --verify HEAD)
+version=$(bash "$script_dir/release_version.sh")
+tag_ref="refs/tags/v$version"
+tag_commit=$(git rev-parse --verify "$tag_ref" 2>/dev/null) ||
+    fail 'release requires an exact lightweight release tag on HEAD'
+[ "$(git cat-file -t "$tag_ref")" = commit ] && [ "$tag_commit" = "$head" ] ||
+    fail 'release requires an exact lightweight release tag on HEAD'
+
+if ! signature=$(git verify-commit HEAD 2>&1); then
+    [ -z "$signature" ] || printf '%s\n' "$signature" >&2
+    fail 'release requires a verified signature on HEAD'
 fi
 
-trap 'cleanup_reserved_tag' EXIT HUP INT TERM
-git -C "$repo_root" -c tag.gpgSign=false tag "$reserved_tag"
-tag_type=$(git -C "$repo_root" cat-file -t "$reserved_tag")
-if [ "$tag_type" != "commit" ]; then
-  printf 'lifecycle-version-contract: reserved tag %s must be lightweight, got %s\n' "$reserved_tag" "$tag_type" >&2
-  exit 1
-fi
-
-actual_version=$(print_release_version)
-if [ "$actual_version" != "99.99.99" ]; then
-  printf 'lifecycle-version-contract: reserved tag probe resolved %s, expected 99.99.99\n' "$actual_version" >&2
-  exit 1
-fi
+printf 'Release identity verified for %s at %s on %s\n' "v$version" "$head" "$default_branch"

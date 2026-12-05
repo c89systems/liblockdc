@@ -128,7 +128,6 @@ assert_not_contains(root_makefile "__test-all: __test-debug __test-host" "releas
 assert_contains(root_makefile "test: test-debug" "fast native test alias")
 assert_contains(root_makefile "env $(LOCKD_GO_CACHE_ENV) bash ./scripts/build-e2e-fixtures.sh" "pinned native E2E fixtures")
 assert_contains(root_makefile "bash ./scripts/test-e2e.sh --native \"$(DEBUG_BUILD_DIR)\"" "shared sanitizer E2E build")
-assert_contains(root_makefile "$(TIMED) 'prerelease format' $(MAKE_RECURSE) __format" "ordinary prerelease format timing")
 assert_contains(root_makefile "$(TIMED) 'prerelease test-all' $(MAKE_RECURSE) __test-all" "ordinary prerelease native test timing")
 assert_contains(root_makefile "$(TIMED) 'prerelease valgrind' $(MAKE_RECURSE) __valgrind" "ordinary prerelease Valgrind timing")
 assert_contains(root_makefile "$(TIMED) 'prerelease fuzz' $(MAKE_RECURSE) __fuzz" "ordinary prerelease full fuzz timing")
@@ -196,7 +195,7 @@ assert_not_contains(root_makefile "asan:" "non-standard asan compatibility targe
 assert_not_contains(root_makefile "__release-package-only" "obsolete release package-only internal target")
 assert_contains(root_makefile "__release-pipeline: __prerelease __release-matrix" "complete release pipeline graph")
 assert_contains(root_cmake "lifecycle-host" "target-independent lifecycle test label")
-assert_contains(release_script "run_step __lifecycle-version-contract\nrun_step __clean\nrun_step __release-pipeline" "release version contract, clean, shared pipeline order")
+assert_contains(release_script "run_step __clean\nrun_step __release-pipeline" "release clean and shared pipeline order")
 assert_contains(release_script "run_timed.sh" "per-phase release timing")
 string(REGEX MATCHALL "run_step __clean" release_clean_steps "${release_script}")
 list(LENGTH release_clean_steps release_clean_step_count)
@@ -227,6 +226,60 @@ assert_contains(e2e_cmake "add_custom_target(lockdc_e2e_tests" "E2E build closur
 assert_contains(format_script "cmp -s" "content-preserving format check")
 assert_contains(format_script "mktemp -d" "isolated format staging directory")
 assert_contains(root_cmake "add_custom_target(lockdc_release_artifacts" "artifact-only release build target")
+
+foreach(entry __prerelease __release-pipeline)
+    execute_process(COMMAND make -n "${entry}"
+        WORKING_DIRECTORY "${LOCKDC_ROOT}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE plan ERROR_VARIABLE error)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "Could not inspect ${entry}: ${error}")
+    endif()
+    if(entry STREQUAL "__release-pipeline")
+        if(NOT plan MATCHES "prerelease format' [^\n]* __format-check\n")
+            message(FATAL_ERROR "Release must select check-only formatting: ${plan}")
+        endif()
+    elseif(NOT plan MATCHES "prerelease format' [^\n]* __format\n")
+        message(FATAL_ERROR "Ordinary prerelease must select development formatting: ${plan}")
+    endif()
+endforeach()
+
+set(format_fixture "${LOCKDC_BINARY_DIR}/lifecycle-format-test")
+file(REMOVE_RECURSE "${format_fixture}")
+file(MAKE_DIRECTORY "${format_fixture}/bin" "${format_fixture}/build")
+file(WRITE "${format_fixture}/source.c" "int unformatted;\n")
+file(WRITE "${format_fixture}/build/generated.c" "int generated;\n")
+file(WRITE "${format_fixture}/formatter" "#!/bin/sh\nprintf 'int formatted;\\n'\n")
+file(CHMOD "${format_fixture}/formatter" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+find_program(format_test_bash NAMES bash REQUIRED)
+foreach(format_tool cmp cp dirname find mktemp rm)
+    find_program(format_tool_path NAMES "${format_tool}" REQUIRED NO_CACHE)
+    file(CREATE_LINK "${format_tool_path}" "${format_fixture}/bin/${format_tool}" SYMBOLIC)
+    unset(format_tool_path)
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+    "PATH=${format_fixture}/bin" "TMPDIR=${format_fixture}" "CLANG_FORMAT=${format_fixture}/formatter"
+    "${format_test_bash}" "${format_script_path}" --check "${format_fixture}"
+    RESULT_VARIABLE result ERROR_VARIABLE error)
+file(READ "${format_fixture}/source.c" source_after_check)
+if(NOT result EQUAL 1 OR NOT error MATCHES "formatting differs: source.c"
+   OR error MATCHES "generated.c"
+   OR NOT source_after_check STREQUAL "int unformatted;\n")
+    message(FATAL_ERROR "Check-only formatting must reject and preserve the source: ${error}")
+endif()
+
+file(REMOVE "${format_fixture}/bin/find")
+file(WRITE "${format_fixture}/bin/find" "#!/bin/sh\nprintf './source.c\\000'\nexit 2\n")
+file(CHMOD "${format_fixture}/bin/find" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+    "PATH=${format_fixture}/bin" "TMPDIR=${format_fixture}"
+    "CLANG_FORMAT=${format_fixture}/formatter"
+    "${format_test_bash}" "${format_script_path}" "${format_fixture}"
+    RESULT_VARIABLE result ERROR_VARIABLE error)
+file(READ "${format_fixture}/source.c" source_after_failure)
+if(NOT result EQUAL 2 OR NOT error MATCHES "cannot enumerate C sources"
+   OR NOT source_after_failure STREQUAL "int unformatted;\n")
+    message(FATAL_ERROR "Formatting must reject partial source enumeration before editing: ${error}")
+endif()
 
 # Exercise the real Make recipe with tiny CTest inventories: passing tests run
 # to completion; a failure stops later tests; an empty inventory is an error.

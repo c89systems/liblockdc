@@ -42,8 +42,8 @@ if [ "${LOCKDC_HOST_TEST_DRY_RUN:-0}" = "1" ]; then
   exit 0
 fi
 
-for deps_preset in "${deps_presets[@]}"; do
-  "$script_dir/deps.sh" "$deps_preset"
+for index in "${!deps_presets[@]}"; do
+  "$script_dir/deps.sh" "${deps_presets[index]}" --for-build "$repo_root/build/${presets[index]}"
 done
 
 for preset in "${presets[@]}"; do

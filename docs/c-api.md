@@ -190,19 +190,17 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-The v0.32.0 SDK uses core ABI **10** (`liblockdc.so.10` or
-`liblockdc.10.dylib`). The v0.31.1 SDK uses ABI **9**.
-The appended `lc_pouch_settings.disable_migration` field and the expanded
-client, lease, and sink receivers change public layouts. The client methods
-include backup, restore, and application guard acquisition. Rebuild C
-consumers, Lua native bindings, and the optional PostgreSQL provider against
-the matching core SDK.
-The provider's own ABI remains **0**. See the
+The v0.33.0 SDK retains core ABI **10** (`liblockdc.so.10` or
+`liblockdc.10.dylib`) and optional PostgreSQL provider ABI **0**. The transition
+from core ABI 9 to 10 occurred in v0.32.0, when `lc_pouch_settings` and the
+client, lease, and sink receivers grew. Consumers built against ABI 9 need
+to rebuild C applications, Lua native bindings, and the optional provider
+against the matching core SDK. See the
 [upgrade notes](../CHANGELOG.md#upgrading-a-multifile-pouch-root).
 See [Pouch guards](pouch-storage.md#coordinate-application-sessions) for
 ownership and contention behavior.
 
-The dependency ABI is separate: the SDK uses lonejson 0.50.0 with ABI **29**.
+The SDK uses lonejson 0.53.0 with its own ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
 the runtime receiver. Mapped-record init/reset/cleanup calls return status and
 accept an optional error output. Check initialization/reset before using records;
@@ -213,8 +211,10 @@ remain unchanged. See
 [the dependency upgrade notes](../CHANGELOG.md#upgrading-from-030x).
 
 Single-file Pouch imports an eligible multifile root on open under exclusive
-ownership. Close other clients before upgrading and retain the original key
-outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root).
+ownership. Starting in v0.33.0, open also upgrades encrypted v0.32.0 containers
+to protect their metadata. Close other clients before upgrading and retain the
+original key outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root)
+and [upgrading an encrypted container](pouch-storage.md#upgrade-a-v0320-encrypted-container).
 Shared-library ABI and on-disk format versions are independent. Earlier
 source migrations remain documented in the [release notes](../CHANGELOG.md).
 

@@ -1,6 +1,8 @@
 name: Native correctness
 
 on:
+  push:
+    branches: ['**']
   workflow_dispatch:
 
 permissions:

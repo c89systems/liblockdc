@@ -1,6 +1,8 @@
 name: Pouch Space macOS diagnostics
 
 on:
+  push:
+    branches: ['**']
   workflow_dispatch:
 
 permissions:

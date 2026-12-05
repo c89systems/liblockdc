@@ -1,6 +1,7 @@
 #ifndef POUCH_SPACE_COLLECTION_TRANSFORM_H
 #define POUCH_SPACE_COLLECTION_TRANSFORM_H
 #include "collection_conversion.h"
+#include "collection_walk.h"
 #include "root.h"
 typedef struct ps_collection_transform ps_collection_transform;
 typedef struct ps_collection_transform_result {
@@ -22,10 +23,12 @@ int ps_collection_transform_open(ps_root *, lc_pouch *, lc_pouch_crypto *,
                                  ps_collection_transform **, lc_error *);
 /* Only for an unpublished scratch root that will be discarded. The selected
  * collection uses the target key while the scratch root config keeps its
- * original key. It cannot be reopened after the change. */
+ * original key. A sealed source supplies pinned canonical segment reads. */
 int ps_collection_transform_rekey(ps_root *, lc_pouch *, lc_pouch_crypto *,
                                   ps_collection_conversion *, const char *,
                                   lc_u64 target_bytes,
+                                  ps_collection_source_part_fn, const void *,
+                                  ps_space *target_meta,
                                   ps_collection_transform **, lc_error *);
 /* Visit at most limit plan tokens. Unit I/O is truly streaming. Checkpoint
  * output/mappings before reclaiming old source grants. Edit body/receipt pairs

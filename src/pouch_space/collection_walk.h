@@ -4,6 +4,10 @@
 #include "lc_collection_storage.h"
 
 typedef struct ps_collection_walk ps_collection_walk;
+/* A pinned external source supplies canonical bytes and its captured tail. */
+typedef int (*ps_collection_source_part_fn)(const void *, lc_u64,
+                                            lc_pouch_record_io *, lc_u64 *,
+                                            lc_error *);
 /* END (kind zero) retains a source's exact final boundary, including empty
  * segments. Unit/index bytes exclude framing. Other bytes cover the original
  * complete record. EDIT_BODY is a paired token: bytes ends its body record,
@@ -24,6 +28,7 @@ typedef struct ps_collection_walk_item {
  */
 int ps_collection_walk_prepare(ps_collection_conversion *, const char *,
                                lc_pouch_crypto *, lc_collection_read_storage,
+                               ps_collection_source_part_fn, const void *,
                                lc_error *);
 /* Borrow work until close. Open and lookup use bounded page scratch and need
  * no original source bytes; they work after a completed prefix is reclaimed.

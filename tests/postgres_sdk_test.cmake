@@ -1,4 +1,5 @@
 include("${LOCKDC_ROOT}/tests/bootlin_runtime_test_support.cmake")
+include("${LOCKDC_ROOT}/tests/package_config_dependency_provenance.cmake")
 include("${LOCKDC_ROOT}/cmake/LcGeneratedPath.cmake")
 lockdc_import_cmake_cache_value("${LOCKDC_BINARY_DIR}" CMAKE_TOOLCHAIN_FILE)
 lockdc_import_cmake_cache_value("${LOCKDC_BINARY_DIR}" CMAKE_C_COMPILER)
@@ -40,6 +41,8 @@ foreach(component postgres-runtime postgres-dev)
 endforeach()
 file(RENAME "${sdk}" "${root}/relocated")
 set(sdk "${root}/relocated")
+lockdc_assert_pkgconfig_requires("${sdk}/lib/pkgconfig/lockdc-postgres.pc"
+  "lockdc >= ${LOCKDC_COMPATIBLE_SINCE}, cpkt-postgres >= 18.6")
 foreach(provider core db)
   if(provider STREQUAL "core")
     set(bundle cpkt)
@@ -84,6 +87,8 @@ file(RENAME "${extract}/${core_name}" "${root}/relocated-core-archive")
 file(RENAME "${extract}/${provider_name}" "${root}/relocated-provider-archive")
 set(core_sdk "${root}/relocated-core-archive")
 set(sdk "${root}/relocated-provider-archive")
+lockdc_assert_pkgconfig_requires("${sdk}/lib/pkgconfig/lockdc-postgres.pc"
+  "lockdc >= ${LOCKDC_COMPATIBLE_SINCE}, cpkt-postgres >= 18.6")
 foreach(public_doc CHANGELOG.md docs/postgres.md docs/xa.md docs/lua.md)
   get_filename_component(doc_name "${public_doc}" NAME)
   set(packaged_doc "${sdk}/share/doc/liblockdc_postgres/${doc_name}")
@@ -107,6 +112,8 @@ foreach(provider core db)
   if(NOT expected STREQUAL actual)
     message(FATAL_ERROR "Archived ${provider} SDK provenance changed")
   endif()
+  file(READ "${sdk}/share/doc/liblockdc_postgres/sdk-provenance/${provider}.json" provider_manifest)
+  string(JSON ${provider}_release GET "${provider_manifest}" release_version)
 endforeach()
 foreach(license cpkt cpktdb postgresql openldap cyrus-sasl krb5 curl openssl zlib nghttp2 libssh2)
   if(NOT EXISTS "${sdk}/share/doc/liblockdc_postgres/licenses/${license}/LICENSE")
@@ -127,6 +134,14 @@ foreach(required lib/liblockdc_postgres.a lib/liblockdc_postgres.so
     message(FATAL_ERROR "Provider archive is missing ${required}")
   endif()
 endforeach()
+include("${sdk}/share/lockdc_postgres/package-metadata.cmake")
+set(notices_path "${sdk}/share/doc/liblockdc_postgres/lockdc-postgres-notices.txt")
+file(READ "${notices_path}" notices)
+string(FIND "${notices}" "Consumed SDK releases: cpkt ${core_release}, cpktdb ${db_release}." version_notice)
+if(NOT LOCKDC_POSTGRES_CPKT_VERSION STREQUAL core_release
+   OR NOT LOCKDC_POSTGRES_CPKTDB_VERSION STREQUAL db_release OR version_notice EQUAL -1)
+  message(FATAL_ERROR "Archived PostgreSQL SDK versions differ from the selected SDK manifests")
+endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -DLOCKDC_ROOT=${LOCKDC_ROOT}
     -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR} -DLOCKDC_DIST_DIR=${dist}
     -P "${LOCKDC_ROOT}/cmake/package_checksums.cmake"
@@ -178,7 +193,11 @@ file(WRITE "${source}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(postgres_sdk_consumer C CXX)
 list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
-find_package(lockdc_postgres CONFIG REQUIRED COMPONENTS static shared)
+find_package(lockdc_postgres ${LOCKDC_SDK_FLOOR} CONFIG REQUIRED COMPONENTS static shared)
+if(NOT lockdc_VERSION VERSION_EQUAL LOCKDC_SDK_VERSION)
+  message(FATAL_ERROR "PostgreSQL did not select the expected core SDK ${LOCKDC_SDK_VERSION}")
+endif()
+find_package(lockdc ${LOCKDC_SDK_VERSION} EXACT CONFIG REQUIRED COMPONENTS static shared)
 foreach(variant static shared)
   foreach(language c cpp)
     add_executable(consumer_${variant}_${language} main.${language})
@@ -224,12 +243,156 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}" -B "${root}/build"
     "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
     "-DCMAKE_CXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG}"
     "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+    "-DLOCKDC_SDK_VERSION=${LOCKDC_VERSION}"
+    "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
     "-DSANITIZER_OPTIONS=${sanitizer_options}"
     "-DCMAKE_PREFIX_PATH=${prefixes}" "-DPROBE_RUNTIME_FLAGS=${runtime_flags}"
     RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "Relocated PostgreSQL configure failed\n${output}\n${error}")
 endif()
+
+set(wrong_abi_sdk "${root}/wrong-abi-core")
+file(COPY "${core_sdk}/include" "${core_sdk}/lib" DESTINATION "${wrong_abi_sdk}")
+file(READ "${wrong_abi_sdk}/include/lc/version.h" core_header)
+math(EXPR wrong_abi "${LOCKDC_ABI_VERSION} + 1")
+string(REPLACE "#define LC_ABI_VERSION ${LOCKDC_ABI_VERSION}"
+  "#define LC_ABI_VERSION ${wrong_abi}" core_header "${core_header}")
+file(WRITE "${wrong_abi_sdk}/include/lc/version.h" "${core_header}")
+set(static_provider "${root}/static-provider")
+file(MAKE_DIRECTORY "${static_provider}/lib")
+file(COPY "${sdk}/lib/cmake" "${sdk}/lib/liblockdc_postgres.a"
+  DESTINATION "${static_provider}/lib")
+file(COPY "${sdk}/include" DESTINATION "${static_provider}")
+set(shared_core "${root}/shared-only-core")
+file(MAKE_DIRECTORY "${shared_core}/lib")
+file(COPY "${core_sdk}/include" DESTINATION "${shared_core}")
+file(COPY "${core_sdk}/lib/cmake"
+  "${core_sdk}/lib/${LOCKDC_SHARED_LIB_NAME}"
+  "${core_sdk}/lib/${LOCKDC_SHARED_SONAME}"
+  "${core_sdk}/lib/${LOCKDC_SHARED_LINK_NAME}"
+  DESTINATION "${shared_core}/lib")
+
+file(MAKE_DIRECTORY "${root}/abi-probe")
+file(WRITE "${root}/abi-probe/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.21)
+project(postgres_core_abi C)
+list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
+
+if(scenario STREQUAL "wrong-core" OR scenario STREQUAL "wrong-static")
+  if(scenario STREQUAL "wrong-static")
+    find_package(lockdc "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS static shared)
+    set_property(TARGET lockdc::static PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${wrong_core_include}")
+  endif()
+  # CpktPostgres requires OpenLDAP even for a quiet lookup.
+  set(CMAKE_DISABLE_FIND_PACKAGE_OpenLDAP TRUE)
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS static shared)
+  if(NOT lockdc_CONFIG STREQUAL "${expected_core_config}")
+    message(FATAL_ERROR "ABI probe selected the wrong core config: ${lockdc_CONFIG}")
+  endif()
+  if(lockdc_postgres_FOUND OR lockdc_postgres_static_FOUND OR lockdc_postgres_shared_FOUND
+     OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "PostgreSQL package accepted a core with the wrong ABI")
+  endif()
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI [0-9]+\\. The selected lockdc::static headers")
+    message(FATAL_ERROR "The provider did not report the incompatible static core ABI")
+  endif()
+  if(DEFINED CpktPostgres_CONFIG)
+    message(FATAL_ERROR "An incompatible core must be rejected before finding CpktPostgres")
+  endif()
+  return()
+endif()
+
+if(scenario STREQUAL "no-common-variant")
+  find_package(lockdc "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS shared)
+  if(TARGET lockdc::static)
+    message(FATAL_ERROR "Shared-only core fixture exposed a static target")
+  endif()
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET)
+  if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "PostgreSQL package reported success without a usable variant")
+  endif()
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "no provider library with a compatible lockdc core target")
+    message(FATAL_ERROR "The provider did not report the lack of a compatible variant")
+  endif()
+  return()
+endif()
+
+find_package(lockdc "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS static shared)
+if(scenario STREQUAL "build-interface")
+  foreach(variant static shared)
+    set_property(TARGET lockdc::${variant} PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+      "$<BUILD_INTERFACE:${lockdc_INCLUDE_DIR}>"
+      "$<INSTALL_INTERFACE:${wrong_core_include}>")
+  endforeach()
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED COMPONENTS static shared)
+  if(NOT TARGET lockdc::postgres_static OR NOT TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "Compatible build-interface core did not provide both PostgreSQL targets")
+  endif()
+  return()
+endif()
+
+# Simulate an existing import whose shared core came from the other SDK.
+set_property(TARGET lockdc::shared PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${wrong_core_include}")
+if(scenario STREQUAL "lookup-retry")
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS static shared)
+  if(lockdc_postgres_FOUND OR lockdc_postgres_static_FOUND OR lockdc_postgres_shared_FOUND
+     OR TARGET lockdc::postgres_static OR TARGET lockdc::postgres_shared)
+    message(FATAL_ERROR "A rejected PostgreSQL SDK exposed a provider target")
+  endif()
+  if(NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI.*lockdc::shared")
+    message(FATAL_ERROR "The rejected lookup did not report the incompatible shared core ABI")
+  endif()
+  set(lockdc_postgres_DIR "${static_provider}/lib/cmake/lockdc_postgres")
+endif()
+find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG REQUIRED
+  COMPONENTS static OPTIONAL_COMPONENTS shared)
+if(NOT lockdc_postgres_static_FOUND OR NOT TARGET lockdc::postgres_static
+   OR TARGET lockdc::postgres_shared OR lockdc_postgres_shared_FOUND)
+  message(FATAL_ERROR "Only the PostgreSQL static component should be available")
+endif()
+if(scenario STREQUAL "lookup-retry")
+  get_target_property(selected_archive lockdc::postgres_static IMPORTED_LOCATION)
+  if(NOT selected_archive STREQUAL "${static_provider}/lib/liblockdc_postgres.a")
+    message(FATAL_ERROR "Second lookup selected the wrong static archive: ${selected_archive}")
+  endif()
+elseif(scenario STREQUAL "wrong-shared")
+  find_package(lockdc_postgres "${LOCKDC_SDK_FLOOR}" CONFIG QUIET COMPONENTS shared)
+  if(lockdc_postgres_FOUND OR TARGET lockdc::postgres_shared
+     OR NOT lockdc_postgres_NOT_FOUND_MESSAGE MATCHES "core ABI.*lockdc::shared")
+    message(FATAL_ERROR "Required shared component did not report its incompatible core ABI")
+  endif()
+endif()
+]=])
+set(abi_failures "")
+foreach(scenario wrong-core wrong-static static-only wrong-shared build-interface no-common-variant lookup-retry)
+  set(core_prefix "${core_sdk}")
+  set(provider_prefix "${sdk}")
+  if(scenario STREQUAL "wrong-core")
+    set(core_prefix "${wrong_abi_sdk}")
+  elseif(scenario STREQUAL "no-common-variant")
+    set(core_prefix "${shared_core}")
+    set(provider_prefix "${static_provider}")
+  elseif(scenario STREQUAL "static-only")
+    set(provider_prefix "${static_provider}")
+  endif()
+  execute_process(COMMAND "${CMAKE_COMMAND}" -S "${root}/abi-probe" -B "${root}/abi-${scenario}"
+      "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+      "-DCMAKE_PREFIX_PATH=${prefixes}" "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
+      "-Dlockdc_ROOT=${core_sdk}" "-Dlockdc_DIR=${core_prefix}/lib/cmake/lockdc"
+      "-Dlockdc_postgres_DIR=${provider_prefix}/lib/cmake/lockdc_postgres"
+      "-Dexpected_core_config=${core_prefix}/lib/cmake/lockdc/lockdcConfig.cmake"
+      "-Dwrong_core_include=${wrong_abi_sdk}/include" "-Dstatic_provider=${static_provider}"
+      "-Dscenario=${scenario}"
+      RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
+  if(NOT rc EQUAL 0)
+    string(APPEND abi_failures "\n${scenario}:\n${output}\n${error}")
+  endif()
+endforeach()
+if(abi_failures)
+  message(FATAL_ERROR "PostgreSQL core ABI checks failed\n${abi_failures}")
+endif()
+
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${root}/build" --parallel 1
     RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT rc EQUAL 0)

@@ -182,13 +182,7 @@ if(lockdc_config_text MATCHES "atomic")
     endif()
 endif()
 
-string(REGEX MATCH "(^|\n)Requires: pslog lonejson libcurl libssh2 openssl libnghttp2 zlib liblql(\n|$)"
-    lockdc_pkgconfig_public_requires_match "${lockdc_pkgconfig_text}")
-if(NOT lockdc_pkgconfig_public_requires_match)
-    message(FATAL_ERROR
-        "release tarball pkg-config metadata must expose shared-link dependency packages through Requires\n"
-        "pkg-config:\n${lockdc_pkgconfig_text}")
-endif()
+lockdc_assert_core_pkgconfig_requires("${release_prefix}/lib/pkgconfig/lockdc.pc")
 
 string(REGEX MATCH "(^|\n)Libs: ([^\n]*)" lockdc_pkgconfig_public_libs_line
     "${lockdc_pkgconfig_text}")

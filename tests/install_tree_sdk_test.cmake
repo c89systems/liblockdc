@@ -112,13 +112,7 @@ if(lockdc_config_text MATCHES "atomic")
     endif()
 endif()
 
-string(REGEX MATCH "(^|\n)Requires: pslog lonejson libcurl libssh2 openssl libnghttp2 zlib liblql(\n|$)"
-    lockdc_pkgconfig_public_requires_match "${lockdc_pkgconfig_text}")
-if(NOT lockdc_pkgconfig_public_requires_match)
-    message(FATAL_ERROR
-        "installed pkg-config metadata must expose shared-link dependency packages through Requires\n"
-        "pkg-config:\n${lockdc_pkgconfig_text}")
-endif()
+lockdc_assert_core_pkgconfig_requires("${install_prefix}/lib/pkgconfig/lockdc.pc")
 
 string(REGEX MATCH "(^|\n)Libs: ([^\n]*)" lockdc_pkgconfig_public_libs_line
     "${lockdc_pkgconfig_text}")
@@ -219,7 +213,25 @@ if(NOT "${LOCKDC_BOOTLIN_RUNTIME_LOADER}" STREQUAL "")
     endforeach()
 endif()
 
-find_package(lockdc CONFIG REQUIRED)
+set(lockdc_search CONFIG PATHS "${LOCKDC_SDK_PREFIX}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+if(LOCKDC_SDK_FLOOR VERSION_GREATER "0.31.0")
+    find_package(lockdc 0.31.0...<99.0.0 QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted a version range below its compatibility floor")
+    endif()
+endif()
+if(LOCKDC_SDK_FLOOR VERSION_LESS LOCKDC_SDK_VERSION)
+    find_package(lockdc ${LOCKDC_SDK_FLOOR}...<${LOCKDC_SDK_VERSION} QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted a version range that excludes the SDK")
+    endif()
+    find_package(lockdc ${LOCKDC_SDK_FLOOR} EXACT QUIET ${lockdc_search})
+    if(lockdc_FOUND)
+        message(FATAL_ERROR "lockdc accepted an exact request for an older SDK")
+    endif()
+endif()
+find_package(lockdc ${LOCKDC_SDK_VERSION} EXACT REQUIRED ${lockdc_search})
+find_package(lockdc ${LOCKDC_SDK_FLOOR}...<99.0.0 REQUIRED ${lockdc_search})
 
 function(lockdc_assert_no_raw_dependency_links target_name)
     get_target_property(link_items "${target_name}" INTERFACE_LINK_LIBRARIES)
@@ -343,6 +355,9 @@ set(lockdc_consumer_configure_command
     "-DCMAKE_C_FLAGS_DEBUG=${LOCKDC_C_FLAGS_DEBUG}"
     "-DCMAKE_PREFIX_PATH=${lockdc_consumer_prefix_path_arg}"
     "-Dlockdc_DIR=${install_prefix}/lib/cmake/lockdc"
+    "-DLOCKDC_SDK_PREFIX=${install_prefix}"
+    "-DLOCKDC_SDK_VERSION=${LOCKDC_VERSION}"
+    "-DLOCKDC_SDK_FLOOR=${LOCKDC_COMPATIBLE_SINCE}"
     "-DCURL_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/CURL"
     "-DOpenSSL_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/OpenSSL"
     "-DZLIB_DIR=${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/cmake/zlib"
@@ -410,6 +425,35 @@ set(lockdc_pkgconfig_path_entries
     "${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/pkgconfig"
     "${LOCKDC_EXTERNAL_ROOT}/liblql/install/lib/pkgconfig")
 string(JOIN ":" lockdc_pkgconfig_path ${lockdc_pkgconfig_path_entries})
+
+# Restrict discovery to the installed SDK, its dependencies and a lonejson
+# metadata fixture so the host cannot satisfy the below-floor case.
+set(version_probe "${test_root}/pkgconfig-dependency-version")
+file(MAKE_DIRECTORY "${version_probe}")
+set(version_probe_path ${lockdc_pkgconfig_path_entries})
+list(REMOVE_ITEM version_probe_path "${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/pkgconfig")
+string(JOIN ":" version_probe_path "${version_probe}" ${version_probe_path})
+foreach(version 0.49.0 0.50.0 0.53.1)
+    file(WRITE "${version_probe}/lonejson.pc"
+        "Name: lonejson\nDescription: lonejson version probe\nVersion: ${version}\n")
+    foreach(mode shared static)
+        set(mode_args)
+        if(mode STREQUAL "static")
+            set(mode_args --static)
+        endif()
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=PKG_CONFIG_PATH
+            "PKG_CONFIG_LIBDIR=${version_probe_path}"
+            "${LOCKDC_PKG_CONFIG_BIN}" ${mode_args} --exists --print-errors lockdc
+            RESULT_VARIABLE rc ERROR_VARIABLE error)
+        if(version VERSION_LESS 0.50.0)
+            if(rc EQUAL 0 OR NOT error MATCHES "lonejson")
+                message(FATAL_ERROR "pkg-config ${mode} did not reject lonejson ${version}: ${error}")
+            endif()
+        elseif(NOT rc EQUAL 0)
+            message(FATAL_ERROR "pkg-config ${mode} rejected lonejson ${version}: ${error}")
+        endif()
+    endforeach()
+endforeach()
 
 set(lockdc_pkgconfig_shared_consumer "${consumer_bin_dir}/lockdc_install_tree_pkgconfig_shared")
 execute_process(

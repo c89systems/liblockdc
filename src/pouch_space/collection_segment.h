@@ -1,6 +1,7 @@
 #ifndef POUCH_SPACE_COLLECTION_SEGMENT_H
 #define POUCH_SPACE_COLLECTION_SEGMENT_H
 
+#include "lc_collection_catalog_record.h"
 #include "lc_collection_storage.h"
 #include "lc_pouch_record_io.h"
 #include "owned.h"
@@ -30,6 +31,14 @@ int ps_collection_segment_view(ps_space *, ps_key, const ps_ref *,
 void ps_collection_segment_retain(ps_collection_segment *);
 void ps_collection_segment_close(ps_collection_segment *);
 lc_pouch_record_io ps_collection_segment_io(ps_collection_segment *);
+/* Offline transforms can borrow the source or destination metadata scope
+ * while the scratch space owns the physical segment. NULL selects clear
+ * record metadata. Set before using the segment I/O. */
+void ps_collection_segment_metadata_scope(ps_collection_segment *, ps_space *);
+int ps_collection_identity_write(ps_collection_segment *, uint64_t owner,
+                                 const char *id, const char *name, lc_error *);
+int ps_collection_identity_read(ps_collection_segment *, uint64_t owner,
+                                char *id, char *name, lc_error *);
 /* Retained logical-engine capability; its caller still retains the root. */
 void ps_collection_segment_bind(ps_collection_segment *,
                                 lc_collection_segment *);

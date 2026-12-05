@@ -22,6 +22,7 @@ enum ps_namespace_append_mode {
   PS_APPEND_MAINTENANCE,
   PS_APPEND_MAINTENANCE_PREFIX,
   PS_APPEND_FRAMED_PREFIX,
+  PS_APPEND_IMPORT_PREFIX,
   PS_APPEND_METADATA
 };
 typedef struct ps_namespace_status {
@@ -30,6 +31,10 @@ typedef struct ps_namespace_status {
   uint64_t checkpoint_keys, pending_keys, pending_metadata_bytes;
   uint64_t bound_segments, bound_bodies, pending_retirements;
 } ps_namespace_status;
+/* Physical replay metadata is local to this container. */
+#define PS_NAMESPACE_HISTORY_CUT_MARKER                                        \
+  "\xff"                                                                       \
+  "history-cut"
 typedef struct ps_namespace_source {
   const char *leaf;
   unsigned int kind;
@@ -186,10 +191,13 @@ void ps_namespace_read_close(ps_namespace_window *);
  * callback error stops a visit without consuming the view; the next visit
  * starts at the captured beginning again. */
 int ps_namespace_view_open(ps_namespace *, ps_namespace_view **, lc_error *);
-/* All bound canonical ranges still retained for a registered history reader.
- * Visit returns the original sequence of records without checkpoint slots. */
-int ps_namespace_history_view_open(ps_namespace *, ps_namespace_view **,
-                                   lc_error *);
+/* Retained canonical ranges for a registered history reader. An acknowledged
+ * checkpoint can bound the start. Retained checkpoint records fill pending
+ * gaps in the stream sequence and use segment zero. An unaccounted pending
+ * sequence aborts the visit. */
+int ps_namespace_history_view_open(ps_namespace *,
+                                   lc_pouch_generation acknowledged,
+                                   ps_namespace_view **, lc_error *);
 int ps_namespace_state_view_open(ps_namespace *, ps_namespace_view **,
                                  lc_error *);
 int ps_namespace_refresh_state(ps_namespace *,

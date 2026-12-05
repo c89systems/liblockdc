@@ -19,7 +19,8 @@ int ps_backup_state_import(ps_backup_archive *, lc_pouch *, ps_namespace *,
                            lc_error *);
 int ps_backup_state_copy(lc_pouch_crypto *source, lc_pouch_record_io input,
                          lc_pouch *target, ps_namespace *, const char *ns,
-                         const lc_pouch_state_entry *, lc_error *);
+                         const lc_pouch_state_entry *, int preserve_lease,
+                         lc_error *);
 int ps_backup_state_skip(ps_backup_archive *, const lc_pouch_state_entry *,
                          lc_error *);
 

@@ -19,7 +19,7 @@ lua_script="$4"
 lua_bin="${LOCKDC_LUA_BIN:?LOCKDC_LUA_BIN must name the project-built Bootlin Lua runner}"
 luarocks_bin="${LOCKDC_LUAROCKS_BIN:-luarocks}"
 lua_version="${LOCKDC_LUA_VERSION:-5.5}"
-lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-https://github.com/c89systems/lonejson/releases/download/v0.50.0/lonejson-0.50.0-1.src.rock}"
+lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-https://github.com/c89systems/lonejson/releases/download/v0.53.0/lonejson-0.53.0-1.src.rock}"
 luarocks_build_root="${LOCKDC_LUAROCKS_BUILD_ROOT:-${tree_dir}/.luarocks-build}"
 luarocks_workdir="${LOCKDC_LUAROCKS_WORKDIR:-$PWD}"
 run_lua_smoke="${LOCKDC_RUN_LUA_SMOKE:-1}"
@@ -49,6 +49,12 @@ require_path "$luarocks_workdir"
 lockdc_assert_generated_path "$luarocks_workdir" "$tree_dir"
 lockdc_assert_generated_path "$luarocks_workdir" "$luarocks_build_root"
 if [ "$mode" != run ]; then
+  archive_cache=${CPKT_DEPENDENCY_CACHE:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/cpkt/deps}
+  if [[ "$archive_cache" != /* ]] ||
+     lockdc_assert_generated_path "$luarocks_workdir" "$archive_cache" 2>/dev/null; then
+    printf 'LuaRocks validation requires CPKT_DEPENDENCY_CACHE to use the declared shared cpkt archive cache: %s\n' "$archive_cache" >&2
+    exit 1
+  fi
   luarocks_cc="${LOCKDC_LUAROCKS_CC:?LOCKDC_LUAROCKS_CC must name the selected Bootlin C compiler}"
   luarocks_cflags="${LOCKDC_LUAROCKS_CFLAGS:?LOCKDC_LUAROCKS_CFLAGS must contain the selected Bootlin C flags}"
   luarocks_lua_incdir="${LOCKDC_LUAROCKS_LUA_INCDIR:?LOCKDC_LUAROCKS_LUA_INCDIR must name the cpkt Lua headers}"

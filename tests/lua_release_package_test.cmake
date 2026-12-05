@@ -294,10 +294,10 @@ if(NOT lockdc_lua_expected_manifest STREQUAL lockdc_lua_actual_manifest)
         "expected:\n  ${lockdc_lua_expected_manifest_text}\n"
         "actual:\n  ${lockdc_lua_actual_manifest_text}")
 endif()
-string(FIND "${lockdc_lua_inner_rockspec_text}" "\"lonejson == 0.50.0-1\"" inner_lonejson_index)
+string(FIND "${lockdc_lua_inner_rockspec_text}" "\"lonejson >= 0.51.0-1\"" inner_lonejson_index)
 if(inner_lonejson_index EQUAL -1)
     message(FATAL_ERROR
-        "Lua source rock embedded rockspec is missing the pinned lonejson dependency\n"
+        "Lua source rock embedded rockspec is missing the lonejson minimum version\n"
         "rockspec:\n${lockdc_lua_inner_rockspec_text}")
 endif()
 
@@ -307,7 +307,7 @@ foreach(required_snippet
     "version = \"${LOCKDC_VERSION}-1\""
     "url = \"git+https://github.com/c89systems/liblockdc.git\""
     "tag = \"v${LOCKDC_VERSION}\""
-    "\"lonejson == 0.50.0-1\""
+    "\"lonejson >= 0.51.0-1\""
     "scripts/build_lua_rock.sh"
 )
     string(FIND "${lockdc_lua_rockspec_text}" "${required_snippet}" snippet_index)
@@ -319,7 +319,7 @@ foreach(required_snippet
 endforeach()
 
 foreach(stale_snippet
-    "lonejson == 0.41.0-1"
+    "lonejson =="
     "https://github.com/c89systems/lonejson/releases/download/v0.41.0/lonejson-0.41.0-1.src.rock"
 )
     string(FIND "${lockdc_lua_rockspec_text}" "${stale_snippet}" standalone_stale_index)

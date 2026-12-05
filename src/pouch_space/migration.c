@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "migration.h"
 #include "application_guard.h"
+#include "backup_root.h"
 #include "backup_stage.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_internal.h"
@@ -20,6 +21,9 @@
 #ifdef __linux__
 #include <linux/fs.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
+#elif defined(__APPLE__)
+#include <sys/acl.h>
 #endif
 
 typedef struct migration_path {
@@ -28,6 +32,10 @@ typedef struct migration_path {
 } migration_path;
 
 static int lock_destination(const migration_path *, int *, lc_error *);
+static const char creation_stage_prefix[] = ".pouch-create-";
+static int stage_open(const char *, const lc_allocator *, const char *,
+                      int destination_locked, int preserve_access,
+                      ps_backup_stage **, lc_error *);
 
 #ifdef LOCKDC_TEST_BUILD
 void (*ps_migration_test_hook)(const char *phase);
@@ -425,6 +433,7 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
   published_root_name new_path = {0};
   struct stat current, parent;
   lc_pouch *source = NULL, *target = NULL;
+  ps_backup_stage *scratch = NULL;
   lc_pouch_open_options source_options;
   ps_pouch_state_options private_options;
   ps_space *space;
@@ -486,6 +495,9 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
   }
   if (rc == LC_OK)
     rc = legacy_candidate(stage, original, e);
+  if (rc == LC_OK && source && lc_pouch_crypto_enabled(source->crypto)) {
+    rc = stage_open(paths->root, a, creation_stage_prefix, 1, 0, &scratch, e);
+  }
   if (rc == LC_OK) {
     candidate_owned = 1;
     private_options.logical = source_options;
@@ -496,9 +508,15 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
     rc = ps_pouch_state_open(stage, 1, a, &private_options, &target, e);
   }
   if (rc == LC_OK && source)
-    rc = ps_pouch_import_legacy(source, target, e);
+    rc = ps_pouch_import_legacy(
+        source, target, scratch ? ps_backup_stage_workspace(scratch) : NULL, e);
   if (rc == LC_OK && source && source->legacy_state_format)
     rc = lc_pouch_control_migration_import(source, target, e);
+  if (scratch) {
+    int cleaned = ps_backup_stage_close(scratch, rc == LC_OK ? e : NULL);
+    if (rc == LC_OK)
+      rc = cleaned;
+  }
   if (rc == LC_OK) {
     space = ps_root_space(ps_pouch_state_root(target));
     rc = write_receipt(space, token, e);
@@ -513,6 +531,10 @@ static int migrate(const migration_path *paths, ps_pouch_state_options *options,
     ps_pouch_state_options ready = *options;
     ready.defer_workers = 1;
     rc = ps_pouch_state_open(stage, 0, a, &ready, &target, e);
+    if (rc == LC_OK && lc_pouch_crypto_enabled(target->crypto) &&
+        !ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(target))))
+      rc = failure(e, LC_ERR_PROTOCOL, NULL,
+                   "legacy import did not seal the candidate", stage);
   }
   if (rc == LC_OK)
     rc = prepare_root_name(target, paths->root, &new_path, e);
@@ -573,7 +595,9 @@ static int existing_root(const char *path, const lc_allocator *allocator,
                          lc_error *e) {
   ps_pouch_state_options exclusive = *options;
   lc_pouch *temporary = NULL;
-  int rc = ps_pouch_state_open(path, 0, allocator, options, out, e);
+  int rc;
+  boundary("existing-root-open");
+  rc = ps_pouch_state_open(path, 0, allocator, options, out, e);
   if (!e->server_code ||
       strcmp(e->server_code, "pouch_root_conversion_exclusive"))
     return rc;
@@ -659,6 +683,14 @@ static int staging_sibling(const migration_path *paths, const char *prefix,
                         "cannot allocate pouch staging path", paths->root);
 }
 
+static int staging_lock_access(const char *path, lc_error *error) {
+  return failure(error, LC_ERR_TRANSPORT, "pouch_staging_lock_access",
+                 "stop all Pouch clients, then set the existing staging "
+                 "lock's owner to the service account and its mode to 0600 "
+                 "without replacing the file",
+                 path);
+}
+
 /* Keep the regular lock inode at its pathname after close. A waiter can still
  * hold it while another opener starts, and the destination itself may be
  * absent or replaced. The byte-range lock is visible to other NFS clients. */
@@ -673,14 +705,24 @@ static int lock_destination(const migration_path *paths, int *locked,
   if (rc != LC_OK)
     return rc;
   fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-  if (fd < 0 || fstat(fd, &held) != 0)
+  if (fd < 0) {
+    int reason = errno;
+    if ((reason == EACCES || reason == EPERM) && lstat(path, &held) == 0 &&
+        S_ISREG(held.st_mode) && held.st_nlink == 1 && held.st_size == 0)
+      rc = staging_lock_access(path, error);
+    else
+      rc = failure(error, LC_ERR_TRANSPORT, NULL,
+                   "cannot open pouch staging lock", strerror(reason));
+  } else if (fstat(fd, &held) != 0)
     rc = failure(error, LC_ERR_TRANSPORT, NULL,
                  "cannot open pouch staging lock", strerror(errno));
-  else if (!S_ISREG(held.st_mode) || held.st_uid != geteuid() ||
-           (held.st_mode & 0077) || held.st_nlink != 1 || held.st_size != 0)
+  else if (!S_ISREG(held.st_mode) || (held.st_mode & 0077) ||
+           held.st_nlink != 1 || held.st_size != 0)
     rc = failure(error, LC_ERR_INVALID, "pouch_staging_lock_layout",
                  "pouch staging lock must be a private empty regular file",
                  path);
+  else if (held.st_uid != geteuid() || (held.st_mode & 0600) != 0600)
+    rc = staging_lock_access(path, error);
   if (rc == LC_OK) {
     request.l_type = F_WRLCK;
     request.l_whence = SEEK_SET;
@@ -772,8 +814,11 @@ static int clear_creation_store(int fd, const char *directory, const char *leaf,
                ? LC_OK
                : failure(error, LC_ERR_TRANSPORT, NULL,
                          "cannot inspect staged pouch store", directory);
-  if (!*marked || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
-      (info.st_mode & 0077) ||
+  /* The marked private directory still controls a replacement inode after
+   * it receives the original file's owner and permissions. */
+  if (!*marked || !S_ISREG(info.st_mode) ||
+      (strcmp(leaf, "upgrade") &&
+       (info.st_uid != geteuid() || (info.st_mode & 0077))) ||
       (info.st_nlink != 1 &&
        (info.st_nlink != 2 || !published || lstat(published, &target) != 0 ||
         target.st_dev != info.st_dev || target.st_ino != info.st_ino)))
@@ -856,10 +901,10 @@ static int prepare_creation(const migration_path *paths,
   char *directory;
   struct stat info;
   int lock = -1, fd = -1, marked, rc;
-  rc = staging_sibling(paths, ".pouch-create-", &directory, error);
+  rc = staging_sibling(paths, creation_stage_prefix, &directory, error);
   if (rc != LC_OK)
     return rc;
-  /* A normal open only probes for cleanup left by first creation. */
+  /* First creation and metadata upgrades share this private destination. */
   if (!create && lstat(directory, &info) != 0) {
     rc = errno == ENOENT
              ? LC_OK
@@ -874,6 +919,10 @@ static int prepare_creation(const migration_path *paths,
   if (rc == LC_OK && fd >= 0) {
     rc = clear_creation_store(fd, directory, "store", paths->root, &marked,
                               error);
+    if (rc == LC_OK)
+      rc = clear_creation_store(fd, directory, "work", NULL, &marked, error);
+    if (rc == LC_OK)
+      rc = clear_creation_store(fd, directory, "upgrade", NULL, &marked, error);
     if (rc == LC_OK) {
       lc_error *cleanup_error;
       int cleaned;
@@ -914,11 +963,13 @@ static int prepare_creation(const migration_path *paths,
 struct ps_backup_stage {
   migration_path paths;
   char *directory, *candidate, *workspace;
-  int lock, fd, marked, owned, force;
+  const char *leaf;
+  int lock, fd, marked, owned, force, preserve_access;
 };
 
-int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
-                         ps_backup_stage **out, lc_error *e) {
+static int stage_open(const char *path, const lc_allocator *allocator,
+                      const char *prefix, int destination_locked,
+                      int preserve_access, ps_backup_stage **out, lc_error *e) {
   ps_backup_stage *stage;
   int rc;
   *out = NULL;
@@ -927,15 +978,17 @@ int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
     return failure(e, LC_ERR_NOMEM, NULL, "cannot allocate Pouch backup stage",
                    path);
   stage->lock = stage->fd = -1;
+  stage->preserve_access = preserve_access;
+  stage->leaf = preserve_access ? "upgrade" : "store";
   rc = paths_open(&stage->paths, allocator, path, e);
   if (rc == LC_OK)
-    rc = staging_sibling(&stage->paths, ".pouch-backup-", &stage->directory, e);
-  if (rc == LC_OK)
+    rc = staging_sibling(&stage->paths, prefix, &stage->directory, e);
+  if (rc == LC_OK && !destination_locked)
     rc = lock_destination(&stage->paths, &stage->lock, e);
   if (rc == LC_OK)
     rc = open_creation_directory(stage->directory, 1, &stage->fd, e);
   if (rc == LC_OK) {
-    rc = clear_creation_store(stage->fd, stage->directory, "store",
+    rc = clear_creation_store(stage->fd, stage->directory, stage->leaf,
                               stage->paths.root, &stage->marked, e);
     if (rc == LC_OK)
       rc = clear_creation_store(stage->fd, stage->directory, "work", NULL,
@@ -945,7 +998,8 @@ int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
   if (rc == LC_OK)
     rc = ensure_creation_marker(stage->fd, stage->directory, &stage->marked, e);
   if (rc == LC_OK) {
-    stage->candidate = lc_pouch_path_join(allocator, stage->directory, "store");
+    stage->candidate =
+        lc_pouch_path_join(allocator, stage->directory, stage->leaf);
     stage->workspace = lc_pouch_path_join(allocator, stage->directory, "work");
     if (!stage->candidate || !stage->workspace)
       rc = failure(e, LC_ERR_NOMEM, NULL, "cannot allocate backup candidate",
@@ -956,6 +1010,11 @@ int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
   else
     (void)ps_backup_stage_close(stage, NULL);
   return rc;
+}
+
+int ps_backup_stage_open(const char *path, const lc_allocator *allocator,
+                         ps_backup_stage **out, lc_error *e) {
+  return stage_open(path, allocator, ".pouch-backup-", 0, 0, out, e);
 }
 
 const char *ps_backup_stage_candidate(const ps_backup_stage *stage) {
@@ -1003,6 +1062,122 @@ int ps_backup_stage_publish(ps_backup_stage *stage, lc_error *e) {
   return rc == LC_OK ? sync_backup_publication(stage, e) : rc;
 }
 
+static int access_failure(lc_error *e) {
+  return failure(e, LC_ERR_TRANSPORT, "pouch_upgrade_access",
+                 "cannot preserve Pouch store access policy", strerror(errno));
+}
+
+#ifdef __linux__
+static int read_access_attribute(int fd, const char *name,
+                                 unsigned char **bytes, size_t *length,
+                                 lc_error *e) {
+  ssize_t actual, size = fgetxattr(fd, name, NULL, 0);
+  *length = 0;
+  *bytes = NULL;
+  if (size < 0)
+    return errno == ENODATA || errno == ENOTSUP ? LC_OK : access_failure(e);
+  if (!size)
+    return LC_OK;
+  *bytes = lc_alloc_with_allocator(NULL, (size_t)size);
+  if (!*bytes)
+    return failure(e, LC_ERR_NOMEM, "pouch_upgrade_access",
+                   "cannot allocate Pouch store access policy", NULL);
+  actual = fgetxattr(fd, name, *bytes, (size_t)size);
+  if (actual != size) {
+    if (actual >= 0)
+      errno = EIO;
+    return access_failure(e);
+  }
+  *length = (size_t)size;
+  return LC_OK;
+}
+
+static int copy_access_attribute(int source, int target, const char *name,
+                                 lc_error *e) {
+  unsigned char *original = NULL, *actual = NULL;
+  size_t bytes = 0, current = 0;
+  int rc = read_access_attribute(source, name, &original, &bytes, e);
+  if (rc == LC_OK)
+    rc = read_access_attribute(target, name, &actual, &current, e);
+  if (rc == LC_OK &&
+      (bytes != current || (bytes && memcmp(original, actual, bytes)))) {
+    if ((bytes ? fsetxattr(target, name, original, bytes, 0)
+               : fremovexattr(target, name)) != 0)
+      rc = access_failure(e);
+    lc_free_with_allocator(NULL, actual);
+    actual = NULL;
+    if (rc == LC_OK)
+      rc = read_access_attribute(target, name, &actual, &current, e);
+    if (rc == LC_OK &&
+        (bytes != current || (bytes && memcmp(original, actual, bytes)))) {
+      errno = EIO;
+      rc = access_failure(e);
+    }
+  }
+  lc_free_with_allocator(NULL, original);
+  lc_free_with_allocator(NULL, actual);
+  return rc;
+}
+#elif defined(__APPLE__)
+static int copy_extended_acl(int source, int target, lc_error *e) {
+  acl_t acl = acl_get_fd_np(source, ACL_TYPE_EXTENDED);
+  int rc = LC_OK;
+  if (!acl && errno != ENOENT && errno != ENOTSUP)
+    return access_failure(e);
+  if (!acl) {
+    acl_t inherited = acl_get_fd_np(target, ACL_TYPE_EXTENDED);
+    if (!inherited)
+      return errno == ENOENT || errno == ENOTSUP ? LC_OK : access_failure(e);
+    acl_free(inherited);
+    acl = acl_init(0);
+  }
+  if (!acl || acl_set_fd_np(target, acl, ACL_TYPE_EXTENDED) != 0)
+    rc = access_failure(e);
+  if (acl)
+    acl_free(acl);
+  return rc;
+}
+#endif
+
+static int preserve_access(int source, const struct stat *original,
+                           const ps_backup_stage *stage, lc_error *e) {
+  struct stat actual;
+  mode_t mode = original->st_mode & 07777;
+  int rc = LC_OK;
+  int target = openat(stage->fd, stage->leaf, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (target < 0)
+    return access_failure(e);
+  if (fstat(target, &actual) != 0 ||
+      ((actual.st_uid != original->st_uid ||
+        actual.st_gid != original->st_gid) &&
+       fchown(target, original->st_uid, original->st_gid) != 0) ||
+      fchmod(target, mode) != 0)
+    rc = access_failure(e);
+#ifdef __linux__
+  if (rc == LC_OK)
+    rc = copy_access_attribute(source, target, "system.posix_acl_access", e);
+  if (rc == LC_OK)
+    rc = copy_access_attribute(source, target, "system.nfs4_acl", e);
+  if (rc == LC_OK)
+    rc = copy_access_attribute(source, target, "security.selinux", e);
+#elif defined(__APPLE__)
+  if (rc == LC_OK)
+    rc = copy_extended_acl(source, target, e);
+#endif
+  if (rc == LC_OK && fstat(target, &actual) != 0)
+    rc = access_failure(e);
+  if (rc == LC_OK &&
+      ((actual.st_mode & 07777) != mode || actual.st_uid != original->st_uid ||
+       actual.st_gid != original->st_gid)) {
+    errno = EIO;
+    rc = access_failure(e);
+  }
+  if (rc == LC_OK && fsync(target) != 0)
+    rc = access_failure(e);
+  close(target);
+  return rc;
+}
+
 static int install_candidate(int fd, void *arg, lc_error *e) {
   ps_backup_stage *stage = arg;
   struct stat original, current;
@@ -1014,6 +1189,12 @@ static int install_candidate(int fd, void *arg, lc_error *e) {
   if (original.st_nlink != 1)
     return failure(e, LC_ERR_INVALID, "pouch_restore_target_links",
                    "Pouch restore requires a destination with one link", path);
+  if (stage->preserve_access) {
+    int rc = preserve_access(fd, &original, stage, e);
+    if (rc != LC_OK)
+      return rc;
+    boundary("metadata-access-ready");
+  }
   return ps_application_guard_replace(fd, stage->candidate, path, stage->force,
                                       e);
 }
@@ -1034,7 +1215,7 @@ int ps_backup_stage_close(ps_backup_stage *stage, lc_error *e) {
     return LC_OK;
   a = stage->paths.allocator;
   if (stage->owned) {
-    rc = clear_creation_store(stage->fd, stage->directory, "store",
+    rc = clear_creation_store(stage->fd, stage->directory, stage->leaf,
                               stage->paths.root, &stage->marked, e);
     if (rc == LC_OK)
       rc = clear_creation_store(stage->fd, stage->directory, "work", NULL,
@@ -1056,12 +1237,99 @@ int ps_backup_stage_close(ps_backup_stage *stage, lc_error *e) {
   return rc;
 }
 
+static int rewrite_metadata(lc_pouch *source, const char *path,
+                            const char *workspace,
+                            const lc_allocator *allocator,
+                            const ps_pouch_state_options *requested,
+                            ps_backup_view **view, lc_pouch **out,
+                            lc_error *e) {
+  ps_pouch_state_options target_options = {0};
+  lc_pouch *target = NULL;
+  int rc;
+  target_options.logical.single_writer_set = 1;
+  target_options.logical.single_writer = 1;
+  target_options.logical.query_indexing_enabled_set = 1;
+  target_options.logical.background_compaction_enabled_set = 1;
+  target_options.logical.compression =
+      requested->logical.compression
+          ? lc_pouch_compression_option(&requested->logical)
+          : source->compression;
+  target_options.logical.segment_target_bytes = source->segment_target_bytes;
+  target_options.crypto_source = source->crypto;
+  target_options.grow_on_write = 1;
+  target_options.defer_workers = 1;
+  target_options.seal_metadata = 1;
+  rc = ps_backup_view_upgrade(
+      source,
+      strcmp(target_options.logical.compression, source->compression) != 0,
+      view, e);
+  if (rc == LC_OK)
+    rc = ps_pouch_state_open(path, 1, allocator, &target_options, &target, e);
+  if (rc == LC_OK)
+    rc = ps_backup_root_seed(source, *view, target, workspace, 1, e);
+  if (rc == LC_OK)
+    rc = ps_checkpoint(ps_root_space(ps_pouch_state_root(target)), e);
+  lc_pouch_close(target);
+  if (rc == LC_OK)
+    rc = ps_pouch_state_open(path, 0, allocator, &target_options, out, e);
+  if (rc == LC_OK &&
+      !ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(*out))))
+    rc = failure(e, LC_ERR_PROTOCOL, NULL,
+                 "metadata rewrite did not seal the candidate", path);
+  return rc;
+}
+
+int ps_pouch_metadata_upgrade(const char *path, const lc_allocator *allocator,
+                              const ps_pouch_state_options *requested,
+                              lc_error *e) {
+  ps_pouch_state_options source_options = *requested;
+  ps_backup_stage *stage = NULL;
+  ps_backup_view *view = NULL;
+  lc_pouch *source = NULL, *target = NULL;
+  ps_space *space;
+  int rc, cleanup;
+  source_options.logical.single_writer_set = 1;
+  source_options.logical.single_writer = 1;
+  source_options.logical.compression = NULL;
+  source_options.defer_workers = 1;
+  rc = stage_open(path, allocator, creation_stage_prefix, 0, 1, &stage, e);
+  if (rc == LC_OK)
+    rc = ps_pouch_state_open(path, 0, allocator, &source_options, &source, e);
+  if (rc != LC_OK)
+    goto done;
+  space = ps_root_space(ps_pouch_state_root(source));
+  if (ps_space_metadata_sealed(space))
+    goto done;
+  if (!lc_pouch_crypto_enabled(source->crypto)) {
+    rc = failure(e, LC_ERR_INVALID, "pouch_root_crypto_mismatch",
+                 "metadata upgrade requires an encrypted Pouch store", path);
+    goto done;
+  }
+  boundary("metadata-source-locked");
+  rc = rewrite_metadata(source, ps_backup_stage_candidate(stage),
+                        ps_backup_stage_workspace(stage), allocator, requested,
+                        &view, &target, e);
+  lc_pouch_close(target);
+  if (rc == LC_OK) {
+    boundary("metadata-candidate-ready");
+    rc = ps_backup_stage_replace(stage, space, ps_backup_view_cut(view), 0, e);
+  }
+  if (rc == LC_OK)
+    boundary("metadata-published");
+done:
+  ps_backup_view_close(view);
+  lc_pouch_close(source);
+  cleanup = ps_backup_stage_close(stage, rc == LC_OK ? e : NULL);
+  return rc == LC_OK ? cleanup : rc;
+}
+
 int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
                           const lc_pouch_open_options *logical,
                           int disable_migration, lc_pouch **out,
                           lc_error *error) {
   migration_path paths = {0};
   ps_pouch_state_options options = {0};
+  ps_pouch_state_options discover;
   struct stat info;
   lc_error local = {0};
   char *default_key_file = NULL;
@@ -1075,6 +1343,9 @@ int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
   if (logical)
     options.logical = *logical;
   options.grow_on_write = 1;
+  options.seal_metadata = 1;
+  options.defer_workers = 1;
+  options.disable_migration = disable_migration;
   rc = ps_pouch_validate_open_options(logical, error);
   if (rc == LC_OK)
     rc = paths_open(&paths, allocator, path, error);
@@ -1122,12 +1393,29 @@ int ps_pouch_open_managed(const char *path, const lc_allocator *allocator,
                  paths.root);
   if (rc == LC_OK && !create && !directory) {
     rc = resolve_key(&options.logical, allocator, 0, &default_key_file, error);
+    discover = options;
+    discover.logical.compression = NULL;
     if (rc == LC_OK)
-      rc = existing_root(paths.root, allocator, &options, out, error);
+      rc = existing_root(paths.root, allocator, &discover, out, error);
     if (rc == LC_OK)
       rc = finish_migration(&paths, *out, 0, error);
   }
-  if (rc == LC_OK && (create || directory)) {
+  if (rc == LC_OK && lc_pouch_crypto_enabled((*out)->crypto) &&
+      !ps_space_metadata_sealed(ps_root_space(ps_pouch_state_root(*out)))) {
+    lc_pouch_close(*out);
+    *out = NULL;
+    rc = ps_pouch_metadata_upgrade(paths.root, allocator, &options, error);
+    if (rc == LC_OK)
+      rc = existing_root(paths.root, allocator, &options, out, error);
+  } else if (rc == LC_OK && !create && !directory &&
+             options.logical.compression &&
+             strcmp(lc_pouch_compression_option(&options.logical),
+                    (*out)->compression)) {
+    lc_pouch_close(*out);
+    *out = NULL;
+    rc = existing_root(paths.root, allocator, &options, out, error);
+  }
+  if (rc == LC_OK) {
     rc = lc_pouch_runtime_start_maintenance(*out, error);
     if (rc == LC_OK)
       rc = lc_pouch_runtime_start_indexing(*out, error);

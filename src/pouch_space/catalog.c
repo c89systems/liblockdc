@@ -43,6 +43,11 @@ static ps_entry *named(ps_space *s, uint64_t owner, unsigned int kind,
       return p;
   return NULL;
 }
+static ps_entry **marker_bucket(ps_space *s, uint64_t owner,
+                                unsigned char first) {
+  uint64_t hash = name_hash(owner, PS_CATALOG_MARKER, &first, 1);
+  return &s->catalogs.marker_buckets[hash & (s->catalogs.capacity - 1)];
+}
 static void link_name(ps_space *s, ps_entry *p) {
   ps_catalog_record *r = p->catalog;
   ps_entry **bucket =
@@ -52,6 +57,14 @@ static void link_name(ps_space *s, ps_entry *p) {
   if (r->next)
     r->next->catalog->link = &r->next;
   *bucket = p;
+  if (r->kind == PS_CATALOG_MARKER) {
+    bucket = marker_bucket(s, p->key.owner, r->name[0]);
+    r->marker_next = *bucket;
+    r->marker_link = bucket;
+    if (r->marker_next)
+      r->marker_next->catalog->marker_link = &r->marker_next;
+    *bucket = p;
+  }
   ++s->catalogs.count;
 }
 void ps_catalog_unlink(ps_space *s, ps_entry *p) {
@@ -63,36 +76,37 @@ void ps_catalog_unlink(ps_space *s, ps_entry *p) {
     r->next->catalog->link = r->link;
   r->next = NULL;
   r->link = NULL;
+  if (r->marker_link) {
+    *r->marker_link = r->marker_next;
+    if (r->marker_next)
+      r->marker_next->catalog->marker_link = r->marker_link;
+    r->marker_next = NULL;
+    r->marker_link = NULL;
+  }
   --s->catalogs.count;
 }
 static int reserve_index(ps_space *s, lc_error *e) {
-  ps_entry **buckets, *p, *next;
+  ps_entry **buckets, **previous = s->catalogs.buckets, *p, *next;
   size_t capacity, i, old = s->catalogs.capacity;
   if (old && s->catalogs.count < old - old / 4)
     return LC_OK;
   capacity = old ? old * 2 : 16;
-  if (capacity < old || capacity > (size_t)-1 / sizeof(*buckets))
+  if (capacity < old || capacity > (size_t)-1 / sizeof(*buckets) / 2)
     return cat_error(e, LC_ERR_NOMEM, "catalog name index too large");
-  buckets = lc_calloc_with_allocator(NULL, capacity, sizeof(*buckets));
+  buckets = lc_calloc_with_allocator(NULL, 2 * capacity, sizeof(*buckets));
   if (!buckets)
     return cat_error(e, LC_ERR_NOMEM, "cannot grow catalog name index");
-  for (i = 0; i < old; ++i) {
-    for (p = s->catalogs.buckets[i]; p; p = next) {
-      next = p->catalog->next;
-      p->catalog->next = buckets[p->catalog->hash & (capacity - 1)];
-      buckets[p->catalog->hash & (capacity - 1)] = p;
-    }
-  }
-  lc_free_with_allocator(NULL, s->catalogs.buckets);
   s->catalogs.buckets = buckets;
+  s->catalogs.marker_buckets = buckets + capacity;
   s->catalogs.capacity = capacity;
-  for (i = 0; i < capacity; ++i) {
-    ps_entry **link = &buckets[i];
-    while (*link) {
-      (*link)->catalog->link = link;
-      link = &(*link)->catalog->next;
+  s->catalogs.count = 0;
+  for (i = 0; i < old; ++i) {
+    for (p = previous[i]; p; p = next) {
+      next = p->catalog->next;
+      link_name(s, p);
     }
   }
+  lc_free_with_allocator(NULL, previous);
   return LC_OK;
 }
 static int attach_record(ps_entry *p, unsigned int kind, const void *name,
@@ -137,7 +151,8 @@ int ps_catalog_copy_record(ps_entry *p, const ps_entry *source, lc_error *e) {
   return rc;
 }
 size_t ps_catalog_record_bytes(const ps_entry *p) {
-  return 104 + p->catalog->length + p->catalog->value_length;
+  return PS_CATALOG_RECORD_HEADER + p->catalog->length +
+         p->catalog->value_length;
 }
 void ps_catalog_encode_record(unsigned char *wire, const ps_entry *p) {
   const ps_catalog_record *r = p->catalog;
@@ -351,6 +366,7 @@ enum catalog_publication {
   CATALOG_BOUND,
   CATALOG_IDENTITY,
   CATALOG_STAGED_SEGMENT,
+  CATALOG_STAGED_MARKER,
   CATALOG_STAGED_IDENTITY
 };
 static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
@@ -364,9 +380,10 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
   ps_catalog_info info;
   uint64_t sequence = 0, growth = 0, added = 0, prior, next;
   int marker = kind == PS_CATALOG_MARKER;
+  int staged_marker = publication == CATALOG_STAGED_MARKER;
   int identity =
       publication == CATALOG_IDENTITY || publication == CATALOG_STAGED_IDENTITY;
-  int defer = publication == CATALOG_STAGED_SEGMENT ||
+  int defer = publication == CATALOG_STAGED_SEGMENT || staged_marker ||
               publication == CATALOG_STAGED_IDENTITY;
   int rc, installed = 0, staged = 0;
   if (out)
@@ -394,10 +411,11 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
     old = named(s, owner, kind, name, length);
     head = target ? ps_internal_lookup(s, stream) : NULL;
     if (rc == LC_OK && pending(s, old))
-      rc = cat_error(e, LC_ERR_INVALID, "catalog change in flight; retry");
+      rc = cat_error(e, staged_marker ? LC_ERR_PENDING : LC_ERR_INVALID,
+                     "catalog change in flight; retry");
     if (rc == LC_OK &&
         (expected ? !ref_matches(s, old, expected) : old && !old->deleted))
-      rc = cat_error(e, LC_ERR_INVALID,
+      rc = cat_error(e, staged_marker ? LC_ERR_PENDING : LC_ERR_INVALID,
                      "catalog revision changed; reload binding");
     if (rc == LC_OK && target &&
         (!ref_matches(s, head, target) || head->stream.head->orphan_claimed))
@@ -406,9 +424,14 @@ static int catalog_put(ps_space *s, ps_budget *budget, uint64_t owner,
     if (rc == LC_OK && old && !old->deleted && !old->catalog->stream.kind &&
         old->catalog->kind == PS_CATALOG_NAMESPACE)
       rc = cat_error(e, LC_ERR_INVALID, "namespace ownership is immutable");
-    if (rc == LC_OK)
-      rc = identity ? ps_internal_namespace_token_prepare(s, &staged, e)
-                    : ps_internal_token_range(s, e);
+    if (rc == LC_OK) {
+      if (identity)
+        rc = ps_internal_namespace_token_prepare(s, &staged, e);
+      else if (staged_marker && old && !old->deleted)
+        rc = ps_internal_token_after(s, old->token, e);
+      else
+        rc = ps_internal_token_range(s, e);
+    }
     if (rc == LC_OK && head && !head->stream.head->catalog_refs &&
         !head->stream.head->claim)
       rc = ps_internal_stream_claim(s, head->token, &claim, e);
@@ -491,6 +514,16 @@ int ps_catalog_put_marker(ps_space *s, ps_budget *budget, uint64_t owner,
   return catalog_put(s, budget, owner, PS_CATALOG_MARKER, name, length,
                      expected, stream, NULL, value, value_length, out,
                      CATALOG_BOUND, e);
+}
+int ps_catalog_stage_marker(ps_space *s, ps_budget *budget, uint64_t owner,
+                            const void *name, size_t length,
+                            const ps_ref *expected, const void *value,
+                            size_t value_length, ps_catalog_info *out,
+                            lc_error *e) {
+  ps_key stream = {0};
+  return catalog_put(s, budget, owner, PS_CATALOG_MARKER, name, length,
+                     expected, stream, NULL, value, value_length, out,
+                     CATALOG_STAGED_MARKER, e);
 }
 int ps_catalog_create_namespace(ps_space *s, const void *name, size_t length,
                                 ps_catalog_info *out, lc_error *e) {
@@ -668,6 +701,28 @@ void ps_catalog_view_close(ps_catalog_view *view) {
     ps_internal_collect(s);
   pthread_mutex_unlock(&s->mutex);
   lc_free_with_allocator(NULL, view);
+}
+int ps_catalog_marker_prefix_present(ps_space *s, uint64_t owner,
+                                     unsigned char first, int *out,
+                                     lc_error *e) {
+  ps_coordination_guard *guard;
+  ps_entry *p;
+  uint64_t prefix;
+  int rc;
+  *out = 0;
+  pthread_mutex_lock(&s->mutex);
+  rc = ps_internal_observe_begin(s, &guard, e);
+  prefix = __atomic_load_n(&s->durable_sequence, __ATOMIC_ACQUIRE);
+  if (rc == LC_OK && s->catalogs.capacity)
+    for (p = *marker_bucket(s, owner, first); p; p = p->catalog->marker_next)
+      if (p->key.owner == owner && p->catalog->name[0] == first &&
+          visible(p, prefix, s->peer_durable)) {
+        *out = 1;
+        break;
+      }
+  rc = ps_internal_capture_end(s, guard, rc, e);
+  pthread_mutex_unlock(&s->mutex);
+  return rc;
 }
 static ps_entry *visit_visible(ps_entry *p, uint64_t prefix, uint64_t peer,
                                int local_namespaces) {

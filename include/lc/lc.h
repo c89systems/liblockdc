@@ -369,14 +369,15 @@ typedef struct lc_pouch_settings {
    * pathname and retain it for future opens. */
   int crypto_generate_key_file;
   /* At-rest compression is `"none"` or `"zlib"`. Omission inherits the stored
-   * mode. New roots use `"none"`. A different mode requests conversion under
-   * exclusive ownership. An interrupted conversion resumes on exclusive
-   * reopen. Registered history consumers can block a new container conversion
-   * with `pouch_history_pinned`. */
+   * mode. New roots use `"none"`. For container roots, an empty string also
+   * selects `"none"`. A different mode requests conversion under exclusive
+   * ownership. Registered history consumers can block the change with
+   * `pouch_history_pinned`, including during a metadata upgrade. An
+   * interrupted conversion resumes on exclusive reopen. */
   const char *compression;
-  /* Set to one to reject a legacy directory on `pouch://` open with
-   * `pouch_migration_disabled`. Zero enables in-place migration of eligible
-   * roots. New and existing containers open either way. */
+  /* Set to one to refuse a `pouch://` root that needs migration, with
+   * `pouch_migration_disabled`. Zero enables migration of eligible legacy
+   * directories and containers that need encrypted metadata. */
   int disable_migration;
 } lc_pouch_settings;
 
@@ -391,7 +392,8 @@ void lc_pouch_settings_init(lc_pouch_settings *settings);
  * `unix_socket_path` for Unix-domain-socket transport.
  *
  * `pouch:///var/lib/app/store` opens one local container file and migrates an
- * eligible legacy directory in place. An opt-in multifile build also serves
+ * eligible legacy directory or encrypted v0.32.0 container in place.
+ * An opt-in multifile build also serves
  * `pouch+multifile:///var/lib/app/legacy-root`. Pouch defaults to an exclusive
  * writer. For shared writers, select `LC_POUCH_SETTING_SINGLE_WRITER` in
  * `pouch_settings->set_mask` and set `single_writer=0`, or use the compatible
@@ -495,6 +497,9 @@ typedef struct lc_client_config {
    * (none for new roots). Explicit "none"/"zlib" requests whole-root conversion
    * if different, before open returns. Other writers prevent conversion and
    * the open warns and adopts the stored mode. Conversion errors fail the open.
+   * For single-file roots an empty string is equivalent to "none".
+   * Registered history consumers can block a change with
+   * `pouch_history_pinned`, including during a metadata upgrade.
    * Conversion uses one canonical-file replacement plus recovery metadata;
    * interrupted work resumes before clients are admitted, even with NULL.
    * Consumer service workers retain the mode actually opened.
@@ -5294,11 +5299,16 @@ struct lc_client {
   /* Write a compact checkpoint archive of this single-file Pouch root.
    * The archive path must be absent. NULL options inherit the root key.
    * LC_ERR_PENDING means capture raced with root changes and can be retried.
+   * `pouch_history_unavailable` means a pending consumer revision could not
+   * be verified. No archive is published in that case.
    * A publication sync error can leave the new archive visible. */
   int (*pouch_backup)(lc_client *self, const char *archive_path,
                       const lc_pouch_backup_options *options, lc_error *);
   /* Restore into this single-file Pouch root. Merge replaces matching keys
    * and whole matching collections and retains destination-only data.
+   * Consumers rescan when a merge changes their namespace history. Restore
+   * returns `pouch_history_unavailable` if it cannot verify pending history
+   * for a consumer whose position must be preserved.
    * Clients opened on this pathname follow the cutover on their next root
    * operation. Existing leases and other generation-bound receivers remain
    * fenced. An operation racing the cutover can return pouch_root_replaced.
@@ -5325,9 +5335,14 @@ struct lc_client {
                           lc_pouch_guard **out, lc_error *);
 };
 
-/* Free-function entry points for the corresponding client receiver methods. */
+/* Write a compact archive to an absent path. NULL options inherit the root
+ * key. Unverifiable pending consumer history prevents publication and returns
+ * `pouch_history_unavailable`. See `lc_client::pouch_backup`. */
 int lc_client_pouch_backup(lc_client *, const char *archive_path,
                            const lc_pouch_backup_options *, lc_error *);
+/* Restore an archive by merge, or replace the root with `replace_existing`.
+ * Requested XA IDs are owned by the caller and freed with
+ * `lc_string_list_cleanup()`. See `lc_client::pouch_restore`. */
 int lc_client_pouch_restore(lc_client *, const char *archive_path,
                             const lc_pouch_restore_options *,
                             lc_string_list *affected_xa, lc_error *);
@@ -5577,8 +5592,12 @@ void lc_attachment_delete_all_op_init(lc_attachment_delete_all_op *request);
  * An ordinary `pouch://` open creates or reopens a container file. For an
  * eligible legacy directory, it imports the root under exclusive ownership,
  * publishes the file at the same path, and cleans up the legacy directory.
- * Stop legacy clients and supply the original key before migration.
- * Select `disable_migration` in `lc_pouch_settings` to opt out.
+ * A v0.32.0 encrypted container is also upgraded to encrypt its metadata.
+ * Close existing clients, supply the original key, and allow space for a
+ * second store before upgrading. If required history cannot be verified,
+ * `pouch_history_unavailable` leaves the original store selected.
+ * Select `disable_migration` in `lc_pouch_settings` to opt out with
+ * `pouch_migration_disabled`.
  */
 int lc_client_open(const lc_client_config *config, lc_client **out,
                    lc_error *error);

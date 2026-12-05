@@ -19,6 +19,9 @@ typedef struct ps_root_options {
    * conversion first, including when the next request is implicit or opposite.
    */
   int compression_explicit;
+  /* A private candidate can select the new metadata format at creation. */
+  int seal_metadata;
+  int disable_migration;
 } ps_root_options;
 typedef struct ps_namespace_info {
   uint64_t owner;

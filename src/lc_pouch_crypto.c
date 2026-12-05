@@ -1358,6 +1358,31 @@ static unsigned long lc_pouch_crypto_get32(const unsigned char in[4]) {
          ((unsigned long)in[2] << 8) | (unsigned long)in[3];
 }
 
+int lc_pouch_crypto_metadata_key(const lc_pouch_crypto *crypto,
+                                 const unsigned char identity[16],
+                                 unsigned char key[32], lc_error *error) {
+  static const char label[] = "liblockdc/pouch/container-metadata/v1";
+  unsigned char material[sizeof(label) - 1U + 16U];
+  size_t size = 0;
+
+  if (!lc_pouch_crypto_enabled(crypto) || !identity || !key)
+    return lc_error_set(error, LC_ERR_INVALID, 0,
+                        "metadata key requires an encrypted Pouch root", NULL,
+                        NULL, "pouch");
+  memcpy(material, label, sizeof(label) - 1U);
+  memcpy(material + sizeof(label) - 1U, identity, 16U);
+  if (!EVP_Q_mac(NULL, "HMAC", NULL, "SHA256", NULL, crypto->root_key,
+                 sizeof(crypto->root_key), material, sizeof(material), key, 32U,
+                 &size) ||
+      size != 32U) {
+    OPENSSL_cleanse(key, 32U);
+    return lc_error_set(error, LC_ERR_TRANSPORT, 0,
+                        "cannot derive Pouch metadata key", NULL, NULL,
+                        "pouch");
+  }
+  return LC_OK;
+}
+
 static int
 lc_pouch_crypto_derive_data_key(const lc_pouch_crypto *crypto,
                                 unsigned char key[LC_POUCH_DEK_BYTES],

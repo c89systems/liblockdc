@@ -6397,6 +6397,15 @@ static int lc_pouch_state_record_write_complete(
                         "pouch inline state record is invalid", NULL, NULL,
                         "pouch");
   }
+  if (lc_pouch_record_metadata_extra(io)) {
+    rc = lc_pouch_record_write_prefix(io, type, key, key_len, meta, meta_len,
+                                      payload_len, payload_crc, 0, error);
+    if (rc != LC_OK || !payload_len)
+      return rc;
+    parts[0].iov_base = (void *)payload;
+    parts[0].iov_len = payload_len;
+    return lc_pouch_record_io_append(io, parts, 1, error);
+  }
   rc = lc_pouch_state_record_header_encode(type, key, key_len, meta, meta_len,
                                            (uint64_t)payload_len, payload_crc,
                                            0UL, encoded, error);
@@ -6450,6 +6459,17 @@ static int lc_pouch_state_record_write_prefix_batch(
     return lc_error_set(error, LC_ERR_INVALID, 0L,
                         "pouch vectored record batch requires items", NULL,
                         NULL, "pouch");
+  }
+  if (lc_pouch_record_metadata_extra(io)) {
+    for (index = 0; index < item_count; ++index) {
+      const lc_pouch_state_binary_append_item *item = &items[index];
+      rc = lc_pouch_record_write_prefix(io, item->record_type, item->key,
+                                        item->key_len, item->meta,
+                                        item->meta_len, 0, 0, 0, error);
+      if (rc != LC_OK)
+        return rc;
+    }
+    return LC_OK;
   }
   inline_bytes = NULL;
   inline_length = 0U;
@@ -6758,7 +6778,10 @@ static int lc_pouch_state_reserve_index_records(
                             "pouch");
       }
       end_index = base + (uint64_t)count;
-      cache->max_version = end_index;
+      /* Typed writes reserve in the private manifest. Publish the resident
+       * high-water only when the append or metadata transaction commits. */
+      if (pouch->storage.ops == NULL)
+        cache->max_version = end_index;
       manifest->state_max_version = end_index;
       if (first_index_out != NULL) {
         *first_index_out = base + 1UL;
@@ -7112,10 +7135,15 @@ static int lc_pouch_state_append_binary_records_locked(
           rc = LC_OK;
         }
       }
-      if (rc == LC_OK && !storage_append.handle)
+      if (rc == LC_OK && !storage_append.handle) {
         rc = pouch->storage.ops->metadata->begin(
             pouch->storage.context, cache->storage_namespace, storage_mode,
             &storage_batch, record_size, &metadata_plan, error);
+        if (rc == LC_OK && !metadata_plan)
+          rc = lc_pouch_state_storage_append_open(
+              pouch, cache, record_size, storage_mode, &storage_batch, manifest,
+              &storage_append, &segment_size, error);
+      }
     }
     if (rc == LC_OK && metadata_plan) {
       lc_pouch_namespace_manifest_cleanup(&pouch->allocator, manifest);
@@ -7291,8 +7319,11 @@ binary_append_ready:
       rc = pouch->storage.ops->metadata->commit(
           pouch->storage.context, metadata_plan, &storage_batch,
           lc_pouch_state_storage_commit_mode(pouch), &result, error);
-      if (rc == LC_OK && pouch->storage.coordinated_namespaces)
-        cache->storage_checkpoint_epoch = result.checkpoint_epoch;
+      if (rc == LC_OK) {
+        cache->max_version = manifest->state_max_version;
+        if (pouch->storage.coordinated_namespaces)
+          cache->storage_checkpoint_epoch = result.checkpoint_epoch;
+      }
     } else
       rc = lc_pouch_state_defer_fsync(pouch, fd, error);
   }
@@ -8415,12 +8446,18 @@ static int lc_pouch_state_record_fields(const unsigned char *encoded,
   *payload = 0;
   if (rc != LC_OK)
     return rc;
-  if (header->flags & ~LC_POUCH_RECORD_FLAG_PENDING)
+  if (header->flags &
+      ~(LC_POUCH_RECORD_FLAG_PENDING | LC_POUCH_RECORD_FLAG_SEALED_META))
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "pouch state segment record flags are invalid", NULL,
                         NULL, "pouch");
   if (header->flags & LC_POUCH_RECORD_FLAG_PENDING)
     return LC_OK;
+  if (header->flags & LC_POUCH_RECORD_FLAG_SEALED_META) {
+    if (bytes - offset < LC_POUCH_METADATA_ENVELOPE_BYTES)
+      return LC_OK;
+    offset += LC_POUCH_METADATA_ENVELOPE_BYTES;
+  }
   if (header->key_len > LC_POUCH_STATE_RECORD_KEY_MAX_BYTES ||
       header->meta_len > LC_POUCH_STATE_RECORD_META_MAX_BYTES)
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
@@ -8560,9 +8597,11 @@ int lc_pouch_state_record_read_with_crc(
     int short_index_trailer, lc_pouch_state_entry *entry, uint64_t *next,
     int *found, int *truncated_tail, lc_error *error) {
   lc_pouch_record_header header;
+  lc_pouch_record_protection protection;
   unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
   unsigned char *key = NULL, *meta = NULL;
-  struct iovec parts[2];
+  unsigned char envelope[LC_POUCH_METADATA_ENVELOPE_BYTES];
+  struct iovec parts[3];
   uint64_t payload, cursor;
   size_t meta_capacity, meta_size;
   unsigned long crc = 0UL;
@@ -8586,6 +8625,8 @@ int lc_pouch_state_record_read_with_crc(
     return rc;
   rc = lc_pouch_state_record_fields(encoded, end - start, &header, &payload,
                                     error);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_check_protection(io, &header, &protection, error);
   if (rc != LC_OK)
     return rc;
   if (!payload)
@@ -8615,7 +8656,15 @@ int lc_pouch_state_record_read_with_crc(
   parts[0].iov_len = header.key_len;
   parts[1].iov_base = meta;
   parts[1].iov_len = header.meta_len;
-  rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 2, error);
+  if (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) {
+    parts[2].iov_base = envelope;
+    parts[2].iov_len = sizeof(envelope);
+    rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 3, error);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_metadata_transform(&protection, 0, start, encoded,
+                                              parts, 2, envelope, error);
+  } else
+    rc = lc_pouch_record_io_read(io, start + sizeof(encoded), parts, 2, error);
   if (rc == LC_OK && verify_payload && checksum)
     rc = checksum(io.context, payload, header.payload_len, &crc, error);
   if (rc == LC_OK && verify_payload && !checksum) {
@@ -8707,6 +8756,8 @@ static int lc_pouch_state_record_append_inner(
   lc_sink sink;
   lc_pouch_record_header header;
   size_t meta_length = 0, key_length, reserved_metadata = 0, base_metadata = 0;
+  size_t prefix_bytes =
+      LC_POUCH_RECORD_HEADER_BYTES + lc_pouch_record_metadata_extra(io);
   uint64_t start = 0;
   int rc, started = 0;
   if (expected && (!context || !*context))
@@ -8754,10 +8805,9 @@ static int lc_pouch_state_record_append_inner(
   reserved_metadata =
       meta_length - (rc == LC_OK && short_index_trailer ? 8U : 0U);
   if (rc == LC_OK &&
-      (start >
-           (uint64_t)LC_I64_MAX - LC_POUCH_RECORD_HEADER_BYTES - key_length ||
-       reserved_metadata > (uint64_t)LC_I64_MAX - start -
-                               LC_POUCH_RECORD_HEADER_BYTES - key_length))
+      (start > (uint64_t)LC_I64_MAX - prefix_bytes - key_length ||
+       reserved_metadata >
+           (uint64_t)LC_I64_MAX - start - prefix_bytes - key_length))
     rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                       "pouch state record exceeds offset range", NULL, NULL,
                       "pouch");
@@ -8807,7 +8857,7 @@ static int lc_pouch_state_record_append_inner(
     }
   }
   record.payload_span.payload_offset =
-      start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata;
+      start + prefix_bytes + key_length + reserved_metadata;
   record.payload_span.payload_length = record.cipher_bytes;
   if (rc == LC_OK)
     rc = lc_pouch_state_encode_payload_meta_into(
@@ -8851,8 +8901,7 @@ static int lc_pouch_state_record_append_inner(
   if (rc == LC_OK)
     rc = lc_pouch_state_decode_record(
         allocator, &header, (const unsigned char *)request->key, meta, leaf,
-        start,
-        start + LC_POUCH_RECORD_HEADER_BYTES + key_length + reserved_metadata,
+        start, start + prefix_bytes + key_length + reserved_metadata,
         header.payload_len, header.payload_crc, &record, error);
   if (rc == LC_OK && short_index_trailer)
     meta_length = lc_pouch_state_remove_lifetime(
@@ -12167,6 +12216,8 @@ int lc_pouch_state_record_write_snapshot(
   const lc_pouch_state_payload_span *ref = NULL;
   unsigned char *meta = NULL, *final_meta = NULL;
   size_t meta_length = 0, final_length = 0, key_length;
+  size_t prefix_bytes = LC_POUCH_STATE_RECORD_HEADER_BYTES +
+                        lc_pouch_record_metadata_extra(output);
   uint64_t start = 0;
   unsigned char type;
   int rc, started = 0;
@@ -12228,14 +12279,11 @@ int lc_pouch_state_record_write_snapshot(
       encoded ? LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE : 0, &meta,
       &meta_length, error);
   if (rc == LC_OK &&
-      (start > (uint64_t)LC_I64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
-                   key_length ||
-       meta_length > (uint64_t)LC_I64_MAX - start -
-                         LC_POUCH_STATE_RECORD_HEADER_BYTES - key_length ||
-       (encoded &&
-        record->cipher_bytes > (uint64_t)LC_I64_MAX - start -
-                                   LC_POUCH_STATE_RECORD_HEADER_BYTES -
-                                   key_length - meta_length)))
+      (start > (uint64_t)LC_I64_MAX - prefix_bytes - key_length ||
+       meta_length > (uint64_t)LC_I64_MAX - start - prefix_bytes - key_length ||
+       (encoded && record->cipher_bytes > (uint64_t)LC_I64_MAX - start -
+                                              prefix_bytes - key_length -
+                                              meta_length)))
     rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                       "snapshot record exceeds local offset limit", NULL, NULL,
                       "pouch");
@@ -12250,8 +12298,7 @@ int lc_pouch_state_record_write_snapshot(
         output, encoded, record->cipher_bytes, scratch, scratch_bytes,
         record->payload_span.payload_crc, error);
   if (rc == LC_OK && encoded) {
-    span.payload_offset =
-        start + LC_POUCH_STATE_RECORD_HEADER_BYTES + key_length + meta_length;
+    span.payload_offset = start + prefix_bytes + key_length + meta_length;
     rc =
         lc_pouch_state_snapshot_encode(allocator, record, type, &span,
                                        LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
@@ -13861,6 +13908,7 @@ static void lc_pouch_state_storage_append_publish(
   cache->storage_incarnation = append->incarnation;
   cache->segment_count = (unsigned long)append->segments;
   cache->active_segment_offset = tail;
+  cache->max_version = manifest->state_max_version;
 }
 
 /* Delete intents have metadata and a lifetime, but no application body. */
@@ -14637,7 +14685,14 @@ append_ready:
     goto append_finish;
   }
   payload_offset = segment_size + LC_POUCH_STATE_RECORD_HEADER_BYTES +
-                   (uint64_t)strlen(key) + (uint64_t)meta_len;
+                   (uint64_t)strlen(key) + (uint64_t)meta_len +
+                   lc_pouch_record_metadata_extra(record_io);
+  if (payload_offset < segment_size || payload_offset > (uint64_t)LC_I64_MAX) {
+    rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                      "pouch state payload offset exceeds local range", NULL,
+                      NULL, "pouch");
+    goto append_finish;
+  }
   /* A bounded in-memory source is already materialized by its caller. Both
    * writer modes hold append authority here, so they can publish one complete
    * record without the pending streaming prefix/finalization protocol. Other
@@ -19245,6 +19300,8 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
   unsigned char binding[LC_POUCH_COLLECTION_STREAM_BINDING_BYTES];
   lc_pouch_unix_seconds now;
   size_t binding_length, meta_length = 0U;
+  size_t prefix_bytes = LC_POUCH_STATE_RECORD_HEADER_BYTES +
+                        lc_pouch_record_metadata_extra(writer->output);
   int rc = lc_pouch_now_unix(&now, error);
   if (rc == LC_OK)
     rc = lc_pouch_record_io_tail(writer->output, &record->record_offset, error);
@@ -19270,16 +19327,14 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
     meta_length =
         lc_pouch_state_remove_lifetime(writer->metadata, meta_length, 0);
   if (rc == LC_OK &&
-      record->record_offset > (uint64_t)LC_I64_MAX -
-                                  LC_POUCH_STATE_RECORD_HEADER_BYTES -
+      record->record_offset > (uint64_t)LC_I64_MAX - prefix_bytes -
                                   strlen(record->append_id) - meta_length)
     rc = lc_error_set(error, LC_ERR_INVALID, 0L,
                       "collection record exceeds file offset range", NULL, NULL,
                       "pouch");
   if (rc == LC_OK) {
     record->metadata_length = meta_length;
-    record->payload_offset = record->record_offset +
-                             LC_POUCH_STATE_RECORD_HEADER_BYTES +
+    record->payload_offset = record->record_offset + prefix_bytes +
                              strlen(record->append_id) + meta_length;
     writer->started = 1;
     rc = lc_pouch_record_write_prefix(
@@ -19922,10 +19977,12 @@ static int lc_pouch_collection_record_read_internal(
     const char *container_leaf, lc_pouch_collection_record *out,
     void *body_prefix, size_t capacity, size_t *body_size, lc_error *error) {
   unsigned char prefix[LC_POUCH_STATE_RECORD_HEADER_BYTES];
-  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES + 8U];
+  unsigned char bytes[128U + LC_POUCH_COLLECTION_META_BYTES + 8U +
+                      LC_POUCH_METADATA_ENVELOPE_BYTES];
   const unsigned char *meta;
   const unsigned char *cursor;
   lc_pouch_record_header header;
+  lc_pouch_record_protection protection;
   size_t content_type_length;
   size_t etag_length;
   size_t descriptor_length;
@@ -19933,7 +19990,8 @@ static int lc_pouch_collection_record_read_internal(
   size_t context_length;
   size_t used;
   size_t binding_length;
-  size_t raw_meta_length, meta_length;
+  size_t raw_meta_length, meta_length, meta_wire_bytes;
+  struct iovec private_meta;
   size_t i;
   size_t prefetched = 0;
   uint64_t metadata_end;
@@ -19971,7 +20029,7 @@ static int lc_pouch_collection_record_read_internal(
     return lc_error_set(error, LC_ERR_PENDING, 0L,
                         "collection allocation range is incomplete", NULL, NULL,
                         "pouch");
-  if (header.flags == LC_POUCH_RECORD_FLAG_PENDING) {
+  if (header.flags & LC_POUCH_RECORD_FLAG_PENDING) {
     return lc_error_set(error, LC_ERR_PENDING, 0L,
                         "collection record is not published", NULL, NULL,
                         "pouch");
@@ -20012,7 +20070,8 @@ static int lc_pouch_collection_record_read_internal(
         offset + sizeof(prefix) + header.meta_len + header.payload_len;
     return LC_OK;
   }
-  if (header.flags != 0U || header.key_len == 0U || header.key_len > 128U ||
+  if ((header.flags & ~LC_POUCH_RECORD_FLAG_SEALED_META) ||
+      header.key_len == 0U || header.key_len > 128U ||
       header.meta_len < 18U + LC_POUCH_LEGACY_INDEX_TRAILER_BYTES ||
       header.meta_len > LC_POUCH_COLLECTION_META_BYTES ||
       (header.type != LC_POUCH_STATE_RECORD_STATE_PUT &&
@@ -20023,10 +20082,16 @@ static int lc_pouch_collection_record_read_internal(
        header.type != LC_POUCH_COLLECTION_EDIT)) {
     goto corrupt;
   }
-  if (file_end - offset - sizeof(prefix) < header.key_len + header.meta_len) {
+  rc = lc_pouch_record_check_protection(input, &header, &protection, error);
+  if (rc != LC_OK)
+    return rc;
+  meta_wire_bytes = (size_t)header.key_len + header.meta_len;
+  if (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META)
+    meta_wire_bytes += LC_POUCH_METADATA_ENVELOPE_BYTES;
+  if (file_end - offset - sizeof(prefix) < meta_wire_bytes) {
     goto corrupt;
   }
-  metadata_end = offset + sizeof(prefix) + header.key_len + header.meta_len;
+  metadata_end = offset + sizeof(prefix) + meta_wire_bytes;
   if (header.payload_len > file_end - metadata_end) {
     goto corrupt;
   }
@@ -20037,12 +20102,18 @@ static int lc_pouch_collection_record_read_internal(
   }
   if (prefetched)
     rc = lc_pouch_collection_read_pair(input, offset + sizeof(prefix), bytes,
-                                       header.key_len + header.meta_len,
-                                       body_prefix, prefetched, error);
+                                       meta_wire_bytes, body_prefix, prefetched,
+                                       error);
   else
-    rc = lc_pouch_collection_record_read_bytes(
-        input, offset + sizeof(prefix), bytes, header.key_len + header.meta_len,
-        error);
+    rc = lc_pouch_collection_record_read_bytes(input, offset + sizeof(prefix),
+                                               bytes, meta_wire_bytes, error);
+  if (rc == LC_OK && (header.flags & LC_POUCH_RECORD_FLAG_SEALED_META)) {
+    private_meta.iov_base = bytes;
+    private_meta.iov_len = (size_t)header.key_len + header.meta_len;
+    rc = lc_pouch_record_metadata_transform(
+        &protection, 0, offset, prefix, &private_meta, 1,
+        bytes + private_meta.iov_len, error);
+  }
   if (rc != LC_OK) {
     return rc;
   }
@@ -20326,6 +20397,47 @@ int lc_pouch_collection_record_check_body(
   return LC_OK;
 }
 
+static int lc_pouch_collection_read_relocation_meta(
+    lc_pouch_record_io input, const lc_pouch_collection_record *record,
+    unsigned char *out, lc_error *e) {
+  unsigned char bytes[LC_POUCH_RECORD_HEADER_BYTES + 128U +
+                      LC_POUCH_COLLECTION_META_BYTES +
+                      LC_POUCH_METADATA_ENVELOPE_BYTES];
+  size_t keys = strlen(record->append_id);
+  size_t length = keys + record->metadata_length;
+  uint64_t at = record->record_offset;
+  lc_pouch_record_header header;
+  struct iovec part;
+  int rc;
+  if (!lc_pouch_record_metadata_extra(input))
+    return lc_pouch_collection_record_read_bytes(
+        input, at + LC_POUCH_RECORD_HEADER_BYTES + keys, out,
+        record->metadata_length, e);
+  part.iov_base = bytes;
+  part.iov_len =
+      LC_POUCH_RECORD_HEADER_BYTES + length + LC_POUCH_METADATA_ENVELOPE_BYTES;
+  rc = lc_pouch_record_io_read(input, at, &part, 1, e);
+  if (rc == LC_OK)
+    rc = lc_pouch_record_header_decode(bytes, &header, e);
+  if (rc == LC_OK &&
+      (!(header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) ||
+       header.key_len != keys || header.meta_len != record->metadata_length))
+    rc = lc_error_set(e, LC_ERR_PROTOCOL, 0,
+                      "collection relocation metadata changed", NULL,
+                      "collection_corrupt", "pouch");
+  if (rc == LC_OK) {
+    part.iov_base = bytes + LC_POUCH_RECORD_HEADER_BYTES;
+    part.iov_len = length;
+    rc = lc_pouch_record_metadata_open(
+        input, at, bytes, &part, 1,
+        bytes + LC_POUCH_RECORD_HEADER_BYTES + length, e);
+  }
+  if (rc == LC_OK)
+    memcpy(out, bytes + LC_POUCH_RECORD_HEADER_BYTES + keys,
+           record->metadata_length);
+  return rc;
+}
+
 int lc_pouch_collection_record_copy_source(
     lc_pouch *pouch, lc_pouch_record_io input, lc_pouch_record_io payload,
     const lc_pouch_collection_record *relocated_stream, const char *source_leaf,
@@ -20338,10 +20450,11 @@ int lc_pouch_collection_record_copy_source(
   struct iovec part;
   unsigned char meta[LC_POUCH_COLLECTION_META_BYTES];
   uint64_t start;
-  uint64_t metadata_offset;
   uint64_t remaining;
   uint64_t offset;
   size_t meta_length;
+  size_t prefix_bytes = LC_POUCH_STATE_RECORD_HEADER_BYTES +
+                        lc_pouch_record_metadata_extra(output);
   size_t container_offset;
   size_t old_length;
   size_t new_length;
@@ -20409,15 +20522,12 @@ int lc_pouch_collection_record_copy_source(
     out->stream_height = relocated_stream->stream_height;
   }
   out->published = 0;
-  metadata_offset = source.record_offset + LC_POUCH_STATE_RECORD_HEADER_BYTES +
-                    strlen(source.append_id);
   meta_length = source.metadata_length;
   if (meta_length > sizeof(meta))
     return lc_error_set(error, LC_ERR_PROTOCOL, 0L,
                         "collection relocation metadata exceeds its bound",
                         NULL, "collection_corrupt", "pouch");
-  rc = lc_pouch_collection_record_read_bytes(input, metadata_offset, meta,
-                                             meta_length, error);
+  rc = lc_pouch_collection_read_relocation_meta(input, &source, meta, error);
   if (rc != LC_OK)
     return rc;
   start = 0U;
@@ -20457,13 +20567,13 @@ int lc_pouch_collection_record_copy_source(
                                            lc_pouch_state_get16(meta + 72U) +
                                            4U,
                                        out, source.published_at, 0U, 0U);
-    if (start > (uint64_t)LC_I64_MAX - LC_POUCH_STATE_RECORD_HEADER_BYTES -
-                    strlen(source.append_id) - meta_length)
+    if (start > (uint64_t)LC_I64_MAX - prefix_bytes - strlen(source.append_id) -
+                    meta_length)
       return lc_error_set(error, LC_ERR_INVALID, 0L,
                           "collection relocation exceeds file offset range",
                           NULL, NULL, "pouch");
-    out->payload_offset = start + LC_POUCH_STATE_RECORD_HEADER_BYTES +
-                          strlen(source.append_id) + meta_length;
+    out->payload_offset =
+        start + prefix_bytes + strlen(source.append_id) + meta_length;
     lc_pouch_state_put64(meta + 32U, start);
     lc_pouch_state_put64(meta + 40U, out->payload_offset);
     out->payload_record_offset = start;
@@ -20776,14 +20886,15 @@ static int lc_pouch_collection_record_recode_inner(
   rc = lc_ps_recode_meta(&pouch->allocator, &modified, &span,
                          converted.descriptor, 1, &meta, &length, error);
   if (rc == LC_OK && !current.metadata_only) {
-    if (start > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) ||
-        length > (lc_u64)LC_I64_MAX - 32U - strlen(entry.key) - start)
+    size_t prefix_bytes = LC_POUCH_RECORD_HEADER_BYTES + strlen(entry.key) +
+                          lc_pouch_record_metadata_extra(output);
+    if (start > (lc_u64)LC_I64_MAX - prefix_bytes ||
+        length > (lc_u64)LC_I64_MAX - prefix_bytes - start)
       rc = lc_error_set(error, LC_ERR_INVALID, 0,
                         "converted collection metadata exceeds offset range",
                         NULL, NULL, "pouch");
     else
-      lc_pouch_state_put64(meta + 40U,
-                           start + 32U + strlen(entry.key) + length);
+      lc_pouch_state_put64(meta + 40U, start + prefix_bytes + length);
   }
   if (rc == LC_OK) {
     started = 1;

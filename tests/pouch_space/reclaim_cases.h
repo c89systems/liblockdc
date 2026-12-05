@@ -1087,13 +1087,14 @@ static void stream_repack(int durable) {
   ps_space *s;
   ps_stream *stream;
   ps_stream_reader *old = NULL;
+  ps_stream_window *history = NULL;
   ps_stream_piece_info piece;
   ps_stream_info info;
   ps_owned_range keep;
   ps_stats before, pinned, after;
   const size_t length = 3 * PS_STREAM_PIECE_BYTES / 2;
   unsigned char *a = malloc(length), *b = malloc(length), *got = malloc(length);
-  uint64_t first, second, cursor = 0, start, end;
+  uint64_t first, second, cursor = 0, start, end, history_start;
   size_t n, retained = 0;
   int found;
   CHECK(a && b && got);
@@ -1105,6 +1106,11 @@ static void stream_repack(int durable) {
   OK(canonical_append(stream, a, length, 317, 1, &first, &error));
   OK(canonical_append(stream, b, length, 317, 2, &second, &error));
   OK(ps_stream_seal(stream, &error));
+  OK(ps_stream_status(stream, &info, &error));
+  OK(ps_stream_history_window_open(stream, info.tail, &history_start, &history,
+                                   &error));
+  CHECK(history && !history_start);
+  ps_stream_window_close(history);
   OK(ps_stream_read_open(stream, first + 43, length, &old, &error));
   OK(ps_status(s, &before, &error));
   for (;;) {
@@ -1123,6 +1129,14 @@ static void stream_repack(int durable) {
     OK(ps_stream_piece_repack(stream, piece.base, NULL,
                               keep.bytes ? &keep : NULL, keep.bytes ? 1 : 0,
                               NULL, NULL, &error));
+    if (!piece.base) {
+      OK(ps_stream_history_window_open(stream, info.tail, &history_start,
+                                       &history, &error));
+      CHECK(history && history_start == cursor);
+      OK(ps_stream_window_read(history, history_start, got, 1, &error));
+      CHECK(got[0] == 'a');
+      ps_stream_window_close(history);
+    }
   }
   OK(ps_checkpoint(s, &error));
   OK(ps_status(s, &pinned, &error));
@@ -1143,10 +1157,16 @@ static void stream_repack(int durable) {
   CHECK(!old);
   OK(ps_stream_status(stream, &info, &error));
   CHECK(retained >= 2 && info.runs == retained && info.sealed);
+  OK(ps_stream_history_window_open(stream, info.tail, &history_start, &history,
+                                   &error));
+  CHECK(!history && history_start == info.tail);
   OK(ps_stream_close(stream, &error));
   OK(ps_close(s, &error));
   s = piece_reopen(durable, NULL);
   stream = stream_open(s, 1, 0, &info.ref, NULL);
+  OK(ps_stream_history_window_open(stream, info.tail, &history_start, &history,
+                                   &error));
+  CHECK(!history && history_start == info.tail);
   OK(ps_stream_read_open(stream, second + 43, length, &old, &error));
   OK(ps_stream_read(old, got, length, &n, &error));
   CHECK(n == length && !memcmp(got, b, n));

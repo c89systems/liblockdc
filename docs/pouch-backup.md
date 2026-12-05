@@ -29,11 +29,19 @@ Retry against the same absent archive path.
 The archive includes the selected state, objects, collection contents and retry
 receipts, queues, outbox state, transaction records, and history still retained
 for registered consumers. It omits rebuildable indexes and allocator capacity.
+While a consumer is registered, metadata changes and deletions are recorded
+in the namespace history so repeated edits to a key retain separate revisions.
+Backup uses the recorded replay boundary for compacted history. For older
+stores without that boundary, it can recover covered revisions from the
+checkpoint. If a pending sequence cannot be verified, backup returns
+`pouch_history_unavailable` before publishing an archive.
 The archive envelope has its own format version, lengths, payload checks, and
 an authenticated codec for encrypted files. A private sibling file is synced
 before publication. Collection compaction uses additional private workspace
-for one collection at a time. If the final publication sync fails, the
-archive pathname can already contain the new file. Use another absent path
+for one collection at a time. For a container with encrypted metadata, it reads
+the pinned input segments directly and writes only converted segment data to
+scratch. If the final publication sync fails, the archive pathname can already
+contain the new file. Use another absent path
 when retrying the backup.
 
 ## Restore an archive
@@ -58,7 +66,9 @@ matching collections from the archive. A backup tombstone does not remove a
 destination-only live key. Set `replace_existing=true` when the archive should
 define the entire destination root. Replacement preserves saved history
 positions. A merge that changes a namespace's history requires its history
-consumers to rescan.
+consumers to rescan. Merge can proceed past an older history gap when that
+namespace's consumers will rescan. A gap in a namespace whose consumer
+positions would be preserved returns `pouch_history_unavailable`.
 
 Restore verifies and synchronizes a private candidate before switching the
 pathname. Both modes compare the destination against the captured cut just

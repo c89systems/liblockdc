@@ -73,3 +73,33 @@ foreach(expected_step
             "Expected run_linux_release_matrix.sh to include '${expected_step}'")
     endif()
 endforeach()
+
+# The supported Darwin SDK is mandatory for the release matrix. Use an
+# impossible toolchain path and a failing producer to keep this probe read-only.
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "OSXCROSS_ROOT=${LOCKDC_ROOT}/CMakeLists.txt"
+        "MAKE=false" "LOCKDC_TIMING_LOG=/dev/null"
+        bash "${LOCKDC_ROOT}/scripts/run_linux_release_matrix.sh"
+    RESULT_VARIABLE missing_darwin_result
+    OUTPUT_VARIABLE missing_darwin_stdout
+    ERROR_VARIABLE missing_darwin_stderr
+)
+if(missing_darwin_result EQUAL 0
+   OR NOT missing_darwin_stderr MATCHES "arm64-apple-darwin requires a complete local osxcross toolchain"
+   OR missing_darwin_stderr MATCHES "start release-matrix build")
+    message(FATAL_ERROR
+        "Expected the release matrix to reject a missing Darwin toolchain before building\n"
+        "${missing_darwin_stdout}\n${missing_darwin_stderr}")
+endif()
+
+execute_process(
+    COMMAND make -n verify-release-archives
+    WORKING_DIRECTORY "${LOCKDC_ROOT}"
+    RESULT_VARIABLE verify_result
+    OUTPUT_VARIABLE verify_stdout
+)
+file(READ "${LOCKDC_ROOT}/tests/release_matrix_archives_test.cmake" archive_verifier)
+if(NOT verify_result EQUAL 0 OR verify_stdout MATCHES "osxcross_available|LOCKDC_RELEASE_PRESETS"
+   OR NOT archive_verifier MATCHES "arm64-apple-darwin-release")
+    message(FATAL_ERROR "The archive verifier must always require the declared Darwin SDK")
+endif()

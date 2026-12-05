@@ -10,9 +10,11 @@
 #include "lc_collection_unit.h"
 #include "lc_pouch_crypto.h"
 #include "lc_pouch_internal.h"
+#include "lc_pouch_state_record.h"
 #include "lc_pouch_storage.h"
 #include "root.h"
 #include "space_internal.h"
+#include "wire.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +187,33 @@ static int recover(lc_pouch_record_io input, uint64_t checkpoint,
   *accepted = at;
   return LC_OK;
 }
+static void verify_sealed_prefix(ps_root *root, lc_pouch_record_io input,
+                                 ps_key key, const ps_ref *ref, uint64_t offset,
+                                 lc_error *e) {
+  unsigned char aad[LC_POUCH_RECORD_HEADER_BYTES + 32];
+  unsigned char metadata[1024], envelope[LC_POUCH_METADATA_ENVELOPE_BYTES];
+  lc_pouch_record_header header;
+  ps_metadata_codec *codec = NULL;
+  struct iovec part = {aad, LC_POUCH_RECORD_HEADER_BYTES}, parts[2];
+  ok(lc_pouch_record_io_read(input, offset, &part, 1, e), e);
+  ok(lc_pouch_record_header_decode(aad, &header, e), e);
+  REQUIRE((header.flags & LC_POUCH_RECORD_FLAG_SEALED_META) != 0);
+  parts[0].iov_base = metadata;
+  parts[0].iov_len = header.key_len + header.meta_len;
+  REQUIRE(parts[0].iov_len && parts[0].iov_len <= sizeof(metadata));
+  parts[1].iov_base = envelope;
+  parts[1].iov_len = sizeof(envelope);
+  ok(lc_pouch_record_io_read(input, offset + part.iov_len, parts, 2, e), e);
+  ps_wire_put64(aad + part.iov_len, key.owner);
+  ps_wire_put64(aad + part.iov_len + 8, key.key);
+  ps_wire_put64(aad + part.iov_len + 16, ref->incarnation);
+  ps_wire_put64(aad + part.iov_len + 24, offset);
+  ok(ps_metadata_codec_open(ps_root_crypto(root), ref->container, &codec, e),
+     e);
+  ok(ps_metadata_unseal(codec, 6, aad, sizeof(aad), parts, 1, envelope, e), e);
+  ps_metadata_codec_close(codec);
+}
+
 static void canonical(const char *directory, const char *key, int codec,
                       int durable) {
   char path[1024], id[LC_XID_STRING_SIZE];
@@ -212,6 +241,7 @@ static void canonical(const char *directory, const char *key, int codec,
   options.storage.initial_capacity = 10U * PS_MIB;
   options.crypto.key_string = codec & 1 ? key : NULL;
   options.crypto.compression_enabled = (codec & 2) != 0;
+  options.seal_metadata = (codec & 4) != 0;
   options.compression_explicit = 1;
   ok(ps_root_open(path, 1, &options, &root, &e), &e);
   logical.background_compaction_enabled_set = 1;
@@ -258,11 +288,25 @@ static void canonical(const char *directory, const char *key, int codec,
   ok(lc_pouch_collection_record_metadata(pouch, input, leaf, &written, 1, 2, 0,
                                          &metadata, &e),
      &e);
+  if (options.seal_metadata)
+    verify_sealed_prefix(root, input, segment_key, &status.ref,
+                         metadata.record_offset, &e);
   ok(lc_pouch_record_io_tail(input, &next, &e), &e);
   ok(lc_pouch_record_write_prefix(input, LC_POUCH_COLLECTION_EDIT_BODY, "next",
                                   4, NULL, 0, 0, 0,
                                   LC_POUCH_RECORD_FLAG_PENDING, &e),
      &e);
+  if (codec & 4) {
+    unsigned char prefix[LC_POUCH_RECORD_HEADER_BYTES],
+        zeros[sizeof(prefix)] = {0};
+    unsigned char abandoned[] = {0x84, 0x12, 0xf7};
+    struct iovec part = {prefix, sizeof(prefix)};
+    ok(lc_pouch_record_io_read(input, next, &part, 1, &e), &e);
+    REQUIRE(!memcmp(prefix, zeros, sizeof(prefix)));
+    part.iov_base = abandoned;
+    part.iov_len = sizeof(abandoned);
+    ok(lc_pouch_record_io_append(input, &part, 1, &e), &e);
+  }
   ok(ps_collection_segment_sync(segment, &e), &e);
   ps_collection_segment_close(segment);
   segment = NULL;
@@ -327,6 +371,42 @@ static void canonical(const char *directory, const char *key, int codec,
   REQUIRE(ps_collection_segment_truncate(destination, 0U, &e) ==
           LC_ERR_INVALID);
   clear(&e);
+  if (options.seal_metadata) {
+    lc_pouch_state_entry state = {0};
+    uint64_t state_start;
+    int found, truncated;
+
+    ps_collection_segment_metadata_scope(destination, NULL);
+    ok(lc_pouch_collection_record_delete(pouch, output, &copied, 4, &deleted,
+                                         &e),
+       &e);
+    ok(lc_pouch_record_io_tail(output, &state_start, &e), &e);
+    ok(lc_pouch_state_record_write_high_water(&pouch->allocator, output, 4, 4,
+                                              &e),
+       &e);
+    ok(lc_pouch_record_io_tail(output, &end, &e), &e);
+    ok(lc_pouch_collection_record_read(output, deleted.record_offset,
+                                       state_start, copy_leaf, &loaded, &e),
+       &e);
+    REQUIRE(loaded.deleted && loaded.generation == 4);
+    ok(lc_pouch_state_record_read(output, &pouch->allocator, copy_leaf,
+                                  state_start, end, 0, 0, NULL, &state, &next,
+                                  &found, &truncated, &e),
+       &e);
+    REQUIRE(found && !truncated && state.version == 4);
+    lc_pouch_state_entry_cleanup(&pouch->allocator, &state);
+
+    ps_collection_segment_metadata_scope(destination, ps_root_space(root));
+    int collection_rc = lc_pouch_collection_record_read(
+        output, deleted.record_offset, state_start, copy_leaf, &loaded, &e);
+    clear(&e);
+    int state_rc = lc_pouch_state_record_read(
+        output, &pouch->allocator, copy_leaf, state_start, end, 0, 0, NULL,
+        &state, &next, &found, &truncated, &e);
+    lc_pouch_state_entry_cleanup(&pouch->allocator, &state);
+    REQUIRE(collection_rc == LC_ERR_PROTOCOL && state_rc == LC_ERR_PROTOCOL);
+    clear(&e);
+  }
   ps_collection_segment_close(destination);
   ps_collection_segment_close(segment);
   pouch->crypto = NULL;
@@ -719,7 +799,10 @@ int main(int argc, char **argv) {
   REQUIRE(lc_test_tmp_mkdtemp(path, directory, sizeof(directory), argv[1]));
   lc_error_init(&e);
   ok(lc_pouch_crypto_generate_key_string(&key, &e), &e);
-  if (argc >= 3) {
+  if (argc == 3 && !strcmp(argv[2], "sealed-canonical")) {
+    canonical(directory, key, 5, 0);
+    canonical(directory, key, 7, 1);
+  } else if (argc >= 3) {
     REQUIRE(!strcmp(argv[2], "units") || !strcmp(argv[2], "unit-faults") ||
             !strcmp(argv[2], "unit-concurrency") ||
             !strcmp(argv[2], "records") || !strcmp(argv[2], "record-faults") ||

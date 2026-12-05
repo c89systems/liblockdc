@@ -374,6 +374,7 @@ int lc_pouch_abort(lc_pouch *pouch, lc_error *error);
 int lc_pouch_supports_concurrent_writes(const lc_pouch *pouch);
 /** Borrowed resolved storage mode, including inheritance or writer fallback. */
 const char *lc_pouch_compression_mode(const lc_pouch *pouch);
+const char *lc_pouch_compression_option(const lc_pouch_open_options *options);
 /** Copies aggregate group-commit diagnostics into `out`. */
 int lc_pouch_fsync_stats_read(lc_pouch *pouch, lc_pouch_fsync_stats *out,
                               lc_error *error);

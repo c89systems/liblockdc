@@ -24,7 +24,7 @@ and configure with `-DLOCKDC_BUILD_POSTGRES=ON` to build `liblockdc_postgres.a` 
 Applications explicitly link the provider. There is no runtime plugin loader:
 
 ```cmake
-find_package(lockdc_postgres CONFIG REQUIRED COMPONENTS static)
+find_package(lockdc_postgres 0.32.0 CONFIG REQUIRED COMPONENTS static)
 target_link_libraries(application PRIVATE lockdc::postgres_static)
 ```
 
@@ -42,9 +42,9 @@ components. With the capability enabled, ordinary package assembly additionally
 creates `liblockdc-postgres-VERSION-TARGET.tar.gz`. This separate provider SDK
 contains both available link variants, its public header, CMake/pkg-config
 imports, notices, licenses and consumed SDK provenance. It includes no core
-library or native-client SDK. Install it alongside the matching core SDK and
-the compatible official cpkt/cpktdb SDKs; their prefixes may differ. The complete
-release checksum inventory includes selected provider archives.
+library or native-client SDK. Install it alongside a compatible core SDK from
+0.32.0 and the compatible official cpkt/cpktdb SDKs. Their prefixes may differ.
+The complete release checksum inventory includes selected provider archives.
 
 The separate pkg-config module is `lockdc-postgres`. As with cpktdb, pkg-config
 consumers must perform the upstream CMake compatibility preflight before using

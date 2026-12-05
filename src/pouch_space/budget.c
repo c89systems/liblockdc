@@ -1,6 +1,7 @@
 #include "frame.h"
 #include "lc_api_internal.h"
 #include "lc_intcompat.h"
+#include "metadata_value.h"
 #include "space_internal.h"
 
 static int invalid(lc_error *e, const char *message) {
@@ -142,7 +143,8 @@ void ps_internal_reserve_plan(ps_space *s, ps_budget_plan *out) {
 }
 /* Physical descriptors own these nodes. Decode and preparation allocate them
  * before an entry can become live; installation updates the max without I/O. */
-int ps_internal_reserve_entry(ps_entry *p, uint64_t bytes, lc_error *e) {
+int ps_internal_reserve_entry(ps_space *s, ps_entry *p, uint64_t bytes,
+                              lc_error *e) {
   ps_budget_plan plan = {0};
   ps_reserve *r, *prior = p->deletion_reserve;
   int rc;
@@ -154,7 +156,7 @@ int ps_internal_reserve_entry(ps_entry *p, uint64_t bytes, lc_error *e) {
     p->deletion_bytes = 0;
     return LC_OK;
   }
-  rc = ps_budget_plan_maintenance(&plan, bytes, e);
+  rc = ps_budget_plan_maintenance(s, &plan, bytes, e);
   if (rc != LC_OK)
     return rc;
   r = prior ? prior : lc_calloc_with_allocator(NULL, 1, sizeof(*r));
@@ -201,7 +203,7 @@ int ps_internal_reserve_recheck(ps_space *s, uint64_t deletion, lc_error *e) {
   selected_reserves_prune(s);
   if (s->selected_reserves)
     plan_max(&current, &s->selected_reserves->maximum);
-  rc = ps_budget_plan_maintenance(&proposed, deletion, e);
+  rc = ps_budget_plan_maintenance(s, &proposed, deletion, e);
   if (rc != LC_OK || (proposed.payload_bytes <= current.payload_bytes &&
                       proposed.metadata_bytes <= current.metadata_bytes &&
                       proposed.entries <= current.entries))
@@ -351,7 +353,7 @@ int ps_budget_plan_add(ps_budget_plan *p, const ps_budget_plan *extra,
 int ps_budget_plan_catalog(ps_budget_plan *p, size_t bytes, lc_error *e) {
   if (bytes > PS_CATALOG_NAME_MAX)
     return invalid(e, "capacity plan catalog name exceeds format bounds");
-  return plan_add(p, 0, 104 + bytes, 1, e);
+  return plan_add(p, 0, PS_CATALOG_RECORD_HEADER + bytes, 1, e);
 }
 int ps_budget_plan_routing(ps_budget_plan *p, int create, lc_error *e) {
   if (create != 0 && create != 1)
@@ -470,13 +472,16 @@ int ps_budget_plan_preferred_span(ps_budget_plan *p, uint64_t bytes,
     *p = next;
   return rc;
 }
-int ps_budget_plan_maintenance(ps_budget_plan *p, uint64_t deletion,
-                               lc_error *e) {
+int ps_budget_plan_maintenance(ps_space *s, ps_budget_plan *p,
+                               uint64_t deletion, lc_error *e) {
   ps_budget_plan next;
+  uint64_t checkpoint, record_extra;
   int rc;
   if (!p || deletion > (uint64_t)LC_I64_MAX - 512)
     return invalid(e, "maintenance plan deletion exceeds canonical bounds");
   next = *p;
+  record_extra =
+      ps_space_metadata_sealed(s) ? LC_POUCH_METADATA_ENVELOPE_BYTES : 0U;
   rc =
       ps_budget_plan_piece(&next, PS_STREAM_PIECE_BYTES,
                            PS_STREAM_PIECE_BYTES / 2, PS_STREAM_PIECE_BYTES, e);
@@ -489,9 +494,12 @@ int ps_budget_plan_maintenance(ps_budget_plan *p, uint64_t deletion,
   if (rc == LC_OK)
     rc = ps_budget_plan_value(&next, 32, e);
   if (rc == LC_OK && deletion)
-    rc = ps_budget_plan_span(&next, deletion + PS_FRAME_BYTES, e);
+    rc =
+        ps_budget_plan_span(&next, deletion + PS_FRAME_BYTES + record_extra, e);
   if (rc == LC_OK && deletion)
-    rc = ps_budget_plan_key_slot(&next, PS_KEY_METADATA, deletion + 512, 1,
+    rc = ps_metadata_value_bound(s, deletion + 512, &checkpoint, e);
+  if (rc == LC_OK && deletion)
+    rc = ps_budget_plan_key_slot(&next, PS_KEY_METADATA, checkpoint, 1,
                                  PS_KEY_RECORD_INLINE_MAX, e);
   /* Empty selected heads also need coverage before their obsolete catalog
    * bindings can retire. Cover the predecessor, then the empty successor at

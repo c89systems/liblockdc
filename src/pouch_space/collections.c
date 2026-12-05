@@ -7,6 +7,7 @@
 #include "lc_collection_catalog_record.h"
 #include "lc_collection_internal.h"
 #include "lc_collection_query.h"
+#include "lc_collection_unit.h"
 #include "namespace_work.h"
 #include "pouch_internal.h"
 #include "query_index.h"
@@ -1351,9 +1352,7 @@ static int load_owner(ps_namespace *ns, const char *name,
                       lc_error *e) {
   ps_collection_owner *owner;
   ps_owned_status status;
-  unsigned char bytes[LC_COLLECTION_CATALOG_BYTES];
   char decoded[LC_COLLECTION_NAME_BYTES];
-  struct iovec part;
   int rc;
   *out = NULL;
   {
@@ -1399,17 +1398,12 @@ static int load_owner(ps_namespace *ns, const char *name,
                                   e);
   if (rc == LC_OK)
     rc = ps_collection_segment_status(owner->identity, &status, NULL, e);
-  if (rc == LC_OK && (!status.sealed || status.tail != sizeof(bytes) ||
-                      !same_ref(&status.ref, &info->target)))
+  if (rc == LC_OK && (!status.sealed || !same_ref(&status.ref, &info->target)))
     rc = failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
                  "collection catalog identity is incomplete or stale");
-  part.iov_base = bytes;
-  part.iov_len = sizeof(bytes);
   if (rc == LC_OK)
-    rc = lc_pouch_record_io_read(ps_collection_segment_io(owner->identity), 0U,
-                                 &part, 1, e);
-  if (rc == LC_OK)
-    rc = lc_collection_catalog_decode(bytes, owner->id, decoded, e);
+    rc = ps_collection_identity_read(owner->identity, owner->numeric, owner->id,
+                                     decoded, e);
   if (rc == LC_OK && strcmp(name, decoded))
     rc = failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
                  "collection catalog target has a different name");
@@ -1426,9 +1420,6 @@ static int load_owner(ps_namespace *ns, const char *name,
 }
 static int create_identity(ps_collection_owner *owner, const char *id,
                            lc_error *e) {
-  unsigned char bytes[LC_COLLECTION_CATALOG_BYTES];
-  lc_pouch_record_io output;
-  struct iovec part;
   int rc = ps_catalog_allocate_id(space(owner), &owner->numeric, e);
   if (rc == LC_OK && id) {
     if (!lc_xid_is_valid(id))
@@ -1438,16 +1429,11 @@ static int create_identity(ps_collection_owner *owner, const char *id,
   } else if (rc == LC_OK)
     rc = lc_xid_new(owner->id, e);
   if (rc == LC_OK)
-    rc = lc_collection_catalog_encode(owner->id, owner->name, bytes, e);
-  if (rc == LC_OK)
     rc = ps_collection_segment_open(space(owner), key_for(owner, 0U), 1, NULL,
                                     NULL, NULL, &owner->identity, e);
-  part.iov_base = bytes;
-  part.iov_len = sizeof(bytes);
-  if (rc == LC_OK) {
-    output = ps_collection_segment_io(owner->identity);
-    rc = lc_pouch_record_io_append(output, &part, 1, e);
-  }
+  if (rc == LC_OK)
+    rc = ps_collection_identity_write(owner->identity, owner->numeric,
+                                      owner->id, owner->name, e);
   if (rc == LC_OK)
     rc = ps_collection_segment_seal(owner->identity, e);
   return rc;
@@ -1493,28 +1479,126 @@ typedef struct collection_import {
   ps_collection_owner *owner;
   const lc_collection_disk_head *head;
   unsigned char *buffer;
+  int workspace;
 } collection_import;
+
+static int copy_part_bytes(lc_pouch_record_io input, lc_pouch_record_io output,
+                           unsigned char *buffer, uint64_t offset, uint64_t end,
+                           lc_error *e) {
+  struct iovec part;
+  int rc = LC_OK;
+  part.iov_base = buffer;
+  while (rc == LC_OK && offset < end) {
+    part.iov_len = end - offset > PS_CHUNK ? PS_CHUNK : (size_t)(end - offset);
+    rc = lc_pouch_record_io_read(input, offset, &part, 1, e);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_io_append(output, &part, 1, e);
+    offset += part.iov_len;
+  }
+  return rc;
+}
+
+/* Preserve collection byte coordinates while rebinding fixed-size metadata
+ * envelopes to the destination segment. Bodies keep their codec. */
+static int copy_sealed_part(lc_pouch_record_io input, lc_pouch_record_io output,
+                            const lc_pouch_record_protection *source,
+                            const lc_pouch_record_protection *target,
+                            unsigned char *buffer, uint64_t end, lc_error *e) {
+  unsigned char encoded[LC_POUCH_RECORD_HEADER_BYTES];
+  struct iovec parts[2];
+  lc_pouch_record_header header;
+  uint64_t offset = 0, bytes, payload, extra;
+  int chunk, rc = LC_OK;
+  parts[0].iov_base = encoded;
+  parts[0].iov_len = sizeof(encoded);
+  parts[1].iov_base = buffer;
+  while (rc == LC_OK && offset < end) {
+    if (end - offset < sizeof(encoded))
+      return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                     "protected collection part ends inside a header");
+    rc = lc_pouch_record_io_read(input, offset, parts, 1, e);
+    if (rc == LC_OK)
+      rc = lc_pouch_record_header_decode(encoded, &header, e);
+    if (rc != LC_OK)
+      break;
+    bytes = (uint64_t)header.key_len + header.meta_len;
+    chunk = header.type == LC_POUCH_COLLECTION_CHUNK && !header.flags &&
+            !header.key_len && header.meta_len == LC_COLLECTION_UNIT_META;
+    if (chunk || (header.flags == LC_POUCH_RECORD_FLAG_SEALED_META && bytes &&
+                  bytes <= PS_CHUNK - LC_POUCH_METADATA_ENVELOPE_BYTES)) {
+      extra = chunk ? 0 : LC_POUCH_METADATA_ENVELOPE_BYTES;
+      parts[1].iov_len = (size_t)(bytes + extra);
+      if (parts[1].iov_len > end - offset - sizeof(encoded))
+        return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                       "protected collection prefix exceeds its part");
+      rc = lc_pouch_record_io_read(input, offset + sizeof(encoded), parts + 1,
+                                   1, e);
+      parts[1].iov_len = (size_t)bytes;
+      if (rc == LC_OK && chunk)
+        rc = lc_collection_unit_transform_meta(source, 0, offset, encoded,
+                                               buffer, e);
+      else if (rc == LC_OK)
+        rc = lc_pouch_record_metadata_transform(
+            source, 0, offset, encoded, parts + 1, 1, buffer + bytes, e);
+      if (rc == LC_OK && chunk)
+        rc = lc_collection_unit_transform_meta(target, 1, offset, encoded,
+                                               buffer, e);
+      else if (rc == LC_OK)
+        rc = lc_pouch_record_metadata_transform(
+            target, 1, offset, encoded, parts + 1, 1, buffer + bytes, e);
+      parts[1].iov_len += extra;
+      if (rc == LC_OK)
+        rc = lc_pouch_record_io_append(output, parts, 2, e);
+      offset += sizeof(encoded) + parts[1].iov_len;
+      payload = header.payload_len;
+    } else if (!header.flags && !header.key_len &&
+               header.type == LC_POUCH_COLLECTION_NODE &&
+               header.meta_len <= end - offset - sizeof(encoded)) {
+      rc = lc_pouch_record_io_append(output, parts, 1, e);
+      offset += sizeof(encoded);
+      if (header.payload_len > end - offset - bytes)
+        return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                       "collection structural payload exceeds its part");
+      payload = bytes + header.payload_len;
+    } else
+      return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                     "protected collection part contains an invalid prefix");
+    if (payload > end - offset)
+      return failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                     "collection payload exceeds its part");
+    if (rc == LC_OK)
+      rc = copy_part_bytes(input, output, buffer, offset, offset + payload, e);
+    offset += payload;
+  }
+  return rc;
+}
 
 static int import_part(void *context, lc_u64 id, lc_pouch_record_io input,
                        uint64_t end, lc_error *e) {
   collection_import *work = context;
   collection_segment part = {0};
   lc_pouch_record_io output;
-  struct iovec bytes;
-  uint64_t offset = 0;
+  lc_pouch_record_protection source, target;
+  int from_sealed, to_sealed;
   int rc = ps_migration_fund(space(work->owner), end, e);
 
   if (rc == LC_OK)
     rc = open_segment(work->owner, id, 1, 0, &part, e);
-  if (rc == LC_OK)
+  if (rc == LC_OK) {
     output = ps_collection_segment_io(part.segment);
-  bytes.iov_base = work->buffer;
-  while (rc == LC_OK && offset < end) {
-    bytes.iov_len = end - offset > PS_CHUNK ? PS_CHUNK : (size_t)(end - offset);
-    rc = lc_pouch_record_io_read(input, offset, &bytes, 1, e);
-    if (rc == LC_OK)
-      rc = lc_pouch_record_io_append(output, &bytes, 1, e);
-    offset += bytes.iov_len;
+    from_sealed = lc_pouch_record_io_protection(input, &source);
+    to_sealed = lc_pouch_record_io_protection(output, &target);
+    /* A scratch import preserves regions byte for byte. */
+    if (work->workspace)
+      rc = copy_part_bytes(input, output, work->buffer, 0, end, e);
+    else if (from_sealed != to_sealed)
+      rc = failure(e, LC_ERR_PROTOCOL, "collection_corrupt",
+                   "collection import needs matching prefix formats");
+    else if (from_sealed)
+      rc = copy_sealed_part(input, output, &source, &target, work->buffer, end,
+                            e);
+    else
+      rc = copy_part_bytes(input, output, work->buffer, 0, end, e);
   }
   if (rc == LC_OK && id != work->head->active)
     rc = ps_collection_segment_seal(part.segment, e);
@@ -1524,11 +1608,11 @@ static int import_part(void *context, lc_u64 id, lc_pouch_record_io input,
   return rc;
 }
 
-int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
-                                   const char *name, const char *id,
-                                   const lc_collection_disk_head *head,
-                                   ps_collection_import_parts_fn parts,
-                                   void *context, int replace, lc_error *e) {
+static int import_candidate(lc_pouch *target, ps_namespace *ns,
+                            const char *name, const char *id,
+                            const lc_collection_disk_head *head,
+                            ps_collection_import_parts_fn parts, void *context,
+                            int replace, int verify, lc_error *e) {
   ps_collection_owner *owner;
   collection_import work;
   ps_owned_status status;
@@ -1542,15 +1626,15 @@ int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
     return e->code;
   work.owner = owner;
   work.head = head;
-  work.buffer = lc_alloc_with_allocator(&target->allocator, PS_CHUNK);
-  rc = work.buffer ? LC_OK
-                   : failure(e, LC_ERR_NOMEM, NULL,
-                             "cannot allocate collection import buffer");
-  if (rc == LC_OK)
-    rc = create_identity(owner, id, e);
-  if (rc == LC_OK)
-    rc = parts(context, import_part, &work, e);
-  lc_free_with_allocator(&target->allocator, work.buffer);
+  work.workspace = !verify;
+  rc = create_identity(owner, id, e);
+  if (rc == LC_OK && parts) {
+    work.buffer = lc_alloc_with_allocator(&target->allocator, PS_CHUNK);
+    rc = work.buffer ? parts(context, import_part, &work, e)
+                     : failure(e, LC_ERR_NOMEM, NULL,
+                               "cannot allocate collection import buffer");
+    lc_free_with_allocator(&target->allocator, work.buffer);
+  }
   if (rc == LC_OK)
     rc = control_store(owner, head, e);
   if (rc == LC_OK)
@@ -1573,11 +1657,34 @@ int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
     return rc;
   }
   owner->published = 1;
+  if (!verify) {
+    owner_free(owner, 0);
+    return LC_OK;
+  }
   cache_owner(owner);
   rc = receiver_open(owner, target, NULL, 1, &check, e);
   if (check)
     check->close(check);
   return rc;
+}
+
+int ps_collection_import_candidate(lc_pouch *target, ps_namespace *ns,
+                                   const char *name, const char *id,
+                                   const lc_collection_disk_head *head,
+                                   ps_collection_import_parts_fn parts,
+                                   void *context, int replace, lc_error *e) {
+  if (!parts)
+    return failure(e, LC_ERR_INVALID, NULL,
+                   "collection import requires canonical parts");
+  return import_candidate(target, ns, name, id, head, parts, context, replace,
+                          1, e);
+}
+int ps_collection_import_workspace(lc_pouch *target, ps_namespace *ns,
+                                   const char *name, const char *id,
+                                   const lc_collection_disk_head *head,
+                                   ps_collection_import_parts_fn parts,
+                                   void *context, lc_error *e) {
+  return import_candidate(target, ns, name, id, head, parts, context, 0, 0, e);
 }
 
 int ps_collection_import(lc_pouch *target, ps_namespace *ns, const char *name,

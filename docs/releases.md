@@ -26,8 +26,10 @@ The project ships a core SDK archive for each supported target. Selecting
 PostgreSQL adds a separate provider SDK archive for each target.
 
 Complete implementation, verification and review on one development branch.
-Before squashing, exercise the entire release build and test graph from clean
-generated state with the candidate version and intended optional capabilities:
+Use the development checkout's generated state, declared shared cpkt archive
+cache, and prepared workstation tools. Before squashing, exercise the entire
+release build and test graph from clean generated state with the candidate
+version and intended optional capabilities:
 
 ```bash
 : "${LOCKDC_VERSION_OVERRIDE:?Set this to the intended candidate version}"
@@ -42,6 +44,7 @@ environment; an explicit CMake selection or existing cache takes precedence.
 Require the whole exercise to pass before squashing. These candidate artifacts
 are preparation evidence. The signed, tagged commit still requires its final
 clean release gate.
+The release matrix requires a prepared osxcross toolchain for the Darwin SDK.
 
 Then squash the verified tree onto local `trunk`. The engineer amends/signs that
 default-branch commit. Verify its signature and unchanged tree, then create the
@@ -55,11 +58,13 @@ make release
 
 Keep remote release refs unchanged until the clean local release gate passes.
 
-`make release` is the final clean-slate release pipeline. It verifies release
-tag semantics, removes generated state, then runs the same proof graph as
-`make prerelease`: formatting, debug sanitizer tests including Lua coverage,
-Valgrind, full deterministic fuzzing, lockd e2e, and the release matrix. The
-longer performance, churn, and compaction campaigns remain the explicit
+`make release` is the final clean-slate release pipeline. It verifies the
+default branch, clean worktree, commit signature, exact lightweight tag, and
+local osxcross availability before removing generated state. It checks
+formatting without changing the signed tree, then runs the debug sanitizer
+tests including Lua coverage, Valgrind, full deterministic fuzzing, lockd e2e,
+and the release matrix. Longer performance, churn, and compaction campaigns
+remain in the explicit
 `make prerelease-hardening` layer. Use `make release-matrix` when you explicitly
 want to reuse existing build and dependency caches for a faster release
 matrix/package rerun.
@@ -161,8 +166,10 @@ The core release archive contains:
 - `share/lockdc/package-metadata.cmake` and `share/lockdc/dependencies.json`
 - project documentation, licenses and dependency notices
 
-Supply dependency SDKs separately: cpkt, libpslog, lonejson and liblql, using
-the versions and compatibility requirements recorded in the package metadata.
+Install cpkt, libpslog, lonejson and liblql separately. The installed CMake and
+pkg-config files specify the minimum compatible versions. The package metadata
+records the versions CMake selected and the verified source archives. Packaging checks
+the selected versions against the acquisition manifest before staging.
 Add their prefixes to `CMAKE_PREFIX_PATH` or their pkg-config directories to
 `PKG_CONFIG_PATH` as required by the consumer. The core archive includes no
 third-party headers, static archives or shared libraries, and no PostgreSQL or
@@ -170,8 +177,8 @@ Lua module payload. cmocka is used only for tests; cpktmisc is not required.
 See the [C SDK quickstart](../README.md#install-and-link-the-c-sdk) for a
 complete CMake consumer and a client example.
 
-PostgreSQL applications also install the matching optional provider archive and
-the compatible cpktdb SDK. The provider archive supplies its own public header,
+PostgreSQL applications also install the optional provider archive and a
+compatible cpktdb SDK. The provider archive supplies its own public header,
 static/shared libraries, consumer metadata, documentation, licenses and SDK
 provenance. See the [PostgreSQL installation guide](postgres.md#build-link-and-install)
 and [Lua distribution model](lua.md#distribution-model) for their separate

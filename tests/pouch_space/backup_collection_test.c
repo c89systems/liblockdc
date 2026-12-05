@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "../support/lc_test_pouch_locks.h"
+#include "collections.h"
 #include "lc_api_internal.h"
 #include "lc_pouch_crypto.h"
 #include "namespace.h"
@@ -113,6 +114,27 @@ int __wrap_ps_pouch_state_open(const char *path, int create,
   return rc;
 }
 
+static int sealed_backup;
+
+int __real_ps_collection_import_workspace(lc_pouch *, ps_namespace *,
+                                          const char *, const char *,
+                                          const lc_collection_disk_head *,
+                                          ps_collection_import_parts_fn, void *,
+                                          lc_error *);
+int __wrap_ps_collection_import_workspace(lc_pouch *pouch, ps_namespace *ns,
+                                          const char *name, const char *id,
+                                          const lc_collection_disk_head *head,
+                                          ps_collection_import_parts_fn parts,
+                                          void *context, lc_error *e) {
+  if (sealed_backup && parts)
+    return lc_error_set(
+        e, LC_ERR_INVALID, 0,
+        "Sealed backup attempted to copy pinned input segments into scratch",
+        NULL, NULL, "test");
+  return __real_ps_collection_import_workspace(pouch, ns, name, id, head, parts,
+                                               context, e);
+}
+
 int __real_fsync(int fd);
 
 int __wrap_fsync(int fd) {
@@ -216,8 +238,9 @@ static size_t json_read(void *arg, void *buffer, size_t capacity, lc_error *e) {
   return count;
 }
 
-static lc_collection_append_res append(lc_collection *col, const char *id,
-                                       size_t size, char value, lc_error *e) {
+static lc_collection_append_res append_using(lc_collection *col, const char *id,
+                                             size_t size, char value,
+                                             int staged, lc_error *e) {
   json contents = {size, 0, value};
   lc_source *source = NULL;
   lc_collection_append_req request;
@@ -226,9 +249,15 @@ static lc_collection_append_res append(lc_collection *col, const char *id,
   request.append_id = id;
   check(lc_source_from_callbacks(json_read, NULL, NULL, &contents, &source, e),
         e);
-  check(lc_collection_append(col, &request, source, &receipt, e), e);
+  check(staged ? col->append_staged(col, &request, source, &receipt, e)
+               : col->append(col, &request, source, &receipt, e),
+        e);
   lc_source_close(source);
   return receipt;
+}
+static lc_collection_append_res append(lc_collection *col, const char *id,
+                                       size_t size, char value, lc_error *e) {
+  return append_using(col, id, size, value, 0, e);
 }
 
 static void verify_document(lc_collection *collection, uint64_t after,
@@ -701,6 +730,7 @@ static void restore_through_faults(lc_client *client, const char *directory,
 }
 
 int main(int argc, char **argv) {
+  const size_t staged_bytes = 9U * 1024U * 1024U;
   char directory[4096], from[4096], to[4096], fresh[4096], archive[4096];
   char faulted[4096];
   char *from_key = NULL, *to_key = NULL, *archive_key = NULL;
@@ -716,7 +746,7 @@ int main(int argc, char **argv) {
   ps_namespace_view *history = NULL;
   ps_namespace *ns;
   unsigned int versions = 0;
-  lc_collection_append_res first, second, retry;
+  lc_collection_append_res first, second, staged, retry;
   lc_pouch_backup_options backup_options = {0};
   lc_pouch_restore_options restore_options = {0};
   lc_error e;
@@ -752,6 +782,7 @@ int main(int argc, char **argv) {
   col = get(source, "events", 1, &e);
   first = append(col, "first", 40, 'a', &e);
   second = append(col, "second", 455401, 'b', &e);
+  staged = append_using(col, "staged", staged_bytes, 'c', 1, &e);
   lc_collection_close(col);
   col = get(target, "events", 1, &e);
   (void)append(col, "old-events", 24, 'o', &e);
@@ -779,7 +810,9 @@ int main(int argc, char **argv) {
   held = claim(source, "source-owner", &e);
   seed_workers(source, &e);
   backup_options.archive_key = archive_key;
+  sealed_backup = 1;
   check(source->pouch_backup(source, archive, &backup_options, &e), &e);
+  sealed_backup = 0;
   lc_lease_close(held);
   restore_options.archive_key = archive_key;
   restore_with_workers(target, peer, open_client(to, to_key, 0, &e), archive,
@@ -811,7 +844,7 @@ int main(int argc, char **argv) {
   origin_reader = NULL;
   lc_client_close(source);
   col = get(peer, "events", 0, &e);
-  verify_document(col, first.position, 455401, 'b', &e);
+  verify_document(col, second.position, staged_bytes, 'c', &e);
   lc_collection_close(col);
   lc_client_close(peer);
   held = claim(target, "restored-owner", &e);
@@ -823,7 +856,11 @@ int main(int argc, char **argv) {
   retry = append(col, "second", 455401, 'b', &e);
   REQUIRE(retry.duplicate && retry.position == second.position &&
           !strcmp(retry.etag, second.etag));
+  retry = append_using(col, "staged", staged_bytes, 'c', 1, &e);
+  REQUIRE(retry.duplicate && retry.position == staged.position &&
+          !strcmp(retry.etag, staged.etag));
   verify_document(col, first.position, 455401, 'b', &e);
+  verify_document(col, second.position, staged_bytes, 'c', &e);
   lc_collection_close(col);
   col = get(target, "survivor", 0, &e);
   REQUIRE(append(col, "keep", 41, 'p', &e).duplicate);
@@ -853,7 +890,7 @@ int main(int argc, char **argv) {
   REQUIRE(position.acknowledged_index_seq == 0 &&
           position.current_index_seq == 2 && scan.calls == 2);
   ns = history_namespace(target, &e);
-  check(ps_namespace_history_view_open(ns, &history, &e), &e);
+  check(ps_namespace_history_view_open(ns, 0, &history, &e), &e);
   check(ps_namespace_view_visit(history, 1, count_versions, &versions, &e), &e);
   REQUIRE(versions == ((1U << 1) | (1U << 2)));
   ps_namespace_view_close(history);

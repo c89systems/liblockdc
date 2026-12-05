@@ -9,8 +9,6 @@
 #include "pouch_internal.h"
 #include "root_internal.h"
 #include "wire.h"
-#include <errno.h>
-#include <unistd.h>
 
 enum archive_section {
   ARCHIVE_END = 0,
@@ -144,16 +142,6 @@ static void reset_collection_lease(lc_collection_disk_head *head) {
   head->lease.fencing_token = token;
 }
 
-static int close_workspace(const char *path, lc_pouch *pouch, ps_namespace *ns,
-                           int rc, lc_error *e) {
-  ps_namespace_release(ns);
-  lc_pouch_close(pouch);
-  if (path && unlink(path) != 0 && errno != ENOENT && rc == LC_OK)
-    rc = failure(e, LC_ERR_TRANSPORT,
-                 "cannot remove private Pouch collection workspace");
-  return rc;
-}
-
 static int save_part(void *arg, lc_u64 id, lc_pouch_record_io input,
                      uint64_t end, lc_error *e) {
   lc_sink *sink = arg;
@@ -180,20 +168,25 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   lc_pouch *workspace = NULL;
   ps_namespace *ns = NULL;
   ps_backup_collection *converted = NULL;
+  ps_io io = {0};
   unsigned char head[LC_COLLECTION_HEAD_BYTES];
+  ps_space *source_space = ps_root_space(ps_pouch_state_root(out->pouch));
+  int sealed = ps_space_metadata_sealed(source_space);
   int rc;
   if (!out->workspace)
     return failure(e, LC_ERR_INVALID,
                    "Pouch backup collection requires a private workspace");
   rc = ps_backup_collection_workspace(out->workspace, &out->pouch->allocator,
-                                      out->pouch->crypto, &workspace, &ns, e);
+                                      out->pouch->crypto, out->key, &io,
+                                      &workspace, &ns, e);
   if (rc == LC_OK)
-    rc = ps_collection_import(workspace, ns, source->name, source->id,
-                              &source->head, ps_backup_collection_parts, source,
-                              e);
+    rc = ps_collection_import_workspace(
+        workspace, ns, source->name, source->id, &source->head,
+        sealed ? NULL : ps_backup_collection_parts, source, e);
   if (rc == LC_OK)
     rc = ps_backup_collection_rebuild(workspace, ns, source->name, out->key,
-                                      &converted, e);
+                                      sealed ? source : NULL, NULL, &converted,
+                                      e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = lc_collection_head_encode(&converted->head, head, e);
@@ -211,7 +204,8 @@ static int save_collection(archive_output *out, ps_backup_collection *source,
   if (rc == LC_OK)
     rc = ps_backup_collection_parts(converted, save_part, out->sink, e);
   ps_backup_collections_close(converted);
-  return close_workspace(out->workspace, workspace, ns, rc, e);
+  return ps_backup_collection_workspace_close(out->workspace, workspace, ns,
+                                              &io, rc, e);
 }
 
 static int save_namespace(void *arg, const ps_backup_namespace *ns,
@@ -380,7 +374,8 @@ static int read_part(void *arg, uint64_t offset, const struct iovec *parts,
 
 static int restore_parts(void *arg, ps_collection_import_part_fn fn, void *out,
                          lc_error *e) {
-  static const lc_pouch_record_io_ops ops = {read_part, NULL, NULL, NULL, NULL};
+  static const lc_pouch_record_io_ops ops = {read_part, NULL, NULL,
+                                             NULL,      NULL, NULL};
   archive_part *part = arg;
   lc_pouch_record_io io;
   uint64_t i, id = 0;
@@ -408,6 +403,7 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   const lc_allocator *a = &pouch->allocator;
   lc_collection_disk_head head;
   ps_backup_collection *converted = NULL;
+  ps_io io = {0};
   unsigned char encoded[LC_COLLECTION_HEAD_BYTES];
   char id[LC_XID_STRING_SIZE], *name = NULL;
   lc_pouch *workspace = NULL;
@@ -441,15 +437,16 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   if (rc == LC_OK && !work_path)
     rc = failure(e, LC_ERR_INVALID, "collection restore needs a workspace");
   if (rc == LC_OK)
-    rc = ps_backup_collection_workspace(work_path, a, archive_key, &workspace,
-                                        &work_ns, e);
+    rc = ps_backup_collection_workspace(
+        work_path, a, archive_key, pouch->crypto, &io, &workspace, &work_ns, e);
   part.archive = archive;
   if (rc == LC_OK)
-    rc = ps_collection_import(workspace, work_ns, name, id, &head,
-                              restore_parts, &part, e);
+    rc = ps_collection_import_workspace(workspace, work_ns, name, id, &head,
+                                        restore_parts, &part, e);
   if (rc == LC_OK)
-    rc = ps_backup_collection_rebuild(workspace, work_ns, name, pouch->crypto,
-                                      &converted, e);
+    rc = ps_backup_collection_rebuild(
+        workspace, work_ns, name, pouch->crypto, NULL,
+        ps_root_space(ps_pouch_state_root(pouch)), &converted, e);
   if (rc == LC_OK) {
     reset_collection_lease(&converted->head);
     rc = ps_collection_import_candidate(pouch, ns, name, id, &converted->head,
@@ -458,7 +455,8 @@ static int restore_collection(ps_backup_archive *archive, lc_pouch *pouch,
   }
   ps_backup_collections_close(converted);
   lc_free_with_allocator(a, name);
-  return close_workspace(work_path, workspace, work_ns, rc, e);
+  return ps_backup_collection_workspace_close(work_path, workspace, work_ns,
+                                              &io, rc, e);
 }
 
 static int restore_namespace(ps_backup_archive *archive, lc_pouch *pouch,
@@ -534,7 +532,7 @@ static int restore_namespace(ps_backup_archive *archive, lc_pouch *pouch,
   return rc;
 }
 
-int ps_backup_root_import(int fd, lc_pouch *candidate,
+static int import_archive(int fd, lc_pouch *candidate,
                           lc_pouch_crypto *archive_key, const char *workspace,
                           int merge, lc_error *e) {
   ps_backup_archive *archive = NULL;
@@ -561,10 +559,18 @@ int ps_backup_root_import(int fd, lc_pouch *candidate,
   return rc;
 }
 
+typedef struct incomplete_history {
+  const char *name;
+  struct incomplete_history *next;
+} incomplete_history;
+
 typedef struct seed_root {
   lc_pouch *source, *target;
   const ps_backup_namespace *ns;
   ps_namespace *target_ns;
+  const char *workspace;
+  incomplete_history **incomplete;
+  int preserve_leases;
 } seed_root;
 
 static int seed_record(void *arg, uint64_t id,
@@ -575,9 +581,9 @@ static int seed_record(void *arg, uint64_t id,
   int rc = open_body(seed->ns, entry, &window, &io, e);
   (void)id;
   if (rc == LC_OK)
-    rc = ps_backup_state_copy(seed->source->crypto, io, seed->target,
-                              seed->target_ns,
-                              ps_backup_namespace_name(seed->ns), entry, e);
+    rc = ps_backup_state_copy(
+        seed->source->crypto, io, seed->target, seed->target_ns,
+        ps_backup_namespace_name(seed->ns), entry, seed->preserve_leases, e);
   ps_namespace_read_close(window);
   return rc;
 }
@@ -588,22 +594,77 @@ static int seed_marker(void *arg, const void *name, size_t name_length,
   return put_marker(seed->target_ns, name, name_length, value, length, 0, e);
 }
 
+static int seed_collection(seed_root *seed, ps_backup_collection *source,
+                           lc_error *e) {
+  lc_pouch *workspace = NULL;
+  ps_namespace *ns = NULL;
+  ps_backup_collection *converted = NULL, *parts = source;
+  ps_io io = {0};
+  ps_space *source_space = ps_root_space(ps_pouch_state_root(seed->source));
+  ps_space *target_space = ps_root_space(ps_pouch_state_root(seed->target));
+  lc_collection_disk_head head = source->head;
+  int sealed = ps_space_metadata_sealed(source_space);
+  int convert = sealed || ps_space_metadata_sealed(target_space);
+  int rc = LC_OK;
+  if (!seed->preserve_leases)
+    reset_collection_lease(&head);
+  if (convert) {
+    if (!seed->workspace)
+      return failure(e, LC_ERR_INVALID,
+                     "metadata rewrite requires its collection workspace");
+    rc = ps_backup_collection_workspace(
+        seed->workspace, &seed->target->allocator, seed->source->crypto,
+        seed->target->crypto, &io, &workspace, &ns, e);
+    if (rc == LC_OK)
+      rc = ps_collection_import_workspace(
+          workspace, ns, source->name, source->id, &head,
+          sealed ? NULL : ps_backup_collection_parts, source, e);
+    if (rc == LC_OK)
+      rc = ps_backup_collection_rebuild(
+          workspace, ns, source->name, seed->target->crypto,
+          sealed ? source : NULL, target_space, &converted, e);
+    if (rc == LC_OK) {
+      parts = converted;
+      head = converted->head;
+    }
+  }
+  if (rc == LC_OK)
+    rc = ps_collection_import(seed->target, seed->target_ns, source->name,
+                              source->id, &head, ps_backup_collection_parts,
+                              parts, e);
+  ps_backup_collections_close(converted);
+  return convert ? ps_backup_collection_workspace_close(
+                       seed->workspace, workspace, ns, &io, rc, e)
+                 : rc;
+}
+
 static int seed_namespace(void *arg, const ps_backup_namespace *ns,
                           lc_error *e) {
   seed_root *seed = arg;
   const lc_pouch_retention_work *work = ps_backup_namespace_retention(ns);
   const ps_backup_collection *collection;
-  lc_collection_disk_head head;
+  int needs_rescan = 0;
   int rc = ps_root_namespace_acquire(ps_pouch_state_root(seed->target),
                                      ps_backup_namespace_name(ns), 1,
                                      &seed->target_ns, e);
   seed->ns = ns;
-  if (rc == LC_OK)
-    rc = ps_backup_namespace_history(ns, seed_record, seed, e);
-  if (rc == LC_OK)
-    rc = ps_backup_namespace_records(seed->source, ns, seed_record, seed, e);
+  /* History markers must be visible before append can reclaim old sources. */
   if (rc == LC_OK)
     rc = ps_backup_namespace_markers(ns, seed_marker, seed, e);
+  if (rc == LC_OK)
+    rc = ps_backup_namespace_seed_records(
+        seed->source, ns, seed_record, seed,
+        seed->incomplete ? &needs_rescan : NULL, e);
+  if (rc == LC_OK && needs_rescan) {
+    incomplete_history *gap = lc_alloc_with_allocator(NULL, sizeof(*gap));
+    if (!gap)
+      rc = failure(e, LC_ERR_NOMEM, "cannot track incomplete Pouch history");
+    else {
+      gap->name = ps_backup_namespace_name(ns);
+      gap->next = *seed->incomplete;
+      *seed->incomplete = gap;
+    }
+  }
   if (rc == LC_OK && work->present)
     rc = ps_namespace_retention_hint_ensure(seed->target_ns, e);
   if (rc == LC_OK && work->phase != LC_POUCH_RETENTION_IDLE)
@@ -612,22 +673,56 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
     rc = ps_namespace_work_ensure(seed->target_ns,
                                   LC_POUCH_STORAGE_WORK_TERMINAL, 0, e);
   for (collection = ps_backup_namespace_collections(ns);
-       rc == LC_OK && collection; collection = collection->next) {
-    head = collection->head;
-    reset_collection_lease(&head);
-    rc = ps_collection_import(seed->target, seed->target_ns, collection->name,
-                              collection->id, &head, ps_backup_collection_parts,
-                              (ps_backup_collection *)collection, e);
-  }
+       rc == LC_OK && collection; collection = collection->next)
+    rc = seed_collection(seed, (ps_backup_collection *)collection, e);
   ps_namespace_release(seed->target_ns);
   seed->target_ns = NULL;
   return rc;
 }
 
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *view,
-                        lc_pouch *candidate, lc_error *e) {
+                        lc_pouch *candidate, const char *workspace,
+                        int preserve_leases, lc_error *e) {
   seed_root seed = {0};
   seed.source = source;
   seed.target = candidate;
+  seed.workspace = workspace;
+  seed.preserve_leases = preserve_leases;
   return ps_backup_view_visit(view, seed_namespace, &seed, e);
+}
+
+int ps_backup_root_import(int fd, lc_pouch *candidate,
+                          lc_pouch_crypto *archive_key, const char *workspace,
+                          lc_pouch *destination, const ps_backup_view *merge,
+                          lc_error *e) {
+  incomplete_history *incomplete = NULL;
+  seed_root seed = {0};
+  int rc = LC_OK;
+  if (merge) {
+    seed.source = destination;
+    seed.target = candidate;
+    seed.workspace = workspace;
+    seed.incomplete = &incomplete;
+    rc = ps_backup_view_visit(merge, seed_namespace, &seed, e);
+  }
+  if (rc == LC_OK)
+    rc =
+        import_archive(fd, candidate, archive_key, workspace, merge != NULL, e);
+  while (incomplete) {
+    incomplete_history *gap = incomplete;
+    if (rc == LC_OK) {
+      lc_pouch_generation acknowledged;
+      int consumers;
+      /* Only a merge that required a rescan removes the original consumers. */
+      rc = lc_pouch_history_oldest_acknowledged(candidate, gap->name,
+                                                &consumers, &acknowledged, e);
+      if (rc == LC_OK && consumers)
+        rc = lc_error_set(e, LC_ERR_PROTOCOL, 0,
+                          "cannot verify all pending Pouch history", gap->name,
+                          "pouch_history_unavailable", "pouch");
+    }
+    incomplete = gap->next;
+    lc_free_with_allocator(NULL, gap);
+  }
+  return rc;
 }

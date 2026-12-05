@@ -134,9 +134,14 @@ static void bounded_discard(void *context, uint64_t offset) {
   lc_pouch_record_io io = ps_record_output(&b->writer);
   io.ops->discard(io.context, offset);
 }
+static void bounded_protection(void *context, lc_pouch_record_protection *out) {
+  ps_namespace_body *body = context;
+  (void)lc_pouch_record_io_protection(ps_record_output(&body->writer), out);
+}
 lc_pouch_record_io ps_namespace_body_output(ps_namespace_body *b) {
   static const lc_pouch_record_io_ops ops = {
-      NULL, bounded_append, bounded_patch, bounded_tail, bounded_discard};
+      NULL,         bounded_append,  bounded_patch,
+      bounded_tail, bounded_discard, bounded_protection};
   lc_pouch_record_io output;
   if (b && b->bounded) {
     output.ops = &ops;

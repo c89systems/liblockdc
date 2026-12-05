@@ -15,11 +15,11 @@ are available.
 
 ## Install and link the C SDK
 
-Extract the [target SDK archive](docs/releases.md#sdk-archives) and its matching
-cpkt, libpslog, lonejson, and liblql SDKs. Each prefix should contain the
-archive's `include/` and `lib/` directories. Use a compiler and runtime
-compatible with the target SDK. For GNU shared builds, the supplied dependencies
-require glibc 2.43 or later.
+Extract the target SDK archive and compatible cpkt, libpslog, lonejson, and
+liblql SDKs. Each prefix should contain the archive's `include/` and `lib/`
+directories. Use a compiler and runtime compatible with the target SDK. For GNU
+shared builds, the supplied dependencies require glibc 2.43 or later.
+[SDK archives](docs/releases.md#sdk-archives)
 
 Save the C program in the next section as `quickstart.c` alongside this
 `CMakeLists.txt`.
@@ -28,7 +28,7 @@ Save the C program in the next section as `quickstart.c` alongside this
 cmake_minimum_required(VERSION 3.24)
 project(lockdc_quickstart LANGUAGES C)
 
-find_package(lockdc CONFIG REQUIRED COMPONENTS static)
+find_package(lockdc 0.32.0 CONFIG REQUIRED COMPONENTS static)
 add_executable(quickstart quickstart.c)
 set_target_properties(quickstart PROPERTIES
     C_STANDARD 90 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
@@ -47,7 +47,7 @@ cmake --build build
 ```
 
 For shared linkage, request the `shared` component and link to
-`lockdc::shared`. The v0.32.0 core shared library uses ABI **10**. Rebuild
+`lockdc::shared`. The v0.33.0 core shared library uses ABI **10**. Rebuild
 applications and native modules that used ABI 9 with the matching SDK.
 See [ABI compatibility](docs/c-api.md#abi-and-storage-compatibility) and the
 [SDK archive guide](docs/releases.md#sdk-archives).
@@ -246,6 +246,9 @@ backing up or moving the store.
 - **Journal and checkpoints.** The journal records changes and checksummed
   checkpoints bound replay. Recovery validates complete records before
   admitting writers. Query indexes can be rebuilt from canonical records.
+- **Encryption at rest.** When you supply a Pouch key, the container
+  encrypts bodies and authenticates encrypted metadata, including namespace
+  and collection names, state keys, append IDs, and persisted query data.
 - **Ownership and durability.** One writer owns the root by default. Set
   `single_writer=false` explicitly for shared writers. NoSync is the default.
   Set `durable_sync=true` to wait for the durable journal boundary before a
@@ -255,8 +258,10 @@ backing up or moving the store.
   `pouch://` takes exclusive ownership, streams its data and retained history
   into a verified container, atomically switches the original path, and then
   removes the legacy files. Close existing clients and keep the legacy key
-  available before upgrading. Set `disable_migration=true` to reject legacy
-  roots. The optional `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` build also exposes
+  available before upgrading. The same open upgrades encrypted v0.32.0
+  containers to protect their metadata. Set `disable_migration=true` to
+  refuse roots that require either upgrade.
+  The optional `LOCKDC_ENABLE_POUCH_MULTIFILE=ON` build also exposes
   the writable directory receiver at `pouch+multifile://`.
 
 See [storage and recovery](docs/pouch-storage.md),

@@ -2,7 +2,8 @@
 #define POUCH_SPACE_CATALOG_H
 #include "space.h"
 #define PS_CATALOG 5U
-#define PS_CATALOG_NAME_MAX (PS_JOURNAL - 104U)
+#define PS_CATALOG_RECORD_HEADER 104U
+#define PS_CATALOG_NAME_MAX (PS_JOURNAL - PS_CATALOG_RECORD_HEADER)
 #define PS_CATALOG_MARKER_MAX 8192U
 enum ps_catalog_kind {
   PS_CATALOG_NAMESPACE,
@@ -84,9 +85,15 @@ int ps_catalog_get_segment_for_edit(ps_space *, uint64_t owner, const void *,
                                     size_t, ps_catalog_view **, lc_error *);
 int ps_catalog_view_info(const ps_catalog_view *, ps_catalog_info *,
                          lc_error *);
+/* The next structural publication must finish durability of this marker. */
+int ps_catalog_stage_marker(ps_space *, ps_budget *, uint64_t owner,
+                            const void *, size_t, const ps_ref *, const void *,
+                            size_t, ps_catalog_info *, lc_error *);
 int ps_catalog_view_marker(const ps_catalog_view *, const unsigned char **,
                            size_t *, lc_error *);
 void ps_catalog_view_close(ps_catalog_view *);
+int ps_catalog_marker_prefix_present(ps_space *, uint64_t owner,
+                                     unsigned char prefix, int *, lc_error *);
 typedef int (*ps_catalog_visit_fn)(void *, const void *, size_t,
                                    const ps_catalog_info *, lc_error *);
 /* Captures matching bindings at one durable prefix. Callbacks run outside the

@@ -1,5 +1,22 @@
 # Release notes
 
+## 0.33.0
+
+- Encrypt application metadata in encrypted single-file Pouch stores. An
+  ordinary `pouch://` open upgrades v0.32.0 encrypted containers in place
+  under exclusive ownership. Stop clients before upgrading, keep the original
+  key, and allow space for a second store. See [encrypted container upgrade](docs/pouch-storage.md#upgrade-a-v0320-encrypted-container).
+- Preserve pending consumer revisions in backup, restore, and metadata upgrade.
+  Backup and upgrade report `pouch_history_unavailable` if they cannot verify
+  the required revisions. A restore merge can proceed when the affected
+  consumers will rescan. See [Pouch backup and restore](docs/pouch-backup.md).
+- Upgrade lonejson to 0.53.0 (ABI 29) across all seven SDK targets. The Lua rock
+  accepts lonejson 0.51.0-1 or newer. SSE handlers and JSON decoders now receive
+  `data:` as bytes arrive.
+- CMake and pkg-config consumers use minimum dependency versions, including
+  liblockdc 0.32.0 for the PostgreSQL provider and lonejson 0.50.0 for the
+  native JSON dependency. Core ABI **10** and provider ABI **0** continue.
+
 ## 0.32.0
 
 - Make single-file Pouch the default local receiver. An eligible multifile

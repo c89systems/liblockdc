@@ -2,6 +2,7 @@
 #include "coordination.h"
 #include "lc_api_internal.h"
 #include "namespace_internal.h"
+#include "outbox_markers.h"
 
 struct ps_namespace_metadata {
   ps_namespace *ns;
@@ -14,20 +15,26 @@ int ps_namespace_metadata_begin(ps_namespace *ns, int maintenance,
                                 lc_error *e) {
   ps_namespace_metadata *metadata;
   struct ps_namespace_data *d;
-  int rc;
+  int history, rc;
   if (!out)
     return lc_error_set(e, LC_ERR_INVALID, 0, "native metadata requires output",
                         NULL, NULL, "pouch");
   *out = NULL;
+  rc = ps_ns_enter_checkpoint(ns, &d, e);
+  if (rc != LC_OK)
+    return rc;
+  /* Checkpoint slots can supersede an earlier pending version of a key. */
+  rc = ps_history_markers_present(ns, &history, e);
+  if (rc != LC_OK || history) {
+    ps_ns_leave(d);
+    return rc;
+  }
   metadata = lc_calloc_with_allocator(NULL, 1, sizeof(*metadata));
-  if (!metadata)
+  if (!metadata) {
+    ps_ns_leave(d);
     return lc_error_set(e, LC_ERR_NOMEM, 0,
                         "cannot allocate native metadata owner", NULL, NULL,
                         "pouch");
-  rc = ps_ns_enter_checkpoint(ns, &d, e);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(NULL, metadata);
-    return rc;
   }
   rc = ps_ns_finish_seal(d, e);
   if (rc == LC_OK && !maintenance &&

@@ -33,6 +33,13 @@ allows cleanup to resume after a process exits. Before publication, the legacy
 directory remains authoritative and a later open can rebuild the candidate.
 See [the upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
 
+The metadata upgrade takes the same destination lock and opens the source with
+exclusive lifetime ownership. It authenticates the key, recovers the selected
+canonical tails, and writes a private replacement. After verifying the new
+file, it checks the source publication cut and switches the pathname under
+the application guard barrier. The next open can reclaim staging left before
+or after the switch. See [encrypted container upgrade](pouch-storage.md#upgrade-a-v0320-encrypted-container).
+
 Backup pins immutable state and collection views at a common publication cut
 for the archive writer. Restore builds and syncs a private candidate, then
 compares the live destination against the captured cut under the publication
@@ -68,10 +75,27 @@ physical prefix. A copy-on-write directory binds typed identities to extents.
 Each revision batch has one checksum and one starting sequence. Its members
 retain typed ownership, extent checksums, and explicit lengths. The required
 root layout bits identify these encodings before journal replay.
-Namespace checkpoint controls
-carry five variable-width integers in the journal or checkpoint metadata.
-Controls that fit in a directory binding stay in the leaf. Larger controls use
-the existing packed descriptor pages.
+On encrypted roots an authenticated layout bit also selects sealed metadata.
+Root authentication precedes journal recovery, including when a live shared
+client adopts a new checkpoint. The journal, packed descriptor
+pages, external metadata values, and canonical record prefixes authenticate
+separately under metadata keys derived from the store key and root identity.
+Sealed catalog publications use compact journal frames to preserve the
+catalog name and combined marker size limits.
+Canonical streams in a sealed store require a sealed key and metadata prefix
+wherever a record carries logical metadata. The tag binds the prefix to its
+stream owner, stream ID, incarnation, and logical byte offset. Relocating a
+record to a different stream or logical offset reseals its prefix. Collection
+chunk metadata uses the same binding with a fixed-size envelope in the chunk
+prefix.
+Physical routing fields remain available to the allocator, and bodies retain
+their existing streaming codec. Collection backup and restore protect the
+private collection workspace with a memory-only key scope when either
+endpoint is encrypted.
+Namespace checkpoint controls carry five variable-width integers in the
+journal or checkpoint metadata. In a sealed root the checkpoint stores these
+controls in authenticated descriptor pages. Plaintext roots can keep small
+controls inline in a directory leaf.
 Small canonical key records are stored with their revision and checkpoint
 descriptors. Larger records and transactions that need the journal space
 retain separately allocated extents.

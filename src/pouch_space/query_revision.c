@@ -1,5 +1,6 @@
 #include "budget.h"
 #include "lc_api_internal.h"
+#include "metadata_value.h"
 #include "namespace_work.h"
 #include "query_index.h"
 #include "revision.h"
@@ -8,13 +9,8 @@
 
 typedef struct value_input {
   ps_namespace *ns;
-  ps_reader *reader;
+  ps_metadata_value_reader value;
 } value_input;
-typedef struct value_output {
-  lc_sink sink;
-  ps_writer *writer;
-  uint64_t maximum, written;
-} value_output;
 typedef struct query_revision {
   ps_namespace *ns;
   ps_budget *budget;
@@ -67,14 +63,14 @@ static int input_read(void *context, uint64_t offset, const struct iovec *parts,
   value_input *input = context;
   int i, rc = LC_OK;
   for (i = 0; rc == LC_OK && i < count; ++i) {
-    rc = ps_read_at(input->reader, offset, parts[i].iov_base, parts[i].iov_len,
-                    e);
+    rc = ps_metadata_value_read_at(&input->value, offset, parts[i].iov_base,
+                                   parts[i].iov_len, e);
     offset += parts[i].iov_len;
   }
   return rc;
 }
-static const lc_pouch_record_io_ops input_ops = {input_read, NULL, NULL, NULL,
-                                                 NULL};
+static const lc_pouch_record_io_ops input_ops = {input_read, NULL, NULL,
+                                                 NULL,       NULL, NULL};
 static int query_open(void *context, const char *name,
                       const lc_pouch_index_artifact_id *id,
                       lc_pouch_index_input *out, lc_error *e) {
@@ -102,18 +98,22 @@ static int query_open(void *context, const char *name,
     if (!input)
       rc = failure(e, LC_ERR_NOMEM, "cannot capture query-index value");
   }
+  if (rc == LC_OK && input)
+    rc = ps_metadata_value_reader_init(&input->value, root->space, key, reader,
+                                       e);
   if (rc == LC_OK && input) {
-    input->reader = reader;
     input->ns = ns;
     out->handle = input;
-    out->bytes = ps_read_size(reader);
+    out->bytes = input->value.bytes;
     out->io.ops = &input_ops;
     out->io.context = input;
     ps_read_reference(reader, &ref);
     signature(key, &ref, out->bytes, &out->signature);
     reader = NULL;
     ns = NULL;
+    input = NULL;
   }
+  lc_free_with_allocator(&root->crypto_allocator, input);
   ps_reader_close(reader);
   ps_namespace_release(ns);
   return rc;
@@ -125,7 +125,8 @@ static void query_close(void *context, lc_pouch_index_input *captured) {
   if (!input)
     return;
   ns = input->ns;
-  ps_reader_close(input->reader);
+  ps_metadata_value_reader_cleanup(&input->value);
+  ps_reader_close(input->value.reader);
   lc_free_with_allocator(&ns->root->crypto_allocator, input);
   memset(captured, 0, sizeof(*captured));
   ps_namespace_release(ns);
@@ -148,34 +149,12 @@ static int query_signature(void *context, const char *name,
     if (rc == LC_OK && present)
       rc = ps_value_validate(root->space, key, &ref, &valid, e);
     if (rc == LC_OK && present && valid)
+      rc = ps_metadata_value_size(root->space, bytes, &bytes, e);
+    if (rc == LC_OK && present && valid)
       signature(key, &ref, bytes, out);
   }
   ps_namespace_release(ns);
   return rc;
-}
-static int output_write(lc_sink *sink, const void *bytes, size_t length,
-                        lc_error *e) {
-  value_output *out = sink->impl;
-  int rc;
-  if (length > out->maximum - out->written) {
-    failure(e, LC_ERR_INVALID, "query-index producer exceeds admitted bound");
-    return 0;
-  }
-  rc = ps_write(out->writer, bytes, length, e);
-  if (rc == LC_OK)
-    out->written += length;
-  return rc == LC_OK;
-}
-static int produce_value(ps_writer *writer, uint64_t bound,
-                         lc_pouch_index_produce_fn produce, void *producer,
-                         lc_error *e) {
-  value_output out;
-  memset(&out, 0, sizeof(out));
-  out.sink.impl = &out;
-  out.sink.write = output_write;
-  out.writer = writer;
-  out.maximum = bound;
-  return produce(producer, &out.sink, e);
 }
 static int query_replace(void *context, const char *name,
                          const lc_pouch_index_artifact_id *id, uint64_t bound,
@@ -194,7 +173,7 @@ static int query_replace(void *context, const char *name,
   if (rc == LC_OK)
     rc = ps_namespace_work_ensure(ns, LC_POUCH_STORAGE_WORK_ORDINARY, 0, e);
   if (rc == LC_OK)
-    rc = ps_budget_plan_value(&plan, bound, e);
+    rc = ps_metadata_value_plan(root->space, &plan, bound, e);
   if (rc == LC_OK)
     rc = ps_budget_open(root->space, &plan, &budget, e);
   if (rc == LC_OK) {
@@ -202,7 +181,8 @@ static int query_replace(void *context, const char *name,
     rc = ps_begin(root->space, budget, key, &writer, e);
   }
   if (rc == LC_OK)
-    rc = produce_value(writer, bound, produce, producer, e);
+    rc = ps_metadata_value_produce(root->space, key, writer, bound, produce,
+                                   producer, e);
   if (rc == LC_OK)
     rc = ps_revision_publish(&writer, 1, durable, PS_COMMIT_DEFAULT, NULL, NULL,
                              e);
@@ -316,17 +296,20 @@ static int query_prepare(void *context, const char *name,
     key.owner = revision->ns->identity.owner;
   }
   if (rc == LC_OK)
-    rc = ps_budget_plan_value(&plan, bound, e);
+    rc = ps_metadata_value_plan(root->space, &plan, bound, e);
   if (rc == LC_OK)
-    rc = ps_budget_plan_value(&plan, manifest_bound, e);
+    rc = ps_metadata_value_plan(root->space, &plan, manifest_bound, e);
   if (rc == LC_OK)
     rc = ps_budget_open(root->space, &plan, &revision->budget, e);
   if (rc == LC_OK)
     rc = ps_begin(root->space, revision->budget, key, &revision->writers[0], e);
   if (rc == LC_OK)
-    rc = produce_value(revision->writers[0], bound, produce, producer, e);
+    rc = ps_metadata_value_produce(root->space, key, revision->writers[0],
+                                   bound, produce, producer, e);
   if (rc == LC_OK)
     rc = ps_revision_writer_info(revision->writers[0], &ref, &bytes, e);
+  if (rc == LC_OK)
+    rc = ps_metadata_value_size(root->space, bytes, &bytes, e);
   if (rc == LC_OK)
     signature(key, &ref, bytes, out);
   ps_namespace_release(ns);
@@ -347,7 +330,8 @@ static int query_publish(void *context, void *build, const char *name,
   if (rc == LC_OK)
     rc = ps_begin(root->space, revision->budget, key, &revision->writers[1], e);
   if (rc == LC_OK)
-    rc = produce_value(revision->writers[1], bound, produce, producer, e);
+    rc = ps_metadata_value_produce(root->space, key, revision->writers[1],
+                                   bound, produce, producer, e);
   if (rc == LC_OK)
     rc = ps_namespace_work_stage_ordinary(revision->ns, 0, &work_pending, e);
   if (rc == LC_OK)

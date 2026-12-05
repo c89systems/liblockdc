@@ -1,32 +1,74 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 set(_lockdc_postgres_prefix "${PACKAGE_PREFIX_DIR}")
-find_dependency(lockdc @PROJECT_VERSION@ CONFIG REQUIRED)
-find_dependency(CpktPostgres CONFIG REQUIRED)
-set(PACKAGE_PREFIX_DIR "${_lockdc_postgres_prefix}")
+set(lockdc_postgres_static_FOUND FALSE)
+set(lockdc_postgres_shared_FOUND FALSE)
+find_dependency(lockdc @LOCKDC_COMPATIBLE_SINCE@ CONFIG)
+
+set(_lockdc_postgres_static_library "${_lockdc_postgres_prefix}/lib/liblockdc_postgres.a")
+set(_lockdc_postgres_shared_library
+  "${_lockdc_postgres_prefix}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@lockdc_postgres@CMAKE_SHARED_LIBRARY_SUFFIX@")
+set(_lockdc_postgres_variants "")
+set(_lockdc_core_abi_errors "")
 foreach(variant static shared)
-  set(lockdc_postgres_${variant}_FOUND FALSE)
-  if(NOT TARGET lockdc::${variant})
+  if(NOT TARGET lockdc::${variant} OR NOT EXISTS "${_lockdc_postgres_${variant}_library}")
     continue()
   endif()
-  if(variant STREQUAL "static")
-    set(payload "${PACKAGE_PREFIX_DIR}/lib/liblockdc_postgres.a")
-    set(provider cpkt::postgres)
-    set(kind STATIC)
-  else()
-    set(payload "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@lockdc_postgres@CMAKE_SHARED_LIBRARY_SUFFIX@")
-    set(provider cpkt::postgres_shared)
-    set(kind SHARED)
+
+  # Read the headers used by this core target, including build-tree aliases.
+  get_target_property(_lockdc_core_includes lockdc::${variant}
+    INTERFACE_INCLUDE_DIRECTORIES)
+  set(_lockdc_core_abi "")
+  foreach(_lockdc_include_dir IN LISTS _lockdc_core_includes)
+    if(_lockdc_include_dir MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+      set(_lockdc_include_dir "${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${_lockdc_include_dir}/lc/version.h")
+      file(STRINGS "${_lockdc_include_dir}/lc/version.h" _lockdc_core_abi
+        REGEX "^#define LC_ABI_VERSION [0-9]+$" LIMIT_COUNT 1)
+      string(REGEX REPLACE "^#define LC_ABI_VERSION " "" _lockdc_core_abi "${_lockdc_core_abi}")
+      break()
+    endif()
+  endforeach()
+  if(NOT _lockdc_core_abi STREQUAL "@LOCKDC_ABI_VERSION@")
+    list(APPEND _lockdc_core_abi_errors
+      "lockdc_postgres requires core ABI @LOCKDC_ABI_VERSION@. The selected lockdc::${variant} headers report ABI '${_lockdc_core_abi}'.")
+    continue()
   endif()
-  if(EXISTS "${payload}" AND NOT TARGET lockdc::postgres_${variant})
-    add_library(lockdc::postgres_${variant} ${kind} IMPORTED)
-    set_target_properties(lockdc::postgres_${variant} PROPERTIES
-      IMPORTED_LOCATION "${payload}"
-      INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
-      INTERFACE_LINK_LIBRARIES "${provider};lockdc::${variant}")
-  endif()
-  if(TARGET lockdc::postgres_${variant})
-    set(lockdc_postgres_${variant}_FOUND TRUE)
+  list(APPEND _lockdc_postgres_variants "${variant}")
+endforeach()
+
+# Validate the whole request before loading provider dependencies or publishing targets.
+set(_lockdc_postgres_lookup_errors "")
+if(NOT _lockdc_postgres_variants)
+  list(APPEND _lockdc_postgres_lookup_errors
+    "lockdc_postgres has no provider library with a compatible lockdc core target.")
+endif()
+foreach(component IN LISTS lockdc_postgres_FIND_COMPONENTS)
+  if(lockdc_postgres_FIND_REQUIRED_${component} AND NOT component IN_LIST _lockdc_postgres_variants)
+    list(APPEND _lockdc_postgres_lookup_errors
+      "Required lockdc_postgres component '${component}' is unavailable.")
   endif()
 endforeach()
-check_required_components(lockdc_postgres)
+if(_lockdc_postgres_lookup_errors)
+  set(lockdc_postgres_FOUND FALSE)
+  string(JOIN " " lockdc_postgres_NOT_FOUND_MESSAGE
+    ${_lockdc_postgres_lookup_errors} ${_lockdc_core_abi_errors})
+  return()
+endif()
+
+find_dependency(CpktPostgres @LOCKDC_CPKT_POSTGRES_MIN_VERSION@ CONFIG)
+set(PACKAGE_PREFIX_DIR "${_lockdc_postgres_prefix}")
+set(_lockdc_postgres_static_dependency cpkt::postgres)
+set(_lockdc_postgres_shared_dependency cpkt::postgres_shared)
+foreach(variant IN LISTS _lockdc_postgres_variants)
+  if(NOT TARGET lockdc::postgres_${variant})
+    string(TOUPPER "${variant}" _lockdc_postgres_kind)
+    add_library(lockdc::postgres_${variant} ${_lockdc_postgres_kind} IMPORTED)
+    set_target_properties(lockdc::postgres_${variant} PROPERTIES
+      IMPORTED_LOCATION "${_lockdc_postgres_${variant}_library}"
+      INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+      INTERFACE_LINK_LIBRARIES "${_lockdc_postgres_${variant}_dependency};lockdc::${variant}")
+  endif()
+  set(lockdc_postgres_${variant}_FOUND TRUE)
+endforeach()

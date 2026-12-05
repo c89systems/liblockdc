@@ -99,6 +99,9 @@ int ps_stream_recovery_cover(ps_stream *, uint64_t covered, uint64_t checkpoint,
  * no writer and retains the existing uncertain-I/O poison semantics. Shared
  * append admission returns PENDING while a peer owns the stream edit guard. */
 int ps_stream_begin(ps_stream *, ps_stream_writer **, lc_error *);
+ps_space *ps_stream_identity(ps_stream *, ps_key *, uint64_t *incarnation);
+ps_space *ps_stream_reader_identity(ps_stream_reader *, ps_key *, uint64_t *);
+ps_space *ps_stream_window_identity(ps_stream_window *, ps_key *, uint64_t *);
 uint64_t ps_stream_writer_start(const ps_stream_writer *);
 /* Reserve at least bytes from this append's start without advancing its tail
  * or writing canonical bytes. Existing grants stay private to this stream.
@@ -151,6 +154,11 @@ int ps_stream_read_open(ps_stream *, uint64_t offset, uint64_t bytes,
  * many windows while sharing bounded scratch across the actual replay. */
 int ps_stream_window_open(ps_stream *, uint64_t offset, uint64_t bytes,
                           ps_stream_window **, lc_error *);
+/* Capture the contiguous raw suffix of a committed span after repacking.
+ * Its start may fall inside an old record. With no raw suffix, returns a
+ * NULL window and sets start to the span's end. */
+int ps_stream_history_window_open(ps_stream *, uint64_t bytes, uint64_t *start,
+                                  ps_stream_window **, lc_error *);
 /* Pin the selected window under the space mutex. Certify any provisional
  * pin and verify the window before the first read. */
 int ps_stream_window_pin_locked(ps_space *, ps_key, const ps_ref *,

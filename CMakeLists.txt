@@ -85,7 +85,7 @@ set(LOCKDC_ZLIB_VERSION "1.3.2" CACHE STRING "Pinned zlib release supplied by cp
 set(LOCKDC_CURL_VERSION "8.22.0" CACHE STRING "Pinned curl release supplied by cpkt.")
 set(LOCKDC_NGHTTP2_VERSION "1.70.0" CACHE STRING "Pinned nghttp2 release supplied by cpkt.")
 set(LOCKDC_LIBSSH2_VERSION "1.11.1" CACHE STRING "Pinned libssh2 release supplied by cpkt.")
-set(LOCKDC_LONEJSON_VERSION "0.50.0" CACHE STRING "Pinned lonejson release used for mapped JSON load/save and internal JSON parsing helpers." FORCE)
+set(LOCKDC_LONEJSON_VERSION "0.53.0" CACHE STRING "Pinned lonejson release used for mapped JSON load/save and internal JSON parsing helpers." FORCE)
 set(LOCKDC_LONEJSON_ABI_VERSION "29" CACHE STRING "Pinned lonejson shared-library ABI/SOVERSION." FORCE)
 set(LOCKDC_LIBLQL_VERSION "0.4.1" CACHE STRING "Pinned liblql release used for pouch LQL query support." FORCE)
 set(LOCKDC_LIBLQL_ABI_VERSION "0" CACHE STRING "Pinned liblql shared-library ABI/SOVERSION." FORCE)
@@ -93,6 +93,21 @@ set(LOCKDC_CMOCKA_VERSION "2.0.2" CACHE STRING "Pinned cmocka release used for u
 set(LOCKDC_PSLOG_VERSION "0.13.0" CACHE STRING "Pinned libpslog release used for SDK logging." FORCE)
 set(LOCKDC_CPKT_VERSION "0.7.0" CACHE STRING "Pinned cpkt dependency bundle version." FORCE)
 set(LOCKDC_CPKTDB_VERSION "0.4.0" CACHE STRING "Pinned cpktdb database bundle version." FORCE)
+
+# CMake consumption baselines. The acquisition pins above can advance separately.
+set(LOCKDC_CURL_MIN_VERSION "8.22.0")
+set(LOCKDC_OPENSSL_MIN_VERSION "3.6.5")
+set(LOCKDC_ZLIB_MIN_VERSION "1.3.2")
+set(LOCKDC_NGHTTP2_MIN_VERSION "1.70.0")
+set(LOCKDC_LIBSSH2_MIN_VERSION "1.11.1")
+set(LOCKDC_PSLOG_MIN_VERSION "0.13.0")
+set(LOCKDC_LONEJSON_MIN_VERSION "0.50.0")
+set(LOCKDC_LIBLQL_MIN_VERSION "0.4.1")
+set(LOCKDC_CMOCKA_MIN_VERSION "2.0.2")
+set(LOCKDC_CPKT_MIN_VERSION "0.7.0")
+# CpktPostgres versions its CMake package by the PostgreSQL release.
+set(LOCKDC_CPKT_POSTGRES_MIN_VERSION "18.6")
+
 set(LOCKDC_MIN_ABI_VERSION "10")
 set(LOCKDC_ABI_VERSION "${LOCKDC_MIN_ABI_VERSION}" CACHE STRING "Shared-library ABI/SOVERSION for liblockdc.")
 if(LOCKDC_ABI_VERSION MATCHES "^[0-9]+$" AND LOCKDC_ABI_VERSION LESS LOCKDC_MIN_ABI_VERSION)
@@ -131,6 +146,12 @@ if(NOT LOCKDC_BUILD_STATIC AND NOT LOCKDC_BUILD_SHARED)
 endif()
 if(NOT LOCKDC_ABI_VERSION MATCHES "^[0-9]+$")
     message(FATAL_ERROR "LOCKDC_ABI_VERSION must be a non-negative integer.")
+endif()
+# Advance the compatibility floor when the public SDK compatibility span ends.
+set(LOCKDC_COMPATIBLE_SINCE "0.32.0")
+if(PROJECT_VERSION VERSION_LESS LOCKDC_COMPATIBLE_SINCE OR
+   NOT LOCKDC_ABI_VERSION EQUAL LOCKDC_MIN_ABI_VERSION)
+    set(LOCKDC_COMPATIBLE_SINCE "${PROJECT_VERSION}")
 endif()
 
 if(LOCKDC_BUILD_FUZZERS)
@@ -556,7 +577,6 @@ set(LOCKDC_PUBLIC_VERSION_HEADER "${lc_generated_include_dir}/lc/version.h")
 
 include(LcDependencies)
 lc_configure_dependencies()
-lc_get_pslog_asset_info(LOCKDC_PSLOG_ASSET_NAME LOCKDC_PSLOG_ASSET_HASH)
 
 set(lc_sources
     src/lc_api.c
@@ -661,7 +681,7 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
         coordination.c readiness.c crc.c migration_state.c migration_collection.c
         migration.c migration_inventory.c application_guard.c backup_archive.c backup_cut.c
         backup_state.c backup_view.c backup_root.c backup_collection.c backup.c
-        history_snapshot.c
+        history_snapshot.c metadata_codec.c metadata_value.c workspace_io.c
     )
     list(TRANSFORM lc_pouch_container_sources PREPEND "${lc_pouch_container_dir}/")
     list(APPEND lc_sources ${lc_pouch_container_sources})
@@ -915,9 +935,9 @@ if(LOCKDC_BUILD_POSTGRES)
     configure_package_config_file(cmake/lockdc_postgresConfig.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc_postgresConfig.cmake"
         INSTALL_DESTINATION lib/cmake/lockdc_postgres)
-    write_basic_package_version_file(
+    lc_write_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc_postgresConfigVersion.cmake"
-        VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+        "${PROJECT_VERSION}" "${LOCKDC_COMPATIBLE_SINCE}")
     configure_file(cmake/lockdc_postgres.pc.in
         "${CMAKE_CURRENT_BINARY_DIR}/lockdc-postgres.pc" @ONLY)
     configure_file(cmake/postgres-notices.txt.in
@@ -1044,10 +1064,9 @@ configure_package_config_file(
     "${CMAKE_CURRENT_BINARY_DIR}/lockdcConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/lockdc"
 )
-write_basic_package_version_file(
+lc_write_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/lockdcConfigVersion.cmake"
-    VERSION "${PROJECT_VERSION}"
-    COMPATIBILITY SameMajorVersion
+    "${PROJECT_VERSION}" "${LOCKDC_COMPATIBLE_SINCE}"
 )
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/cmake/package_metadata.cmake.in" LOCKDC_PACKAGE_METADATA_TEMPLATE)
@@ -1278,6 +1297,7 @@ if(LOCKDC_BUILD_TESTS)
             COMMAND ${CMAKE_COMMAND}
                 -DLOCKDC_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}
                 -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
+                -DLOCKDC_PSLOG_PIN_VERSION=${LOCKDC_PSLOG_VERSION}
                 -DLOCKDC_VERSION=${LOCKDC_RESOLVED_VERSION}
                 -DLOCKDC_TARGET_ID=${LOCKDC_TARGET_ID}
                 -DLOCKDC_DIST_DIR=${LOCKDC_DIST_DIR}
@@ -1332,6 +1352,9 @@ if(LOCKDC_BUILD_TESTS)
             -DLOCKDC_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/version_resolution_test.cmake
     )
+    add_test(NAME release_identity_test
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_identity_test.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
 
     add_test(NAME dist_dir_configure_test
         COMMAND ${CMAKE_COMMAND}
@@ -1650,6 +1673,7 @@ if(LOCKDC_BUILD_TESTS)
     # each target lane. Final-byte checks run in the packaging phase instead.
     set_property(TEST
         version_resolution_test
+        release_identity_test
         dist_dir_configure_test
         cross_test_targeting_test
         devenv_kube_lifecycle_test

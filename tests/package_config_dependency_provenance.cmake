@@ -1,3 +1,17 @@
+function(lockdc_assert_pkgconfig_requires path expected)
+    file(READ "${path}" pc)
+    string(REGEX MATCH "(^|\n)Requires: ([^\n]*)" public_requirements "${pc}")
+    if(NOT public_requirements OR NOT CMAKE_MATCH_2 STREQUAL expected OR
+       pc MATCHES "(^|\n)Requires\\.private:[ \t]*[^ \t\n]")
+        message(FATAL_ERROR "Unexpected pkg-config dependencies in ${path}\nExpected: ${expected}\n${pc}")
+    endif()
+endfunction()
+
+function(lockdc_assert_core_pkgconfig_requires path)
+    lockdc_assert_pkgconfig_requires("${path}"
+        "pslog >= 0.13.0, lonejson >= 0.50.0, libcurl >= 8.22.0, libssh2 >= 1.11.1, openssl >= 3.6.5, libnghttp2 >= 1.70.0, zlib >= 1.3.2, liblql >= 0.4.1")
+endfunction()
+
 function(lockdc_write_fake_curl_config fake_curl_dir define_imported_target)
     file(MAKE_DIRECTORY "${fake_curl_dir}")
 
@@ -67,12 +81,11 @@ if(NOT TARGET lonejson::lonejson)
   add_library(lonejson::lonejson INTERFACE IMPORTED)
 endif()
 set(lonejson_FOUND TRUE)
-set(lonejson_VERSION "0.50.0")
 set(lonejson_curl_FOUND TRUE)
 set(lonejson_oidc_FOUND TRUE)
 set(lonejson_openssl_FOUND TRUE)
 ]=])
-    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.50.0" "lonejsonConfigVersion.cmake")
+    lockdc_write_fake_package_version("${fake_lonejson_dir}" "0.52.1" "lonejsonConfigVersion.cmake")
 
     file(WRITE "${fake_liblql_dir}/liblqlConfig.cmake" [=[
 if(NOT TARGET liblql::lql)
@@ -288,6 +301,9 @@ project(lockdc_shared_only_dependency_probe C)
 
 find_package(lockdc CONFIG REQUIRED)
 
+if(NOT lonejson_VERSION VERSION_EQUAL EXPECTED_LONEJSON_VERSION)
+  message(FATAL_ERROR "lockdc did not select lonejson ${EXPECTED_LONEJSON_VERSION}")
+endif()
 if(NOT TARGET lockdc::shared)
   message(FATAL_ERROR "lockdc::shared was not provided for shared-compatible dependency configs")
 endif()
@@ -324,18 +340,23 @@ endforeach()
         "${fake_liblql_dir}"
         "${consumer_src_dir}"
         "${consumer_bin_dir}")
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" ${lockdc_probe_configure_args}
-        RESULT_VARIABLE probe_result
-        OUTPUT_VARIABLE probe_stdout
-        ERROR_VARIABLE probe_stderr
-    )
-    if(NOT probe_result EQUAL 0)
-        message(FATAL_ERROR
-            "lockdc package rejected a shared-only consumer even though shared-compatible dependency targets were available\n"
-            "stdout:\n${probe_stdout}\n"
-            "stderr:\n${probe_stderr}")
-    endif()
+    foreach(lonejson_version 0.50.0 0.53.1)
+        lockdc_write_fake_package_version("${fake_lonejson_dir}" "${lonejson_version}"
+            "lonejsonConfigVersion.cmake")
+        execute_process(
+            COMMAND "${CMAKE_COMMAND}" ${lockdc_probe_configure_args}
+                -DEXPECTED_LONEJSON_VERSION=${lonejson_version}
+            RESULT_VARIABLE probe_result
+            OUTPUT_VARIABLE probe_stdout
+            ERROR_VARIABLE probe_stderr
+        )
+        if(NOT probe_result EQUAL 0)
+            message(FATAL_ERROR
+                "lockdc package rejected a shared-only consumer with lonejson ${lonejson_version}\n"
+                "stdout:\n${probe_stdout}\n"
+                "stderr:\n${probe_stderr}")
+        endif()
+    endforeach()
 endfunction()
 
 function(lockdc_assert_config_supports_repeated_required_discovery package_prefix external_root test_root)

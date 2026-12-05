@@ -21,6 +21,7 @@ endif()
 
 foreach(expected
     "[release] __lifecycle-version-contract"
+    "[release] check osxcross"
     "[release] __clean"
     "[release] __release-pipeline"
 )
@@ -63,10 +64,10 @@ foreach(unexpected
     endif()
 endforeach()
 
-string(FIND "${release_stdout}" "[release] __lifecycle-version-contract\n[release] __clean\n[release] __release-pipeline" release_order_match)
+string(FIND "${release_stdout}" "[release] __lifecycle-version-contract\n[release] check osxcross\n[release] __clean\n[release] __release-pipeline" release_order_match)
 if(release_order_match EQUAL -1)
     message(FATAL_ERROR
-        "Expected release dry-run to run lifecycle-version-contract, clean, then release-pipeline\n"
+        "Expected release dry-run to verify identity and osxcross before clean and release-pipeline\n"
         "stdout:\n${release_stdout}\n"
         "stderr:\n${release_stderr}")
 endif()

@@ -38,9 +38,9 @@ the directory layout, codec work files and multifile-specific behavior.
 
 An ordinary `pouch://` open migrates an eligible legacy directory at the same
 configured pathname, including builds with the multifile receiver disabled.
-The importer reads layout version 1 from prior releases. Newly written stores
-use layout version 2, which records a key's lifetime alongside its index.
-Collection journals retain their entry generations and offsets during import.
+The importer reads layout version 1 from prior releases. Single-file canonical
+state records retain the key's lifetime alongside its index. Collection entry
+positions, generations, and retry receipts survive import.
 Before the first open with the new SDK:
 
 1. Close clients and stop services using the legacy root. Migration acquires
@@ -56,8 +56,9 @@ Before the first open with the new SDK:
 The importer streams canonical state and retained history into the container.
 It carries forward application identities and positions, including saved
 history acknowledgements, collection append receipts, pending transaction
-decisions, and outbox markers. It verifies and synchronizes the candidate,
-exchanges the directory and file atomically, and then reclaims the legacy data.
+decisions, and outbox markers. For an encrypted legacy root, the candidate
+seals metadata before verification and synchronization. The importer exchanges
+the directory and file atomically, then reclaims the legacy data.
 An interrupted open can retry an unpublished import from the legacy root or
 finish cleanup after publication. Use the new SDK to open the resulting file.
 In-place migration requires the filesystem to support atomic exchange of a
@@ -65,9 +66,40 @@ directory and a file. If the mount cannot do that, migrate a closed copy on a
 filesystem that supports exchange before putting the resulting store on the
 mount.
 
+## Upgrade a v0.32.0 encrypted container
+
+Starting in v0.33.0, an ordinary `pouch://` open with the original key replaces
+a v0.32.0 encrypted container with one that also protects its metadata. Close
+existing clients and stop services that use the root before opening it with
+the new SDK. The upgrade requires exclusive access, enough free space for a
+second store alongside the original, and a filesystem that supports atomic
+file replacement. Use the same endpoint and key after the upgrade.
+
+After a service-account change, `pouch_staging_lock_access` identifies the
+persistent staging lock by path. With all Pouch clients stopped, have an
+administrator set the existing lock's owner to the new account and its mode
+to `0600` in place. The inode coordinates processes using that destination.
+
+The rewrite preserves canonical state, history pinned by registered consumers,
+and collection positions and receipts. History replay includes pending
+updates retained in the checkpoint. Older compacted stores without a recorded
+replay boundary can recover covered revisions from the checkpoint. If replay
+cannot verify every pending sequence, the upgrade returns
+`pouch_history_unavailable` and leaves the original store in place. Before
+replacing the file, the upgrade preserves its owner, group, permissions,
+access ACL, and SELinux label on Linux. If it cannot preserve the access
+policy, the original stays in place.
+Already-current containers open without a rewrite.
+Set `disable_migration=true` to receive `pouch_migration_disabled` when an
+open requires the upgrade. A later open can retry an interrupted preparation
+or reclaim the staging directory after publication. Historical copies and
+filesystem snapshots retain whatever bytes they captured before the upgrade.
+
 ## Backup and restore
 
 Single-file roots support a compact checkpoint archive through the C client.
+Backup returns `pouch_history_unavailable` before publishing an archive if
+replay cannot account for every pending sequence owed to a consumer.
 The archive uses its own format version. Restore validates a private candidate
 and publishes it atomically at the destination pathname. The destination key
 continues to govern the restored store. Open clients follow the published root
@@ -96,6 +128,11 @@ The file can retain capacity for subsequent writes.
 State, attachments, collection reads and writes, and migration move body data
 through bounded buffers. Compression applies before encryption and can be
 changed under exclusive ownership. See [compression and conversion](pouch-compression.md).
+
+Encrypted containers also protect application metadata, including state keys,
+namespace and collection names, append IDs, ownership metadata, and query
+terms. Physical record lengths, capacity, and the timing of writes remain
+observable. The same store key opens both data and metadata.
 
 ## Coordinate application sessions
 
@@ -155,25 +192,104 @@ replaced. A client waiting to create, migrate, back up to, or restore that
 destination can reclaim abandoned staging files once the previous holder
 releases the lock.
 
-To exercise NFSv4 guards, export `LOCKDC_NFS_ROOT` with a writable mount
-directory and run `ctest --test-dir build/debug -R lc_e2e_pouch_guards_nfs`.
-The test creates and removes a private fixture there. Immediate release after
-process exit assumes the NFS client remains connected to the server.
+### Local NFSv4 test mounts
 
-To check two mount paths to the same export, also export
-`LOCKDC_NFS_SECONDARY_ROOT` and run
-`ctest --test-dir build/debug -R '^lc_e2e_pouch_nfs_mounts$' -V`. The test
-requires Pouch guard exclusion and crash release across the two paths and
-reports whether directory `flock()` contends. Two mounts of one Linux client
-can share a local directory inode. Independent Linux NFS clients can each
-acquire a directory `flock()` on that same server directory.
+Run the CTest commands from the checkout root. On Debian and Ubuntu, the
+server and mount tools come from `nfs-kernel-server` and `nfs-common`.
+Use fresh directories on a filesystem that supports NFS exports. If your
+server uses an explicit NFSv4 pseudoroot, use the path relative to that
+root in the mount commands.
 
-Use independent NFSv4 clients for staging verification, such as mounts from
-separate Linux network namespaces with unique client identities. With both
-paths exported, run
-`ctest --test-dir build/debug -R '^lc_e2e_pouch_nfs_staging_' -V`.
-The cases check that creation, backup, and restore exclude a competing client
+Start the server and mount a scratch export over loopback. Give your user
+ownership of the export so CTest can write to it with root squashing enabled.
+
+```sh
+sudo systemctl start nfs-server
+sudo mkdir -m 755 /srv/lockdc-nfs-test /mnt/lockdc-nfs-a
+sudo chown "$USER" /srv/lockdc-nfs-test
+
+sudo exportfs -i -o rw,sync,root_squash,no_subtree_check 127.0.0.1:/srv/lockdc-nfs-test
+sudo mount -t nfs -o vers=4.2,local_lock=none,retry=0 \
+  127.0.0.1:/srv/lockdc-nfs-test /mnt/lockdc-nfs-a
+findmnt /mnt/lockdc-nfs-a
+```
+
+Run the guard test with that mount.
+
+```sh
+make build-debug
+LOCKDC_NFS_ROOT=/mnt/lockdc-nfs-a \
+  ctest --test-dir build/debug --no-tests=error -R '^lc_e2e_pouch_guards_nfs$' -V
+```
+
+The guard test creates and removes a private fixture. Immediate lock release
+after process exit assumes the NFS client remains connected to the server.
+
+For all five NFS tests, use two clients on the same machine. The first client
+uses the host's loopback interface. The second runs in a separate network
+namespace, where `127.0.0.1` is that namespace's own loopback. A local veth pair
+connects it to the same host NFS server. The second client uses a distinct
+hostname for its NFSv4 identity. Both mounts stay visible in the host mount
+namespace. See the [Linux NFSv4 client identifier
+documentation](https://docs.kernel.org/filesystems/nfs/client-identifier.html).
+
+Replace `SERVER_END_IP` and `CLIENT_END_IP` with two unused host addresses on the
+same `/30` subnet for the veth pair. Keep these values in the shell for cleanup.
+
+```sh
+nfs_server_ip=SERVER_END_IP
+nfs_client_ip=CLIENT_END_IP
+
+sudo ip netns add lockdc-nfs
+sudo ip link add lockdc-host type veth peer name lockdc-peer netns lockdc-nfs
+sudo ip addr add "$nfs_server_ip/30" dev lockdc-host
+sudo ip link set lockdc-host up
+sudo ip -n lockdc-nfs addr add "$nfs_client_ip/30" dev lockdc-peer
+sudo ip -n lockdc-nfs link set lockdc-peer up
+sudo ip -n lockdc-nfs link set lo up
+
+sudo mkdir /mnt/lockdc-nfs-b
+sudo exportfs -i -o rw,sync,root_squash,no_subtree_check "$nfs_client_ip:/srv/lockdc-nfs-test"
+sudo nsenter --net=/run/netns/lockdc-nfs -- unshare --uts sh -ec '
+  hostname lockdc-nfs
+  mount -t nfs -o vers=4.2,local_lock=none,retry=0 \
+    "$1:/srv/lockdc-nfs-test" /mnt/lockdc-nfs-b
+' sh "$nfs_server_ip"
+findmnt /mnt/lockdc-nfs-b
+```
+
+Run the NFS tests with both mounts.
+
+```sh
+LOCKDC_NFS_ROOT=/mnt/lockdc-nfs-a LOCKDC_NFS_SECONDARY_ROOT=/mnt/lockdc-nfs-b \
+  ctest --test-dir build/debug --no-tests=error -L '^nfs$' -V
+```
+
+`lc_e2e_pouch_nfs_mounts` checks guard exclusion and crash release across the
+two paths and reports whether directory `flock()` contends. Two mounts from one
+Linux client can share a local directory inode. Independent clients can each
+acquire a directory `flock()` on the same server directory. The three staging
+cases check that creation, backup, and restore exclude the competing client
 while a candidate is live, then recover and publish after the holder is killed.
+
+When finished, unmount the second client and remove its export rule and network
+namespace if you created them.
+
+```sh
+sudo umount /mnt/lockdc-nfs-b
+sudo exportfs -u "$nfs_client_ip:/srv/lockdc-nfs-test"
+sudo ip link del lockdc-host
+sudo ip netns del lockdc-nfs
+sudo rmdir /mnt/lockdc-nfs-b
+```
+
+Then remove the primary mount and its scratch directories.
+
+```sh
+sudo umount /mnt/lockdc-nfs-a
+sudo exportfs -u 127.0.0.1:/srv/lockdc-nfs-test
+sudo rmdir /mnt/lockdc-nfs-a /srv/lockdc-nfs-test
+```
 
 ## Related contracts
 

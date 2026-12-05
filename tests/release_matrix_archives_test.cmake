@@ -14,6 +14,7 @@ else()
         aarch64-linux-musl-release
         armhf-linux-gnu-release
         armhf-linux-musl-release
+        arm64-apple-darwin-release
     )
 endif()
 

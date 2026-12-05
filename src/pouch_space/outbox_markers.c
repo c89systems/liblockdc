@@ -320,20 +320,17 @@ int ps_history_restore_open(ps_root *root, const char *ns, int create,
   return marker_store_open(root, ns, HISTORY_RESTORE_MARKER, create, out, e);
 }
 
-static int history_marker_present(void *context, const void *name,
-                                  size_t length, const ps_catalog_info *info,
-                                  lc_error *e) {
-  const unsigned char *bytes = name;
-  (void)info;
-  (void)e;
-  if (length && bytes[0] == HISTORY_MARKER + 1)
-    *(int *)context = 1;
-  return LC_OK;
+int ps_history_markers_present(ps_namespace *ns, int *present, lc_error *e) {
+  return ps_catalog_marker_prefix_present(ns->root->space, ns->identity.owner,
+                                          HISTORY_MARKER + 1, present, e);
 }
 
-int ps_history_markers_present(ps_namespace *ns, int *present, lc_error *e) {
-  *present = 0;
-  return ps_catalog_visit(ns->root->space, ns->identity.owner,
-                          PS_CATALOG_MARKER, history_marker_present, present,
-                          e);
+int ps_history_check_codec_change(ps_namespace *ns, lc_error *e) {
+  int registered, rc = ps_history_markers_present(ns, &registered, e);
+  if (rc == LC_OK && registered)
+    rc = lc_error_set(
+        e, LC_ERR_PENDING, 0,
+        "codec conversion requires unregistering namespace history consumers",
+        ns->name, "pouch_history_pinned", "pouch");
+  return rc;
 }
