@@ -1468,22 +1468,116 @@ static void upgrade_compacted_store(const char *endpoint, const char *store,
   client->close(client);
 }
 
-static void require_refused_history_upgrade(const char *store,
-                                            const char *crypto_key,
-                                            lc_error *e) {
-  lc_pouch_open_options options = {.crypto_key = crypto_key};
-  lc_pouch *opened = NULL;
+typedef struct migration_rescan {
+  lc_index_seq baseline;
+  char expected;
+  int found;
+} migration_rescan;
+
+static int visit_migration_rescan(void *arg,
+                                  const lc_history_snapshot_entry *row,
+                                  lc_error *e) {
+  migration_rescan *rescan = arg;
+  char byte;
+  if (!strcmp(row->key, key)) {
+    require(row->body && lc_source_read(row->body, &byte, 1, e) == 1 &&
+                byte == rescan->expected,
+            "Migration rescan lost the latest body");
+    rescan->found = 1;
+  }
+  return LC_OK;
+}
+
+static int migration_rescan_callback(void *arg, const char *name,
+                                     lc_index_seq seq,
+                                     lc_history_snapshot *snapshot,
+                                     lc_error *e) {
+  migration_rescan *rescan = arg;
+  require(!strcmp(name, "lagging"), "Unexpected migration rescan namespace");
+  rescan->baseline = seq;
+  return lc_history_snapshot_visit(snapshot, visit_migration_rescan, rescan, e);
+}
+
+static lc_client *
+require_history_upgrade_rescan(const char *endpoint, const char *store,
+                               const char *crypto_key, char expected,
+                               const char *archive, lc_error *e) {
+  lc_client_config open;
+  pslog_config logging;
+  lc_client_handle *runtime = NULL;
+  lc_client *client;
+  lc_history_consumer *consumer = NULL;
+  lc_history_consumer_config config;
+  lc_history_consumer_position position;
+  migration_rescan rescan = {.expected = expected};
   struct stat original, current;
+  FILE *log;
+  char log_path[4096], line[1024];
+  int warned = 0,
+      length = snprintf(log_path, sizeof(log_path), "%s.log", store);
+  require(length > 0 && (size_t)length < sizeof(log_path), "Log path too long");
+  log = fopen(log_path, "w+");
+  require(log != NULL, "Cannot capture migration warnings");
+  pslog_default_config(&logging);
+  logging.min_level = PSLOG_LEVEL_WARN;
+  logging.output = pslog_output_from_fp(log, 0);
+  lc_client_config_init(&open);
+  open.endpoints = &endpoint;
+  open.endpoint_count = 1;
+  open.pouch_crypto_key = crypto_key;
+  open.logger = pslog_new(&logging);
+  require(open.logger != NULL, "Cannot create migration logger");
   require(stat(store, &original) == 0, "Cannot identify the legacy store");
-  require(ps_pouch_open_managed(store, NULL, &options, 0, &opened, e) ==
-                  LC_ERR_PROTOCOL &&
-              !opened && e->server_code &&
-              !strcmp(e->server_code, "pouch_history_unavailable"),
-          "Upgrade must reject unverifiable pending history");
+  check(lc_client_open(&open, &client, e), e);
+  check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+  require(ps_space_metadata_sealed(
+              ps_root_space(ps_pouch_state_root(runtime->pouch))),
+          "Recoverable store must have sealed metadata after migration");
+  lc_client_handle_release(runtime);
+  client->close(client);
+  open.logger->destroy(open.logger);
+  require(stat(store, &current) == 0 && original.st_ino != current.st_ino,
+          "Migration did not publish the recovered store");
+  rewind(log);
+  while (fgets(line, sizeof(line), log)) {
+    if (strstr(line, "migration.history_rescan_required") &&
+        strstr(line, "lagging"))
+      warned = 1;
+  }
+  require(warned && fclose(log) == 0,
+          "Migration did not warn about lost history");
+
+  client = open_store(endpoint, crypto_key, 0, 0, e);
+  consumer = history_consumer(client, "lagging",
+                              LC_HISTORY_CONSUMER_START_AT_CURRENT, e);
+  require(lc_history_consumer_get_position(consumer, &position, e) ==
+                  LC_ERR_INVALID &&
+              e->server_code &&
+              !strcmp(e->server_code, "pouch_history_rescan_required"),
+          "Reopening an invalidated consumer must require rescan");
   lc_error_cleanup(e);
-  require(stat(store, &current) == 0 && original.st_dev == current.st_dev &&
-              original.st_ino == current.st_ino,
-          "Unverifiable history replaced the legacy store");
+  require(lc_history_consumer_advance(consumer, 0, &position, e) ==
+                  LC_ERR_INVALID &&
+              e->server_code &&
+              !strcmp(e->server_code, "pouch_history_rescan_required"),
+          "An advance must not bypass migration rescan");
+  lc_error_cleanup(e);
+  lc_history_consumer_close(consumer);
+  if (archive)
+    check(lc_client_pouch_backup(client, archive, NULL, e), e);
+  lc_history_consumer_config_init(&config);
+  config.ns = "lagging";
+  config.consumer_id = "upgrade-consumer";
+  check(lc_client_new_history_consumer_with_rescan(
+            client, &config, migration_rescan_callback, &rescan, &consumer, e),
+        e);
+  check(lc_history_consumer_get_position(consumer, &position, e), e);
+  require(rescan.found && rescan.baseline &&
+              position.acknowledged_index_seq == rescan.baseline &&
+              position.current_index_seq == rescan.baseline,
+          "Successful rescan must acknowledge the snapshot baseline");
+  lc_history_consumer_close(consumer);
+  return client;
 }
 
 static lc_client *open_history_store(const char *endpoint, const char *secret,
@@ -1746,6 +1840,9 @@ static void upgrade_intact_history(const char *endpoint, const char *store,
                                    const char *crypto_key, int ack_latest,
                                    int later_record, lc_error *e) {
   lc_client *client = open_store_with_sync(endpoint, crypto_key, 2, 1, 1, e);
+  lc_client_handle *runtime = NULL;
+  lc_history_consumer *unaffected = NULL;
+  lc_history_consumer_position position;
   char archive[4096], restored[4120];
   struct stat info;
   int length = snprintf(archive, sizeof(archive), "%s.archive", store);
@@ -1755,6 +1852,11 @@ static void upgrade_intact_history(const char *endpoint, const char *store,
   if (ack_latest) {
     check(lc_client_pouch_backup(client, archive, NULL, e), e);
   } else {
+    unaffected = history_consumer(client, "unaffected", 0, e);
+    check(lc_client_pin_current((lc_client_handle *)client, &runtime, e), e);
+    write_history_value(runtime->pouch, "unaffected", "u", 1, e);
+    lc_client_handle_release(runtime);
+    lc_history_consumer_close(unaffected);
     require(lc_client_pouch_backup(client, archive, NULL, e) ==
                     LC_ERR_PROTOCOL &&
                 e->server_code &&
@@ -1766,10 +1868,18 @@ static void upgrade_intact_history(const char *endpoint, const char *store,
   }
   client->close(client);
   if (!ack_latest) {
-    require_refused_history_upgrade(store, crypto_key, e);
-    client = open_store(endpoint, crypto_key, 2, 0, e);
-    verify_intact_history(client, 1, later_record ? 4 : 3, e);
+    client = require_history_upgrade_rescan(endpoint, store, crypto_key, 'x',
+                                            archive, e);
+    verify_intact_history(client, later_record ? 4 : 3, later_record ? 4 : 3,
+                          e);
+    unaffected = history_consumer(client, "unaffected", 0, e);
+    check(lc_history_consumer_get_position(unaffected, &position, e), e);
+    require(position.acknowledged_index_seq == 0 &&
+                position.current_index_seq == 1,
+            "Migration changed a consumer with complete history");
+    lc_history_consumer_close(unaffected);
     client->close(client);
+    require(unlink(archive) == 0, "Cannot remove fixture archive");
     return;
   }
   client = open_store(endpoint, crypto_key, 0, 0, e);
@@ -2081,7 +2191,9 @@ static void upgrade_reclaimed_history(const char *endpoint, const char *store,
   client->close(client);
 
   if (missing) {
-    require_refused_history_upgrade(store, crypto_key, e);
+    client = require_history_upgrade_rescan(endpoint, store, crypto_key, 'y',
+                                            NULL, e);
+    client->close(client);
     return;
   }
   client = open_store(endpoint, crypto_key, 0, 0, e);
@@ -2217,7 +2329,9 @@ static void upgrade_stream_history(const char *endpoint, const char *store,
   client->close(client);
 
   if (missing || legacy) {
-    require_refused_history_upgrade(store, crypto_key, e);
+    client = require_history_upgrade_rescan(endpoint, store, crypto_key,
+                                            rotate ? 'z' : 'y', NULL, e);
+    client->close(client);
     return;
   }
 

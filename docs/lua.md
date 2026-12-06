@@ -602,11 +602,12 @@ through the C tool, the Lua client follows the destination on its next root
 operation. If `history:advance()` is the first consumer call after cutover,
 it reports the restored acknowledgement. Continue from that position.
 
-If the consumer reports `pouch_history_rescan_required`, rebuild the
-projection from the restored data, close the old history handle, and register
-the same identity at the rebuilt position. You can pause writers through the
-rebuild and registration to use `start_at_current = true`. The automatic rescan
-callback is available through the [C API](pouch-backup.md#resume-a-durable-history-consumer).
+If a restore or metadata upgrade causes `pouch_history_rescan_required`,
+rebuild the projection from current data. Unregister the old cursor if it is
+still registered, close its handle, and register the same identity at the
+rebuilt position. You can pause writers through the rebuild and registration
+to use `start_at_current = true`. The automatic rescan callback is available
+through the [C API](pouch-backup.md#resume-a-durable-history-consumer).
 
 ## Inbox/outboxes
 

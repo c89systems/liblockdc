@@ -28,7 +28,7 @@ struct ps_backup_view {
   lc_pouch *pouch;
   ps_backup_namespace *first, **next;
   ps_backup_cut cut;
-  int recover, change_codec, merge;
+  int recover, change_codec, allow_history_gap;
 };
 
 static int failure(lc_error *e, int code, const char *server_code,
@@ -115,7 +115,7 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   ps_backup_view *view = arg;
   const lc_allocator *a = &view->pouch->allocator;
   ps_backup_namespace *ns = lc_calloc_with_allocator(a, 1, sizeof(*ns));
-  lc_pouch_generation current = 0;
+  lc_pouch_generation current;
   int rc, consumers = 0;
   if (!ns)
     return failure(e, LC_ERR_NOMEM, NULL, "cannot capture backup namespace");
@@ -152,7 +152,7 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   if (rc == LC_OK && consumers && ns->acknowledged < current) {
     rc = ps_namespace_history_view_open(ns->owner, ns->acknowledged,
                                         &ns->history, e);
-    if (view->merge && unavailable_history(rc, e)) {
+    if (view->allow_history_gap && unavailable_history(rc, e)) {
       ns->incomplete_history = 1;
       lc_error_cleanup(e);
       rc = LC_OK;
@@ -167,8 +167,8 @@ static int capture_namespace(const char *name, const ps_namespace_info *info,
   return rc;
 }
 
-static int view_open(lc_pouch *pouch, int recover, int change_codec, int merge,
-                     ps_backup_view **out, lc_error *e) {
+static int view_open(lc_pouch *pouch, int recover, int change_codec,
+                     int allow_history_gap, ps_backup_view **out, lc_error *e) {
   ps_root *root = ps_pouch_state_root(pouch);
   ps_space *space;
   ps_backup_view *view;
@@ -184,7 +184,7 @@ static int view_open(lc_pouch *pouch, int recover, int change_codec, int merge,
   view->pouch = pouch;
   view->recover = recover;
   view->change_codec = change_codec;
-  view->merge = merge;
+  view->allow_history_gap = allow_history_gap;
   view->next = &view->first;
   space = ps_root_space(root);
   if (recover) {
@@ -228,7 +228,7 @@ int ps_backup_view_merge(lc_pouch *pouch, ps_backup_view **out, lc_error *e) {
 
 int ps_backup_view_upgrade(lc_pouch *pouch, int change_codec,
                            ps_backup_view **out, lc_error *e) {
-  return view_open(pouch, 1, change_codec, 0, out, e);
+  return view_open(pouch, 1, change_codec, 1, out, e);
 }
 
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *view) {

@@ -4,6 +4,8 @@
 #include "backup_archive.h"
 #include "backup_view.h"
 
+typedef struct ps_backup_history_gap ps_backup_history_gap;
+
 /* The caller keeps the read view pinned over serialization, and the output
  * fd private until it has passed the staging file's durability barrier. */
 int ps_backup_root_write(int fd, lc_pouch *, const ps_backup_view *,
@@ -16,10 +18,13 @@ int ps_backup_root_import(int fd, lc_pouch *candidate,
                           lc_pouch_crypto *archive_key, const char *workspace,
                           lc_pouch *destination, const ps_backup_view *merge,
                           lc_error *);
-/* Seed the private candidate from the pinned destination before an overlay.
- * A caller presents the view's cut again before installing the result. */
+/* Seed a metadata upgrade candidate and record namespaces requiring rescan.
+ * The gap list borrows names from the view. */
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *,
                         lc_pouch *candidate, const char *workspace,
-                        int preserve_leases, lc_error *);
+                        ps_backup_history_gap **, lc_error *);
+/* Release the gap list. Pass the source after publication to warn the caller.
+ */
+void ps_backup_history_gaps_close(ps_backup_history_gap *, lc_pouch *source);
 
 #endif

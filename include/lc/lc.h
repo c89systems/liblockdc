@@ -4971,7 +4971,8 @@ struct lc_outbox_dispatcher {
  * `unregister()` only after the consumer no longer needs retained history.
  */
 struct lc_history_consumer {
-  /* Reads this consumer's durable acknowledgement and current sequence. */
+  /* Reads the durable acknowledgement and current sequence. An invalidated
+   * acknowledgement returns `pouch_history_rescan_required` until rebuilt. */
   int (*position)(lc_history_consumer *self, lc_history_consumer_position *out,
                   lc_error *error);
   /*
@@ -5343,7 +5344,7 @@ struct lc_client {
                        const lc_pouch_restore_options *options,
                        lc_string_list *affected_xa, lc_error *);
   /* Opens a history consumer that calls rescan synchronously when a
-   * restored registration needs a fresh baseline. The consumer borrows
+   * restore or metadata upgrade invalidates its position. The consumer borrows
    * context until close. A saved acknowledgement is reused when available. */
   int (*new_history_consumer_with_rescan)(lc_client *,
                                           const lc_history_consumer_config *,
@@ -5371,6 +5372,8 @@ int lc_client_pouch_restore(lc_client *, const char *archive_path,
                             lc_string_list *affected_xa, lc_error *);
 int lc_client_pouch_guard_open(lc_client *, const lc_pouch_guard_options *,
                                lc_pouch_guard **out, lc_error *);
+/* Opens a durable history consumer with a callback to rebuild its projection
+ * when restore or metadata upgrade invalidates the saved position. */
 int lc_client_new_history_consumer_with_rescan(
     lc_client *, const lc_history_consumer_config *, lc_history_rescan_fn,
     void *context, lc_history_consumer **, lc_error *);
@@ -5617,8 +5620,10 @@ void lc_attachment_delete_all_op_init(lc_attachment_delete_all_op *request);
  * publishes the file at the same path, and cleans up the legacy directory.
  * A v0.32.0 encrypted container is also upgraded to encrypt its metadata.
  * Close existing clients, supply the original key, and allow space for a
- * second store before upgrading. If required history cannot be verified,
- * `pouch_history_unavailable` leaves the original store selected.
+ * second store before upgrading. If pending history cannot be verified, the
+ * upgrade preserves current state and requires affected history consumers to
+ * rescan. The warning goes to the configured logger or to standard error
+ * when no logger was supplied.
  * Select `disable_migration` in `lc_pouch_settings` to opt out with
  * `pouch_migration_disabled`.
  */
@@ -6524,7 +6529,8 @@ int lc_outbox_participant_delete_all_attachments(
     lc_outbox_participant *participant, int *deleted_count, lc_error *error);
 /* Releases an outbox participant view; it cannot make a terminal decision. */
 void lc_outbox_participant_close(lc_outbox_participant *participant);
-/* Reads a history consumer's durable acknowledgement and current sequence. */
+/* Reads the durable acknowledgement and current sequence. An invalidated
+ * acknowledgement returns `pouch_history_rescan_required` until rebuilt. */
 int lc_history_consumer_get_position(lc_history_consumer *consumer,
                                      lc_history_consumer_position *out,
                                      lc_error *error);

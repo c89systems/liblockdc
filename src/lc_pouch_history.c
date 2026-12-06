@@ -435,9 +435,26 @@ static int history_restore_floor(lc_pouch *pouch, const char *ns,
   return lc_pouch_outbox_store_close(&store, rc, e);
 }
 
+static int history_write_restore_floor(lc_pouch *pouch, const char *ns,
+                                       lc_index_seq current, lc_error *e) {
+  lc_pouch_outbox_store floor = {0};
+  int rc = pouch->storage.ops->history_restore_open(pouch->storage.context, ns,
+                                                    1, &floor, e);
+  if (rc == LC_OK)
+    rc = history_store_write(&floor, "floor", current, e);
+  return lc_pouch_outbox_store_close(&floor, rc, e);
+}
+
+int lc_pouch_history_require_rescan(lc_pouch *pouch, const char *ns,
+                                    lc_error *e) {
+  lc_index_seq current;
+  int rc = lc_pouch_history_current_locked(pouch, ns, &current, e);
+  return rc == LC_OK ? history_write_restore_floor(pouch, ns, current, e) : rc;
+}
+
 int lc_pouch_history_mark_restored(lc_pouch *pouch, const char *ns,
                                    lc_error *e) {
-  lc_pouch_outbox_store store = {0}, floor = {0};
+  lc_pouch_outbox_store store = {0};
   lc_index_seq current;
   const char *name;
   int rc = lc_pouch_history_current_locked(pouch, ns, &current, e);
@@ -450,12 +467,7 @@ int lc_pouch_history_mark_restored(lc_pouch *pouch, const char *ns,
     rc = store.ops->remove(store.context, name, e);
   }
   rc = lc_pouch_outbox_store_close(&store, rc, e);
-  if (rc == LC_OK)
-    rc = pouch->storage.ops->history_restore_open(pouch->storage.context, ns, 1,
-                                                  &floor, e);
-  if (rc == LC_OK)
-    rc = history_store_write(&floor, "floor", current, e);
-  return lc_pouch_outbox_store_close(&floor, rc, e);
+  return rc == LC_OK ? history_write_restore_floor(pouch, ns, current, e) : rc;
 }
 
 static int history_visit_legacy(lc_pouch *pouch, const char *ns,
@@ -567,6 +579,7 @@ int lc_pouch_history_oldest_acknowledged(lc_pouch *pouch, const char *ns,
                                          lc_pouch_generation *out,
                                          lc_error *error) {
   history_oldest oldest = {0};
+  lc_index_seq floor;
   int rc;
   if (!pouch || !ns || !*ns || !has_consumers || !out)
     return lc_error_set(error, LC_ERR_INVALID, 0L,
@@ -576,6 +589,12 @@ int lc_pouch_history_oldest_acknowledged(lc_pouch *pouch, const char *ns,
   rc = pouch->storage.ops
            ? history_visit_store(pouch, ns, history_minimum, &oldest, error)
            : history_visit_legacy(pouch, ns, history_minimum, &oldest, error);
+  if (rc == LC_OK && oldest.found) {
+    rc = history_restore_floor(pouch, ns, &floor, error);
+    /* A consumer awaiting rescan still retains history after the new floor. */
+    if (rc == LC_OK && oldest.seq < floor)
+      oldest.seq = floor;
+  }
   *has_consumers = rc == LC_OK && oldest.found;
   *out = rc == LC_OK ? oldest.seq : 0;
   return rc;
@@ -643,7 +662,7 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
   char *path;
   lc_index_seq current_index_seq;
   lc_index_seq acknowledged_index_seq;
-  lc_index_seq restore_floor;
+  lc_index_seq restore_floor = 0;
   int found;
   int rc;
 
@@ -692,6 +711,16 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
     rc = lc_error_set(error, LC_ERR_INVALID, 0,
                       "restored Pouch history requires a rescan", NULL,
                       "pouch_history_rescan_required", "pouch");
+  if (rc == LC_OK && context->operation != LC_POUCH_HISTORY_UNREGISTER)
+    rc = history_restore_floor(pouch, consumer->ns, &restore_floor, error);
+  if (rc == LC_OK && found && acknowledged_index_seq < restore_floor &&
+      (context->operation == LC_POUCH_HISTORY_POSITION ||
+       context->operation == LC_POUCH_HISTORY_ADVANCE ||
+       (context->operation == LC_POUCH_HISTORY_REGISTER && consumer->rescan)))
+    rc = lc_error_set(error, LC_ERR_INVALID, 0,
+                      "Pouch history requires a rescan before resuming the "
+                      "consumer",
+                      NULL, "pouch_history_rescan_required", "pouch");
   if (rc == LC_OK &&
       ((context->operation == LC_POUCH_HISTORY_REGISTER && !found) ||
        (context->operation == LC_POUCH_HISTORY_RESCAN_COMPLETE &&
@@ -701,12 +730,9 @@ static int lc_pouch_history_operation_locked(void *opaque, lc_error *error) {
                                      LC_HISTORY_CONSUMER_START_AT_CURRENT
                                  ? current_index_seq
                                  : context->requested_acknowledged_index_seq;
-    rc = history_restore_floor(pouch, consumer->ns, &restore_floor, error);
-    if (rc != LC_OK) {
-      /* A failed floor read cannot establish a new retention promise. */
-    } else if (acknowledged_index_seq < restore_floor) {
+    if (acknowledged_index_seq < restore_floor) {
       rc = lc_error_set(error, LC_ERR_INVALID, 0L,
-                        "Pouch history changed during restore; rescan "
+                        "Pouch history changed; rescan "
                         "before registering a new acknowledgement",
                         NULL, "pouch_history_rescan_required", "pouch");
     } else if (acknowledged_index_seq > current_index_seq) {

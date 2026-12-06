@@ -1,5 +1,11 @@
 # Release notes
 
+## Unreleased
+
+- Upgrade encrypted Pouch stores even when pending history is incomplete.
+  The upgrade preserves current state, logs a warning, and requires affected
+  durable consumers to rebuild their projections before resuming.
+
 ## 0.33.0
 
 - Encrypt application metadata in encrypted single-file Pouch stores. An
