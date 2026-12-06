@@ -16,7 +16,6 @@ endif()
 
 set(test_root "${LOCKDC_BINARY_DIR}/runtime-license-install-tree-test")
 set(dist_dir "${test_root}/dist")
-set(missing_dependency_build_root "${test_root}/missing-deps-build")
 set(release_archive "${dist_dir}/liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}.tar.gz")
 set(archive_prefix "liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}")
 string(REPLACE "." "\\." archive_prefix_regex "${archive_prefix}")
@@ -29,7 +28,6 @@ execute_process(
         -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR}
         -DLOCKDC_ROOT=${LOCKDC_ROOT}
         -DLOCKDC_DIST_DIR=${dist_dir}
-        -DLOCKDC_DEPENDENCY_BUILD_ROOT=${missing_dependency_build_root}
         -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
     RESULT_VARIABLE package_result
     OUTPUT_VARIABLE package_stdout
@@ -37,7 +35,7 @@ execute_process(
 )
 if(NOT package_result EQUAL 0)
     message(FATAL_ERROR
-        "expected install-tree packaging to succeed without deps-build fallback\n"
+        "runtime archive packaging failed\n"
         "stdout:\n${package_stdout}\n"
         "stderr:\n${package_stderr}")
 endif()

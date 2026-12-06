@@ -13,7 +13,7 @@ cross_release_presets=(
   armhf-linux-musl-release
 )
 
-cross_preset_package_regex='dist_dir_configure_test|package_archives_test|package_script_targeting_test|runtime_license_install_tree_test|pslog_build_modes_test'
+cross_preset_package_regex='^(package_archives_test|runtime_license_install_tree_test)$'
 
 unset LD_LIBRARY_PATH
 
@@ -66,7 +66,8 @@ require_release_runner() {
 run_cross_preset_package_isolation() {
   "$timed_bin" "cross-preset build debug" "$script_dir/build.sh" debug
   "$timed_bin" "cross-preset package-isolation" \
-    ctest --preset debug --output-on-failure --progress --stop-on-failure --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" -R "$cross_preset_package_regex"
+    ctest --preset debug --output-on-failure --progress --stop-on-failure --no-tests=error \
+      --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" -R "$cross_preset_package_regex"
 }
 
 run_cross_release_matrix() {
@@ -75,8 +76,10 @@ run_cross_release_matrix() {
   for preset in "${cross_release_presets[@]}"; do
     require_release_build_tree "$preset"
     require_release_runner "$preset"
-    "$timed_bin" "release-matrix build runtime tests $preset" \
-      "$script_dir/build.sh" "$preset" lockdc_cross_runtime_tests
+    if [ "$mode" = all ]; then
+      "$timed_bin" "cross runtime build $preset" \
+        cmake --build --preset "$preset" --target lockdc_cross_runtime_tests
+    fi
     "$timed_bin" "release-matrix test $preset" env LOCKDC_SLOW_TEST_RUNTIME=1 \
       ctest --preset "$preset" --output-on-failure --progress --stop-on-failure \
         --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" -L cross-runtime --no-tests=error

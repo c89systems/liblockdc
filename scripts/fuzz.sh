@@ -29,7 +29,7 @@ prepare_corpus() {
 }
 
 "$timed_bin" "fuzz build" "$script_dir/build.sh" fuzz lockdc_fuzz_tests
-"$timed_bin" "fuzz ctest" ctest --preset fuzz
+"$timed_bin" "fuzz ctest" ctest --preset fuzz --stop-on-failure --no-tests=error
 
 afl_fuzz=$("$script_dir/cpkt-aflpp.sh" discover | sed -n 's/^afl_fuzz=//p')
 

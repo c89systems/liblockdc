@@ -825,12 +825,21 @@ static void dirty_entry(ps_space *s, ps_entry *p, ps_entry *old) {
   s->dirty = p;
 }
 static uint64_t entry_storage(const ps_entry *);
+static uint64_t owned_run_payload(const ps_entry *p) {
+  const ps_owned_run_state *run = p->stream.run;
+  uint64_t table;
+  if (!run->mapped)
+    return run->capacity;
+  table = run->range_bitmap ? (run->capacity + 7) / 8 : run->range_count * 8;
+  return p->bytes - 64 - table;
+}
 static void owned_unlink(ps_space *s, ps_entry *p) {
   ps_entry *head;
   if (!p->stream.run->owned_linked)
     return;
   head = stream_lookup(s, p->key.owner);
   head->stream.head->storage -= entry_storage(p);
+  head->stream.head->payload -= owned_run_payload(p);
   if (p->stream.run->owned_prev)
     p->stream.run->owned_prev->stream.run->owned_next =
         p->stream.run->owned_next;
@@ -849,6 +858,7 @@ static void owned_link(ps_space *s, ps_entry *p, ps_entry *old) {
     return; /* checkpoint installation rejects an unlinked run */
   if (old && old->stream.run->owned_linked) {
     head->stream.head->storage -= entry_storage(old);
+    head->stream.head->payload -= owned_run_payload(old);
     p->stream.run->owned_prev = old->stream.run->owned_prev;
     p->stream.run->owned_next = old->stream.run->owned_next;
     old->stream.run->owned_linked = 0;
@@ -866,6 +876,7 @@ static void owned_link(ps_space *s, ps_entry *p, ps_entry *old) {
     head->stream.head->owned_last = p;
   p->stream.run->owned_linked = 1;
   head->stream.head->storage += entry_storage(p);
+  head->stream.head->payload += owned_run_payload(p);
 }
 static void retire(ps_space *s, ps_entry *p) {
   value_unregister(s, p);
@@ -2425,7 +2436,6 @@ static int pins_collect_locked(ps_space *s, int present, int full,
   uint64_t first, last;
   size_t probes;
   int held, rc = LC_OK;
-  full = full || !present;
   link = !full && s->pinned_free_probe ? s->pinned_free_probe : &s->pinned_free;
   for (probes = 0; *link && (full || probes < PIN_PROBES); ++probes) {
     run = *link;
@@ -2487,23 +2497,27 @@ static int pins_reclaim_locked(ps_space *s, lc_error *error) {
   return pins_collect_locked(s, present, 1, error);
 }
 /* A missing witness can mean a peer selected the range in a new checkpoint
- * or publication. A no-work checkpoint may sweep only against a certified
- * current view. Its next admission or refresh handles a newer view. */
-static int pins_reclaim_current(ps_space *s, lc_error *error) {
+ * or publication. Sweep only a certified current view. Admission or normal
+ * refresh handles newer views without rebuilding under the idle probe. */
+static int pins_reclaim_current(ps_space *s, int full, lc_error *error) {
   ps_coordination_guard *guard = NULL;
   ps_readiness_certificate certificate;
   int rc;
   if (!s->pinned_free && !s->pinned_pages)
     return LC_OK;
-  rc = allocation_begin(s, &guard, error);
+  rc = allocation_lock(s, &guard, full, error);
   if (rc == LC_OK && s->allocation_guard)
     rc = ps_readiness_read(s, &certificate, error);
   if (rc == LC_OK && s->allocation_guard &&
       (certificate.pending || certificate.root != s->generation ||
        certificate.ready != s->sequence))
     return allocation_end(s, guard, LC_OK, error);
-  if (rc == LC_OK)
-    rc = pins_reclaim_locked(s, error);
+  if (rc == LC_OK) {
+    int present;
+    rc = physical_presence(s, &present, error);
+    if (rc == LC_OK)
+      rc = pins_collect_locked(s, present, full, error);
+  }
   return allocation_end(s, guard, rc, error);
 }
 static int allocation_refresh(ps_space *s, lc_error *error) {
@@ -2515,7 +2529,7 @@ static int allocation_ranges_refresh(ps_space *s, lc_error *error) {
   int present, imported, rc = physical_presence(s, &present, error);
   if (rc != LC_OK)
     return rc;
-  rc = pins_collect_locked(s, present, 0, error);
+  rc = pins_collect_locked(s, present, !present, error);
   if (rc != LC_OK)
     return rc;
   /* A foreign writer can dirty common pages between observations. Drop local
@@ -7506,6 +7520,7 @@ static void projection_entries(ps_space *s, ps_space *v) {
         to->capacity = from->capacity;
         to->runs = from->runs;
         to->storage = from->storage;
+        to->payload = from->payload;
         to->sealed = from->sealed;
         to->admitted = from->admitted;
         to->wire = from->wire;
@@ -10148,7 +10163,7 @@ static int checkpoint(ps_space *s, int cleanup, enum ps_cleanup_policy policy,
         }
       }
       if (rc == LC_OK)
-        rc = pins_reclaim_current(s, error);
+        rc = pins_reclaim_current(s, 1, error);
     } else if (s->dirty || trim ||
                ((!cleanup || !s->readiness) &&
                 (s->journal ||
@@ -10156,7 +10171,7 @@ static int checkpoint(ps_space *s, int cleanup, enum ps_cleanup_policy policy,
                      __atomic_load_n(&s->durable_sequence, __ATOMIC_ACQUIRE))))
       rc = checkpoint_select(s, 0, cleanup, error);
     else {
-      rc = pins_reclaim_current(s, error);
+      rc = pins_reclaim_current(s, 1, error);
       if (rc == LC_OK)
         collect_retired(s);
     }
@@ -10335,9 +10350,18 @@ int ps_maintenance_pressure(ps_space *s, int draining, int *needed,
     return err(error, LC_ERR_INVALID, "capacity pressure requires outputs");
   *needed = ps_readiness_pressure(s);
   *available = 0;
-  if (!*needed && !draining)
-    return LC_OK;
   rc = pthread_mutex_trylock(&s->mutex);
+  if (!*needed && !draining) {
+    if (rc == EBUSY)
+      return LC_OK;
+    if (!rc) {
+      /* Retired mappings can outlive the namespace pass that selected them.
+       * Sample foreign pins here without queuing a namespace or checkpoint. */
+      rc = pins_reclaim_current(s, 0, error);
+      pthread_mutex_unlock(&s->mutex);
+      return rc;
+    }
+  }
   if (rc)
     return err(error, rc == EBUSY ? LC_ERR_PENDING : LC_ERR_TRANSPORT,
                "capacity pressure cannot acquire allocator");
@@ -10450,6 +10474,7 @@ static void owned_status(ps_owned_head *head, ps_owned_status *out) {
   out->capacity = head->entry->stream.head->capacity;
   out->runs = head->entry->stream.head->runs;
   out->stored_bytes = head->entry->stream.head->storage;
+  out->payload_bytes = head->entry->stream.head->payload;
   out->edit_wire = head->entry->stream.head->edit_wire;
   out->sealed = head->entry->stream.head->sealed;
   out->retired = head->entry->deleted;

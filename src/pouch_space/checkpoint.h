@@ -168,17 +168,27 @@ uint64_t ps_key_checkpoint_source_refs(ps_key_checkpoint *, unsigned int,
 /* Sum of body intervals. Overlaps may be counted more than once. */
 uint64_t ps_key_checkpoint_source_bytes(ps_key_checkpoint *, unsigned int,
                                         uint64_t);
+/* Advance the union of live body intervals using the remaining range work.
+ * UINT64_MAX denotes prepared ownership or an incomplete union. */
+uint64_t ps_key_checkpoint_source_live_bytes(ps_key_checkpoint *, unsigned int,
+                                             uint64_t, size_t *remaining);
+/* Generation of the source's live ranges, zero when there is no owner. */
+uint64_t ps_key_checkpoint_source_epoch(ps_key_checkpoint *, unsigned int,
+                                        uint64_t);
 /* Bounded coalesced body ranges relative to one logical piece. Uses only the
  * live interval index, not canonical history or body bytes. Free ranges with
  * the default allocator. Epoch selection rejects changed or prepared body
- * ownership; unchanged lease metadata does not invalidate a capture. */
+ * ownership; unchanged lease metadata does not invalidate a capture.
+ * A non-NULL allowance bounds indexing and collection. An unfinished piece
+ * returns PENDING and resumes while its bounds and live ranges are unchanged.
+ */
 typedef struct ps_checkpoint_ranges {
   ps_owned_range *ranges;
   size_t count;
   uint64_t bytes, epoch;
 } ps_checkpoint_ranges;
 int ps_key_checkpoint_ranges(ps_key_checkpoint *, unsigned int, uint64_t,
-                             uint64_t base, uint64_t bytes,
+                             uint64_t base, uint64_t bytes, size_t *remaining,
                              ps_checkpoint_ranges *, lc_error *);
 int ps_key_checkpoint_ranges_select(ps_key_checkpoint *, unsigned int, uint64_t,
                                     uint64_t epoch, ps_piece_publish_fn, void *,

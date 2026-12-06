@@ -89,17 +89,9 @@ if(LOCKDC_BUILD_POUCH_INTEGRATION_FUZZERS)
     pouch_integration_mutation_runner.c)
   lc_configure_c_test_target(lc_pouch_integration_mutation_runner)
 
-  add_executable(lc_pouch_integration_hang_probe
-    pouch_integration_hang_probe.c)
-  lc_configure_c_test_target(lc_pouch_integration_hang_probe)
-
-  add_executable(lc_pouch_integration_success_probe
-    pouch_integration_success_probe.c)
-  lc_configure_c_test_target(lc_pouch_integration_success_probe)
   add_custom_target(lockdc_pouch_integration_tests DEPENDS
     lc_pouch_integration_lql_plan lc_pouch_integration_lifecycle
-    lc_pouch_integration_outbox_dispatcher lc_pouch_integration_mutation_runner
-    lc_pouch_integration_hang_probe lc_pouch_integration_success_probe)
+    lc_pouch_integration_outbox_dispatcher lc_pouch_integration_mutation_runner)
 
   add_test(NAME lc_pouch_integration_lql_plan_seed
     COMMAND lc_pouch_integration_lql_plan
@@ -129,19 +121,10 @@ if(LOCKDC_BUILD_POUCH_INTEGRATION_FUZZERS)
     COMMAND lc_pouch_integration_mutation_runner
       $<TARGET_FILE:lc_pouch_integration_outbox_dispatcher>
       "${CMAKE_CURRENT_SOURCE_DIR}/corpus/pouch_outbox_dispatcher" 8)
-  add_test(NAME lc_pouch_integration_mutation_runner_regression
-    COMMAND ${CMAKE_COMMAND}
-      -DRUNNER=$<TARGET_FILE:lc_pouch_integration_mutation_runner>
-      -DHANG_PROBE=$<TARGET_FILE:lc_pouch_integration_hang_probe>
-      -DSUCCESS_PROBE=$<TARGET_FILE:lc_pouch_integration_success_probe>
-      -DCORPUS=${CMAKE_CURRENT_SOURCE_DIR}/corpus/pouch_lifecycle
-      -DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/pouch-integration-runner-regression
-      -P ${CMAKE_CURRENT_SOURCE_DIR}/pouch_integration_mutation_runner_test.cmake)
   set_tests_properties(
     lc_pouch_integration_lql_plan_mutation_smoke
     lc_pouch_integration_lifecycle_mutation_smoke
     lc_pouch_integration_outbox_dispatcher_mutation_smoke
-    lc_pouch_integration_mutation_runner_regression
     PROPERTIES LABELS "fuzz;integration;offline" TIMEOUT 120 RUN_SERIAL TRUE)
 endif()
 

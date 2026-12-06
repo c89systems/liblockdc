@@ -161,8 +161,11 @@ Common legacy options are:
 - `background_compaction=false` to disable the default cadence-based compaction
   worker, and `disable_compaction_throttling=true` to remove its default
   throughput bound
-- `terminal_reclaim_min_bytes=<u64>` to set the minimum active-segment size
-  before bounded terminal-history compaction seals it (default 1 MiB)
+- `terminal_reclaim_min_bytes=<u64>` to set the minimum committed tail size
+  for background terminal-history compaction of an active segment (default
+  1 MiB). Repacking its mappings leaves the committed tail size intact.
+  Closed sources in a terminal pass can also qualify at the ordinary cut-off
+  for reclaimable bytes.
 - `queue_watch=true` to request queue notifications, with periodic rescans
   for time-based and missed changes
 - `query_engine=index|scan` and `query_fallback_engine=index|scan` for the

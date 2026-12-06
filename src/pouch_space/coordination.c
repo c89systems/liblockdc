@@ -601,16 +601,22 @@ static int namespace_handoff(ps_coordination *owner,
                              enum ps_coordination_domain domain,
                              uint64_t identity, int pressured, int background,
                              ps_coordination_guard **out, lc_error *e) {
-  const struct timespec pause = {0, 1000000L};
-  struct timespec now, deadline;
+  struct timespec now, deadline, pause;
   ps_coordination_guard *intent = NULL;
+  int shared_foreground;
   int wait = !background || pressured;
   int rc =
       namespace_handoff_try(owner, domain, identity, background, &wait, out, e);
   if (rc != LC_ERR_PENDING || !wait ||
       clock_gettime(CLOCK_MONOTONIC, &deadline))
     return rc;
-  deadline.tv_nsec += pressured ? 250000000L : 64000000L;
+  /* Shared foreground writers can miss the gaps between consecutive
+   * publications. Poll sooner within the existing longer handoff window. */
+  shared_foreground =
+      owner->shared && !background && domain == PS_COORDINATION_NAMESPACE_STATE;
+  deadline.tv_nsec += pressured || shared_foreground ? 250000000L : 64000000L;
+  pause.tv_sec = 0;
+  pause.tv_nsec = shared_foreground ? 100000L : 1000000L;
   if (deadline.tv_nsec >= 1000000000L) {
     ++deadline.tv_sec;
     deadline.tv_nsec -= 1000000000L;

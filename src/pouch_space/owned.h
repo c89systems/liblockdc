@@ -39,7 +39,8 @@ typedef struct ps_owned_footer {
 typedef struct ps_owned_status {
   ps_ref ref;
   uint64_t tail, capacity, runs;
-  uint64_t stored_bytes; /* selected payload ownership, excluding old pins */
+  uint64_t stored_bytes;  /* selected payload ownership, excluding old pins */
+  uint64_t payload_bytes; /* data bytes excluding mapping headers and padding */
   uint64_t edit_wire;
   int sealed, retired, complete;
   int admitted; /* This live cohort has certified the selected tail. */

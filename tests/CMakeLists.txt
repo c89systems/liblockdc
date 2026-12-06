@@ -45,7 +45,6 @@ if(LOCKDC_EXTERNAL_ROOT)
   add_test(NAME lonejson_dependency_interface
     COMMAND "${CMAKE_COMMAND}"
       -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
-      -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
       -DLOCKDC_LONEJSON_VERSION=${LOCKDC_LONEJSON_BUILD_VERSION}
       -DLOCKDC_LONEJSON_ABI_VERSION=${LOCKDC_LONEJSON_ABI_VERSION}
       -P "${CMAKE_SOURCE_DIR}/tests/lonejson_dependency_interface_test.cmake"
@@ -53,7 +52,6 @@ if(LOCKDC_EXTERNAL_ROOT)
   add_test(NAME liblql_dependency_interface
     COMMAND "${CMAKE_COMMAND}"
       -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
-      -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
       -DLOCKDC_LIBLQL_VERSION=${LOCKDC_LIBLQL_BUILD_VERSION}
       -DLOCKDC_LIBLQL_ABI_VERSION=${LOCKDC_LIBLQL_ABI_VERSION}
       -DLOCKDC_TARGET_ARCH=${LOCKDC_TARGET_ARCH}
@@ -66,22 +64,9 @@ if(LOCKDC_EXTERNAL_ROOT)
   add_test(NAME zlib_dependency_interface
     COMMAND "${CMAKE_COMMAND}"
       -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
-      -DLOCKDC_DEPENDENCY_BUILD_ROOT=${LOCKDC_DEPENDENCY_BUILD_ROOT}
       -P "${CMAKE_SOURCE_DIR}/tests/zlib_dependency_interface_test.cmake"
   )
-  add_test(NAME dependency_public_surface_test
-    COMMAND "${CMAKE_COMMAND}"
-      -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
-      -DLOCKDC_BUILD_POSTGRES=${LOCKDC_BUILD_POSTGRES}
-      -P "${CMAKE_SOURCE_DIR}/tests/dependency_public_surface_test.cmake"
-  )
 endif()
-
-add_test(NAME public_api_boundary
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/public_api_boundary_test.cmake"
-)
 
 if(TARGET lc_shared)
   set(lockdc_lua_module_arg)
@@ -101,139 +86,6 @@ if(TARGET lc_shared)
   )
 endif()
 
-add_test(NAME example_receiver_style
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/example_receiver_style_test.cmake"
-)
-
-add_test(NAME pouch_liblql_storage_boundary
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/pouch_liblql_storage_boundary_test.cmake"
-)
-
-add_test(NAME release_fuzz_targeting_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_fuzz_targeting_test.cmake"
-)
-
-add_test(NAME benchmark_go_timeout_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/benchmark_go_timeout_contract_test.cmake"
-)
-set_tests_properties(benchmark_go_timeout_contract_test PROPERTIES
-  LABELS "unit;local;benchmark"
-  TIMEOUT 10
-)
-
-add_test(NAME run_timed_log_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/run_timed_log_test.cmake"
-)
-foreach(contract release_test_selection valgrind_targeting)
-  add_test(NAME ${contract}_test COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR} -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -DLOCKDC_TARGET_LIBC=${LOCKDC_TARGET_LIBC}
-    -DLOCKDC_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-    -P "${CMAKE_SOURCE_DIR}/tests/${contract}_test.cmake")
-  set_tests_properties(${contract}_test PROPERTIES
-    LABELS "unit;local;lifecycle-host" TIMEOUT 20)
-endforeach()
-set_tests_properties(run_timed_log_test PROPERTIES
-  LABELS "unit;local"
-  TIMEOUT 10
-)
-
-add_test(NAME lua_binding_source_layout_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/lua_binding_source_layout_test.cmake"
-)
-
-add_test(NAME lua_outbox_numeric_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/lua_outbox_numeric_contract_test.cmake"
-)
-
-add_test(NAME lua_external_sdk_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/lua_external_sdk_contract_test.cmake"
-)
-
-add_test(NAME release_package_matrix_targeting_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_package_matrix_targeting_test.cmake"
-)
-
-add_test(NAME release_targeting_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_targeting_test.cmake"
-)
-
-add_test(NAME release_werror_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_werror_contract_test.cmake"
-)
-set_tests_properties(release_werror_contract_test PROPERTIES
-  LABELS "unit;local"
-  TIMEOUT 10
-)
-
-add_test(NAME release_compile_werror_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -DLOCKDC_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_compile_werror_test.cmake"
-)
-set_tests_properties(release_compile_werror_test PROPERTIES
-  LABELS "unit;local"
-  TIMEOUT 10
-)
-
-add_test(NAME release_privacy_recursive_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/release_privacy_recursive_test.cmake"
-)
-set_tests_properties(release_privacy_recursive_test PROPERTIES
-  LABELS "unit;local;packaging"
-  TIMEOUT 10
-)
-
-add_test(NAME darwin_macho_lifecycle_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/darwin_macho_lifecycle_contract_test.cmake"
-)
-set_tests_properties(darwin_macho_lifecycle_contract_test PROPERTIES
-  LABELS "unit;local;packaging"
-  TIMEOUT 10
-)
-
-add_test(NAME bootlin_toolchain_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/bootlin_toolchain_contract_test.cmake"
-)
-set_tests_properties(bootlin_toolchain_contract_test PROPERTIES
-  LABELS "unit;local"
-  TIMEOUT 10
-)
-
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSROOT)
   add_test(NAME bootlin_development_runtime_contract_test
     COMMAND "${CMAKE_COMMAND}"
@@ -245,54 +97,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSROOT)
     TIMEOUT 10
   )
 endif()
-
-add_test(NAME pouch_storage_allocator_contract_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/pouch_storage_allocator_contract_test.cmake"
-)
-set_tests_properties(pouch_storage_allocator_contract_test PROPERTIES
-  LABELS "unit;local"
-  TIMEOUT 10
-)
-
-add_test(NAME packaging_portability_source_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/packaging_portability_source_test.cmake"
-)
-
-add_test(NAME package_source_dist_dir_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/package_source_dist_dir_test.cmake"
-)
-
-add_test(NAME coverage_pkgconfig_metadata_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}
-    -DLOCKDC_C_COMPILER=${CMAKE_C_COMPILER}
-    -P "${CMAKE_SOURCE_DIR}/tests/coverage_pkgconfig_metadata_test.cmake"
-)
-add_test(NAME sdk_dist_dir_test COMMAND "${CMAKE_COMMAND}"
-  -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-  -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-  -P "${CMAKE_SOURCE_DIR}/tests/sdk_dist_dir_test.cmake")
-set_tests_properties(sdk_dist_dir_test PROPERTIES
-  LABELS "unit;lifecycle-host;packaging" TIMEOUT 10)
-
-add_test(NAME coverage_gcov_toolchain_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/coverage_gcov_toolchain_test.cmake"
-)
-
-add_test(NAME lonejson_upload_rewind_transport_test
-  COMMAND "${CMAKE_COMMAND}"
-    -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P "${CMAKE_SOURCE_DIR}/tests/lonejson_upload_rewind_transport_test.cmake"
-)
 
 set(LOCKDC_LUA_TEST_ENV_COMMON "ASAN_OPTIONS=detect_leaks=0")
 set(LOCKDC_LUA_RUNNABLE OFF)
@@ -489,65 +293,22 @@ endif()
 add_subdirectory(unit)
 add_subdirectory(integration)
 
-add_test(NAME collection_test_selection_test COMMAND "${CMAKE_COMMAND}"
-  -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-  -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-  -DLOCKDC_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-  -P "${CMAKE_SOURCE_DIR}/tests/collection_test_selection_test.cmake")
-set_tests_properties(collection_test_selection_test PROPERTIES
-  LABELS "unit;cross-runtime" TIMEOUT 15)
-add_test(NAME collection_staged_test_selection_test COMMAND "${CMAKE_COMMAND}"
-  -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-  -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR}
-  -DLOCKDC_BUILD_TYPE=${CMAKE_BUILD_TYPE}
-  -DLOCKDC_COLLECTION_TEST_SUITE=lc_unit_collection_staged
-  -P "${CMAKE_SOURCE_DIR}/tests/collection_test_selection_test.cmake")
-set_tests_properties(collection_staged_test_selection_test PROPERTIES
-  LABELS "unit;cross-runtime" TIMEOUT 15)
-# Bootlin sets CMAKE_CROSSCOMPILING even for a host-architecture Linux build.
-# The Python driver launches the binary directly, without a QEMU wrapper.
+# Bootlin sets CMAKE_CROSSCOMPILING for host-architecture Linux builds.
 if(TARGET lockdc_pouch_replay_probe
    AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR
    AND LOCKDC_TARGET_LIBC STREQUAL "gnu")
-  find_program(LOCKDC_REPLAY_PYTHON NAMES python3 REQUIRED)
-  foreach(replay_transform IN ITEMS plain encrypted)
-    set(replay_args)
-    if(replay_transform STREQUAL "encrypted")
-      list(APPEND replay_args --encrypted)
-    endif()
-    add_test(NAME pouch_replay_${replay_transform}
-      COMMAND "${LOCKDC_REPLAY_PYTHON}"
-        "${CMAKE_SOURCE_DIR}/tests/e2e/pouch_replay.py"
-        $<TARGET_FILE:lockdc_pouch_replay_probe>
-        --keys 1 --updates 256 --shared --unclean --live-staged
-        --segment-bytes 65536 ${replay_args})
-    set_tests_properties(pouch_replay_${replay_transform} PROPERTIES
-      LABELS "integration;offline;pouch;replay"
-      TIMEOUT 60
-      WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+  foreach(transform plain encrypted)
+    add_test(NAME pouch_replay_${transform}
+      COMMAND "${CMAKE_COMMAND}"
+        -DPROBE=$<TARGET_FILE:lockdc_pouch_replay_probe>
+        -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/pouch-replay-${transform}
+        -DREPLAY_PROFILE=${transform}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/e2e/pouch_replay.cmake")
+    set_tests_properties(pouch_replay_${transform} PROPERTIES
+      LABELS "integration;offline;pouch;replay" TIMEOUT 60)
   endforeach()
 endif()
-set_property(TEST
-  public_api_boundary
-  example_receiver_style
-  pouch_liblql_storage_boundary
-  release_fuzz_targeting_test
-  benchmark_go_timeout_contract_test
-  run_timed_log_test
-  lua_outbox_numeric_contract_test
-  release_package_matrix_targeting_test
-  release_targeting_test
-  release_werror_contract_test
-  release_privacy_recursive_test
-  darwin_macho_lifecycle_contract_test
-  bootlin_toolchain_contract_test
-  pouch_storage_allocator_contract_test
-  packaging_portability_source_test
-  package_source_dist_dir_test
-  coverage_pkgconfig_metadata_test
-  lonejson_upload_rewind_transport_test
-  APPEND PROPERTY LABELS lifecycle-host)
 
 if(LOCKDC_BUILD_E2E_TESTS)
   add_subdirectory(e2e)

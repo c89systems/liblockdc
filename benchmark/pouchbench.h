@@ -12,7 +12,7 @@ typedef struct lockdc_pouch_bench_result {
   long queue_messages;
   long stale_failures;
   long segments;
-  long snapshots;
+  long checkpoint_advanced;
   long candidate_segments;
   long compactions;
   long bytes;

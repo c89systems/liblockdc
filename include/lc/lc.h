@@ -1509,6 +1509,16 @@ typedef struct lc_describe_res {
   lc_unix_seconds retention_expires_at_unix;
 } lc_describe_res;
 
+/* Metadata for a committed state body in a local Pouch root. */
+typedef struct lc_pouch_state_commit {
+  lc_version version;
+  lc_unix_seconds committed_at_unix;
+  /* Zero when there is no committed body, including a lease-only record. */
+  int found;
+  /* Zero when the committed version has no recorded authoritative time. */
+  int has_committed_at_unix;
+} lc_pouch_state_commit;
+
 /* Optional flags that control state reads. */
 typedef struct lc_get_opts {
   /* Reads the public view instead of the private lease-bound state. */
@@ -4245,8 +4255,15 @@ struct lc_lease {
   /*
    * Replaces the state document from a streamed JSON source.
    *
-   * Use this for large JSON payloads. `opts` may be `NULL` for default update
-   * behavior. On success, `self->version` and `self->state_etag` are refreshed.
+   * The caller owns `src` and closes it after the call. `opts` may be `NULL`
+   * for default update behavior. On success, `self->version` and
+   * `self->state_etag` are refreshed.
+   *
+   * On single-file Pouch, an update on a lease acquired without an explicit
+   * `txn_id` is staged until release. A source read error leaves the committed
+   * body and version intact. Retry with a fresh or successfully rewound source
+   * while the lease is valid, or release with `rollback` set to discard
+   * staged changes.
    */
   int (*update)(lc_lease *self, lc_source *src, const lc_update_opts *opts,
                 lc_error *error);
@@ -4288,6 +4305,9 @@ struct lc_lease {
                    lc_error *error);
   /*
    * Releases the lease on the server and closes the handle on success.
+   *
+   * Set `req->rollback` to discard staged changes. `req` may be `NULL` for
+   * a normal release.
    *
    * This is the normal terminal step for an acquired lease. If it fails, the
    * handle remains valid and may be retried or closed locally with `close()`.
@@ -5031,7 +5051,7 @@ struct lc_client {
                            const lc_get_opts *opts, lc_get_res *out,
                            lc_error *error);
   /* Updates an existing, credentialed lease reference from a streamed JSON
-   * source. */
+   * source. The caller owns `src` and closes it after the call. */
   int (*update)(lc_client *self, const lc_update_req *req, lc_source *src,
                 lc_update_res *out, lc_error *error);
   /* Applies one or more server-side mutations to an existing, credentialed
@@ -5335,14 +5355,17 @@ struct lc_client {
                           lc_pouch_guard **out, lc_error *);
 };
 
-/* Write a compact archive to an absent path. NULL options inherit the root
- * key. Unverifiable pending consumer history prevents publication and returns
- * `pouch_history_unavailable`. See `lc_client::pouch_backup`. */
+/* Write a compact single-file Pouch archive to an absent path. NULL options
+ * inherit the root key. Unverifiable pending consumer history prevents
+ * publication and returns `pouch_history_unavailable`. A publication sync
+ * error can leave the archive visible. See `lc_client::pouch_backup`. */
 int lc_client_pouch_backup(lc_client *, const char *archive_path,
                            const lc_pouch_backup_options *, lc_error *);
-/* Restore an archive by merge, or replace the root with `replace_existing`.
- * Requested XA IDs are owned by the caller and freed with
- * `lc_string_list_cleanup()`. See `lc_client::pouch_restore`. */
+/* Restore a single-file Pouch archive by merge, or replace the root with
+ * `replace_existing`. Clients follow the cutover on their next root operation.
+ * Reacquire leases on the new root. If publication reports a sync error, check
+ * the visible root before retrying. Requested XA IDs are owned by the caller
+ * and freed with `lc_string_list_cleanup()`. See `lc_client::pouch_restore`. */
 int lc_client_pouch_restore(lc_client *, const char *archive_path,
                             const lc_pouch_restore_options *,
                             lc_string_list *affected_xa, lc_error *);
@@ -5627,7 +5650,9 @@ int lc_source_from_fd(int fd, lc_source **out, lc_error *error);
  * `read` is required. `reset` may be `NULL` for single-pass streams, in which
  * case APIs that require a rewindable source return `LC_ERR_INVALID`. `close`
  * may be `NULL`; when present it is called from `lc_source_close()`. The
- * caller owns the returned source.
+ * caller owns the returned source. A read callback signals failure by setting
+ * `error->code` to a non-`LC_OK` value and returning zero. Zero with `LC_OK`
+ * signals end of stream.
  */
 int lc_source_from_callbacks(lc_source_read_fn read, lc_source_reset_fn reset,
                              lc_source_close_fn close, void *context,
@@ -5862,6 +5887,16 @@ int lc_acquire_for_update(lc_client *client, const lc_acquire_req *req,
 /* Describes the current lease and state metadata for a key. */
 int lc_describe(lc_client *client, const lc_describe_req *req,
                 lc_describe_res *out, lc_error *error);
+/* Reads the committed body's version and commit time in one metadata read.
+ * `ns` may be NULL to use the client's default namespace. The time is in Unix
+ * seconds, including for bodies with native retention disabled. A missing
+ * body or namespace succeeds with `found` clear. Older records can report a
+ * version with `has_committed_at_unix` clear. The client must be opened on a
+ * local Pouch root. Other receivers return `LC_ERR_UNSUPPORTED`. */
+int lc_client_pouch_read_state_commit(lc_client *client, const char *ns,
+                                      const char *key,
+                                      lc_pouch_state_commit *out,
+                                      lc_error *error);
 /* Streams a state document into `dst`. Prefer the lease method once acquired.
  */
 int lc_get(lc_client *client, const char *key, const lc_get_opts *opts,
@@ -5899,7 +5934,8 @@ int lc_load_in_namespace(lc_client *client, const char *ns, const char *key,
                          const lonejson_map *map, void *dst,
                          const lc_get_opts *opts, lc_get_res *out,
                          lc_error *error);
-/* Updates an existing, credentialed lease reference from a streamed source. */
+/* Updates an existing, credentialed lease reference from a streamed JSON
+ * source. The caller owns `src` and closes it after the call. */
 int lc_update(lc_client *client, const lc_update_req *req, lc_source *src,
               lc_update_res *out, lc_error *error);
 /* Applies one or more server-side mutations to a credentialed lease
@@ -6096,7 +6132,12 @@ int lc_lease_load(lc_lease *lease, const lonejson_map *map, void *dst,
  */
 int lc_lease_save(lc_lease *lease, const lonejson_map *map, const void *src,
                   const lc_update_opts *opts, lc_error *error);
-/* Streams a replacement state document into a bound lease. */
+/* Streams a replacement JSON document into a bound lease. The caller owns
+ * `src` and closes it after the call. On single-file Pouch, an update on a
+ * lease acquired without an explicit `txn_id` is staged until release. A
+ * source read error leaves the committed body and version intact. Retry with
+ * a fresh or successfully rewound source while the lease is valid, or release
+ * with `rollback` set to discard staged changes. See `lc_lease::update`. */
 int lc_lease_update(lc_lease *lease, lc_source *src, const lc_update_opts *opts,
                     lc_error *error);
 /* Applies server-side mutations to the current state of a bound lease. */
@@ -6112,7 +6153,9 @@ int lc_lease_remove(lc_lease *lease, const lc_remove_req *req, lc_error *error);
 /* Renews a bound lease and refreshes its expiry fields. */
 int lc_lease_keepalive(lc_lease *lease, const lc_keepalive_req *req,
                        lc_error *error);
-/* Releases a bound lease and closes the handle on success. */
+/* Releases a bound lease and closes the handle on success. Set
+ * `req->rollback` to discard staged changes, or pass `NULL` for a normal
+ * release. On error the caller still owns the handle. */
 int lc_lease_release(lc_lease *lease, const lc_release_req *req,
                      lc_error *error);
 /* Streams an attachment upload onto a bound lease. For Pouch, LC_ERR_PENDING

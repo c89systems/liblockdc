@@ -114,11 +114,30 @@ test_public_mocks_model_managed_consumer_terminal_actions(void **state) {
   lc_error_cleanup(&error);
 }
 
+static void test_pouch_commit_metadata_requires_local_receiver(void **state) {
+  lc_public_mock_client mock;
+  lc_client receiver;
+  lc_pouch_state_commit out = {1, 1, 1, 1};
+  lc_error error;
+
+  (void)state;
+  lc_public_mock_client_init(&mock);
+  receiver = mock.pub;
+  receiver.impl = &receiver;
+  lc_error_init(&error);
+  assert_int_equal(lc_client_pouch_read_state_commit(&receiver, NULL, "marker",
+                                                     &out, &error),
+                   LC_ERR_UNSUPPORTED);
+  assert_false(out.found);
+  lc_error_cleanup(&error);
+}
+
 int main(void) {
   const struct CMUnitTest tests[] = {
       cmocka_unit_test(test_public_mocks_support_happy_path_flow),
       cmocka_unit_test(
           test_public_mocks_model_managed_consumer_terminal_actions),
+      cmocka_unit_test(test_pouch_commit_metadata_requires_local_receiver),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

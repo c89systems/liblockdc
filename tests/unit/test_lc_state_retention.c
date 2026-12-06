@@ -435,6 +435,7 @@ static void exercise_coordinated_clock(int mode) {
       assert_true(read.has_body);
       assert_int_equal(read.retention,
                        mode == 3 && i == 0 ? 10000 : 3000 + 60 * (i + 1));
+      assert_int_equal(read.committed_at_unix, 3000);
       lc_pouch_state_read_result_cleanup(NULL, &read);
     }
   }
@@ -535,6 +536,7 @@ static void test_retention_commit_clock_and_staging(void **state) {
       lc_pouch_state_read_metadata(pouch, "orders", "order", &read, &error),
       LC_OK);
   assert_int_equal(read.retention, 3120);
+  assert_int_equal(read.committed_at_unix, 2000);
   lc_pouch_state_read_result_cleanup(NULL, &read);
   assert_int_equal(lc_source_from_memory("{}", 2U, &body, &error), LC_OK);
   assert_int_equal(lc_pouch_state_stage_write(pouch, "orders", "order",
@@ -559,6 +561,7 @@ static void test_retention_commit_clock_and_staging(void **state) {
       lc_pouch_state_read_metadata(pouch, "orders", "order", &read, &error),
       LC_OK);
   assert_int_equal(read.retention, 4060);
+  assert_int_equal(read.committed_at_unix, 4000);
   lc_pouch_state_read_result_cleanup(NULL, &read);
   assert_int_equal(lc_source_from_memory("{}", 2U, &body, &error), LC_OK);
   assert_int_equal(lc_pouch_state_stage_write(pouch, "orders", "order", "abort",

@@ -446,6 +446,72 @@ static void payload(lc_lease *lease, const lc_update_opts *options,
   ok(lease->update(lease, &p.pub, options, e), e);
   REQUIRE(p.at == p.length && p.calls >= 3);
 }
+
+static void state_commit_time(const char *directory) {
+  fixture *f = calloc(1, sizeof(*f));
+  lc_error error = {0};
+  lc_pouch_state_commit before, committed, observed;
+  lc_release_req rollback;
+
+  REQUIRE(f);
+  shared_lease_fixture = 1;
+  lc_release_req_init(&rollback);
+  rollback.rollback = 1;
+  for (int durable = 0; durable <= 1; ++durable) {
+    now(1000);
+    setup(f, directory, 0, durable, 3, &error);
+    ps_namespace *missing = NULL;
+    ok(lc_client_pouch_read_state_commit(f->client, "absent", "marker", &before,
+                                         &error),
+       &error);
+    REQUIRE(!before.found);
+    REQUIRE(ps_root_namespace_acquire(ps_pouch_state_root(store(f)), "absent",
+                                      0, &missing, &error) == LC_ERR_INVALID);
+    REQUIRE(!missing && error.server_code &&
+            !strcmp(error.server_code, "pouch_namespace_not_found"));
+    lc_error_cleanup(&error);
+    lc_lease *lease = acquire(f, "marker", NULL, &error);
+    payload(lease, NULL, &error);
+    ok(lc_client_pouch_read_state_commit(f->client, NULL, "marker", &before,
+                                         &error),
+       &error);
+    REQUIRE(!before.found && !before.has_committed_at_unix);
+    now(1020);
+    ok(lc_lease_release(lease, NULL, &error), &error);
+    ok(lc_client_pouch_read_state_commit(f->client, NULL, "marker", &committed,
+                                         &error),
+       &error);
+    REQUIRE(committed.found && committed.has_committed_at_unix &&
+            committed.committed_at_unix == 1020 && committed.version > 0);
+    now(1030);
+    lease = acquire(f, "marker", NULL, &error);
+    ok(lc_client_pouch_read_state_commit(f->client, NULL, "marker", &observed,
+                                         &error),
+       &error);
+    REQUIRE(observed.version == committed.version &&
+            observed.committed_at_unix == committed.committed_at_unix);
+    payload(lease, NULL, &error);
+    now(1040);
+    ok(lc_lease_release(lease, &rollback, &error), &error);
+    ok(lc_client_pouch_read_state_commit(f->client, NULL, "marker", &observed,
+                                         &error),
+       &error);
+    REQUIRE(observed.version == committed.version &&
+            observed.committed_at_unix == committed.committed_at_unix);
+    close_store(f);
+    open_store(f, 0, &error);
+    ok(lc_client_pouch_read_state_commit(f->client, "orders", "marker",
+                                         &observed, &error),
+       &error);
+    REQUIRE(observed.found && observed.has_committed_at_unix &&
+            observed.version == committed.version &&
+            observed.committed_at_unix == committed.committed_at_unix);
+    close_store(f);
+  }
+  shared_lease_fixture = 0;
+  lc_error_cleanup(&error);
+  free(f);
+}
 static void write_parent(fixture *f, const char *key, long seconds,
                          int attachment, lc_error *e) {
   lc_lease *lease = acquire(f, key, NULL, e);
@@ -2386,6 +2452,8 @@ static int run_portable_case(run *r) {
     stage_barrier(r->directory);
   else if (!strcmp(r->mode, "stage-delete-renew"))
     stage_delete_renew(r->directory);
+  else if (!strcmp(r->mode, "state-commit-time"))
+    state_commit_time(r->directory);
   else if (!strcmp(r->mode, "shared-authority")) {
     shared_lease(r->directory);
     shared_wait_for_retention(r->directory);

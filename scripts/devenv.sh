@@ -41,7 +41,11 @@ wait_ready() {
 tcp_ready() { (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1; }
 active_disk_ready() {
   local primary
-  primary=$(python3 "$script_dir/probe-devenv-disk.py" "$LOCKDC_DISK_A_PORT" "$LOCKDC_DISK_B_PORT") || return 1
+  primary=$(
+    unset "${!LOCKD_@}"
+    cmake "-DDISK_A_PORT=$LOCKDC_DISK_A_PORT" "-DDISK_B_PORT=$LOCKDC_DISK_B_PORT" \
+      -P "$script_dir/probe-devenv-disk.cmake"
+  ) || return 1
   python3 "$script_dir/render-devenv.py" --disk-primary "$primary" || return 1
   load_env
 }
@@ -64,17 +68,7 @@ down() {
     # Verify the entire declared graph, including exited bootstrap containers.
     # A successful kube down must not leave any checkout-owned resources.
     local resource kind name status
-    resource=$(python3 - "$manifest" <<'PY'
-import json
-import sys
-with open(sys.argv[1]) as source:
-    pod = json.load(source)
-name = pod['metadata']['name']
-print('pod', name)
-for container in pod['spec'].get('initContainers', []) + pod['spec']['containers']:
-    print('container', name + '-' + container['name'])
-PY
-    ) || return 1
+    resource=$(cmake "-DMANIFEST=$manifest" -P "$script_dir/list-devenv-resources.cmake") || return 1
     while read -r kind name; do
       if podman "$kind" exists "$name"; then
         echo "E2E teardown left $kind $name behind" >&2

@@ -30,8 +30,12 @@ struct source_count {
   unsigned int kind;
   uint64_t id, references, prepared, epoch;
   uint64_t bytes, byte_carries;
-  key_slot *ranges;
-  int indexed;
+  uint64_t union_bytes, union_end, union_epoch;
+  ps_checkpoint_ranges capture;
+  uint64_t capture_base, capture_end;
+  size_t capture_capacity;
+  key_slot *ranges, *unindexed;
+  int index_started, union_done;
   source_count *next;
 };
 struct key_slot {
@@ -57,7 +61,7 @@ struct key_slot {
       unsigned int height;
     } tree;
   } range;
-  int retained, detached;
+  int retained, detached, range_indexed;
   char leaf[LC_POUCH_SNAPSHOT_LEAF_BYTES];
 };
 struct slot_change {
@@ -212,14 +216,15 @@ static void source_link_range(source_count *source, key_slot *s) {
   /* Keep the exact aggregate so subtraction can recover after saturation. */
   source->bytes += bytes;
   source->byte_carries += source->bytes < bytes;
-  if (source->indexed)
+  s->range_indexed = source->index_started;
+  if (s->range_indexed)
     source->ranges = range_insert(source->ranges, s);
   else {
-    s->range.list.next = source->ranges;
-    s->range.list.link = &source->ranges;
-    if (source->ranges)
-      source->ranges->range.list.link = &s->range.list.next;
-    source->ranges = s;
+    s->range.list.next = source->unindexed;
+    s->range.list.link = &source->unindexed;
+    if (source->unindexed)
+      source->unindexed->range.list.link = &s->range.list.next;
+    source->unindexed = s;
   }
 }
 static void source_unlink_range(source_count *source, key_slot *s) {
@@ -228,7 +233,7 @@ static void source_unlink_range(source_count *source, key_slot *s) {
     return;
   source->byte_carries -= source->bytes < bytes;
   source->bytes -= bytes;
-  if (source->indexed)
+  if (s->range_indexed)
     source->ranges = range_remove(source->ranges, s);
   else {
     *s->range.list.link = s->range.list.next;
@@ -236,17 +241,19 @@ static void source_unlink_range(source_count *source, key_slot *s) {
       s->range.list.next->range.list.link = s->range.list.link;
   }
 }
-static void source_index_ranges(source_count *source) {
-  key_slot *slot, *next;
-  if (source->indexed)
-    return;
-  slot = source->ranges;
-  source->ranges = NULL;
-  for (; slot; slot = next) {
-    next = slot->range.list.next;
+static void source_index_ranges(source_count *source, size_t *remaining) {
+  key_slot *slot;
+  source->index_started = 1;
+  while (source->unindexed && (!remaining || *remaining)) {
+    slot = source->unindexed;
+    source->unindexed = slot->range.list.next;
+    if (source->unindexed)
+      source->unindexed->range.list.link = &source->unindexed;
+    slot->range_indexed = 1;
     source->ranges = range_insert(source->ranges, slot);
+    if (remaining)
+      --*remaining;
   }
-  source->indexed = 1;
 }
 static uint64_t hash_key(const void *key, size_t n, unsigned int kind) {
   const unsigned char *p = key;
@@ -533,6 +540,11 @@ static source_count *source_get(ps_key_checkpoint *c,
   ++c->source_count;
   return source;
 }
+static void clear_capture(source_count *source) {
+  lc_free_with_allocator(NULL, source->capture.ranges);
+  memset(&source->capture, 0, sizeof(source->capture));
+  source->capture_capacity = 0;
+}
 static void release_source(ps_key_checkpoint *c, source_count *source) {
   source_count **link;
   size_t bucket;
@@ -543,6 +555,7 @@ static void release_source(ps_key_checkpoint *c, source_count *source) {
   }
   *link = source->next;
   --c->source_count;
+  clear_capture(source);
   lc_free_with_allocator(&c->allocator, source);
 }
 static void bind_source(ps_key_checkpoint *c, key_slot *s, source_count *source,
@@ -1283,6 +1296,7 @@ void ps_key_checkpoint_close(ps_key_checkpoint *c) {
       source_count *source = c->sources[i], *following;
       while (source) {
         following = source->next;
+        clear_capture(source);
         lc_free_with_allocator(&c->allocator, source);
         source = following;
       }
@@ -1354,6 +1368,16 @@ static source_count *source_find(ps_key_checkpoint *c, unsigned int kind,
       return s;
   return NULL;
 }
+uint64_t ps_key_checkpoint_source_epoch(ps_key_checkpoint *c, unsigned int kind,
+                                        uint64_t id) {
+  source_count *source;
+  uint64_t epoch;
+  pthread_mutex_lock(&c->mutex);
+  source = source_find(c, kind, id);
+  epoch = source ? source->epoch : 0;
+  pthread_mutex_unlock(&c->mutex);
+  return epoch;
+}
 uint64_t ps_key_checkpoint_source_bytes(ps_key_checkpoint *c, unsigned int kind,
                                         uint64_t id) {
   source_count *source;
@@ -1365,57 +1389,125 @@ uint64_t ps_key_checkpoint_source_bytes(ps_key_checkpoint *c, unsigned int kind,
   pthread_mutex_unlock(&c->mutex);
   return bytes;
 }
+/* Find the first range extending the union. Earlier ranges whose ends are
+ * already covered cannot contribute again. */
+static key_slot *range_extending_past(key_slot *s, uint64_t end) {
+  while (s && s->range.tree.end > end) {
+    key_slot *left = s->range.tree.left;
+    if (left && left->range.tree.end > end)
+      s = left;
+    else if (s->summary.body_end > end)
+      return s;
+    else
+      s = s->range.tree.right;
+  }
+  return NULL;
+}
+static void source_union_step(source_count *source, size_t *remaining) {
+  key_slot *slot;
+  uint64_t start;
+  if (source->union_epoch != source->epoch) {
+    source->union_bytes = source->union_end = 0;
+    source->union_epoch = source->epoch;
+    source->union_done = 0;
+  }
+  if (source->union_done || !*remaining)
+    return;
+  source_index_ranges(source, remaining);
+  if (source->unindexed)
+    return;
+  for (;;) {
+    slot = range_extending_past(source->ranges, source->union_end);
+    if (!slot) {
+      source->union_done = 1;
+      return;
+    }
+    if (!*remaining)
+      return;
+    start = slot->summary.body_start;
+    if (start < source->union_end)
+      start = source->union_end;
+    source->union_end = slot->summary.body_end;
+    source->union_bytes += source->union_end - start;
+    --*remaining;
+  }
+}
+uint64_t ps_key_checkpoint_source_live_bytes(ps_key_checkpoint *c,
+                                             unsigned int kind, uint64_t id,
+                                             size_t *remaining) {
+  source_count *source;
+  uint64_t bytes = 0;
+  pthread_mutex_lock(&c->mutex);
+  source = source_find(c, kind, id);
+  if (source && source->prepared)
+    bytes = LC_U64_MAX;
+  else if (source && source->references <= 1)
+    bytes = source->bytes;
+  else if (source) {
+    source_union_step(source, remaining);
+    bytes = source->union_done ? source->union_bytes : LC_U64_MAX;
+  }
+  pthread_mutex_unlock(&c->mutex);
+  return bytes;
+}
 static int range_busy(lc_error *e) {
   return lc_error_set(e, LC_ERR_INVALID, 0,
                       "captured body ownership is changing or stale", NULL,
                       "pouch_namespace_busy", "pouch");
 }
-static int range_collect(key_slot *s, uint64_t base, uint64_t end,
-                         ps_checkpoint_ranges *out, size_t *capacity,
-                         lc_error *e) {
-  ps_owned_range *last, *grown;
-  uint64_t a, b;
-  size_t n;
-  int rc;
-  if (!s || s->range.tree.end <= base)
-    return LC_OK;
-  rc = range_collect(s->range.tree.left, base, end, out, capacity, e);
-  if (rc != LC_OK || s->summary.body_start >= end)
-    return rc;
-  a = s->summary.body_start > base ? s->summary.body_start : base;
-  b = s->summary.body_end < end ? s->summary.body_end : end;
-  if (b > a) {
-    a -= base;
-    b -= base;
-    last = out->count ? &out->ranges[out->count - 1] : NULL;
-    if (last && a <= last->offset + last->bytes) {
-      if (b > last->offset + last->bytes) {
-        out->bytes += b - last->offset - last->bytes;
-        last->bytes = b - last->offset;
-      }
+static int range_collect(source_count *source, uint64_t base, uint64_t end,
+                         size_t *remaining, lc_error *e) {
+  ps_checkpoint_ranges *capture = &source->capture;
+  ps_owned_range *last;
+  uint64_t through;
+  if (capture->epoch != source->epoch || source->capture_base != base ||
+      source->capture_end != end) {
+    clear_capture(source);
+    capture->epoch = source->epoch;
+    source->capture_base = base;
+    source->capture_end = end;
+  }
+  last = capture->count ? &capture->ranges[capture->count - 1] : NULL;
+  through = last ? base + last->offset + last->bytes : base;
+  while (through < end) {
+    key_slot *slot = range_extending_past(source->ranges, through);
+    uint64_t start, finish;
+    if (!slot || slot->summary.body_start >= end)
+      break;
+    if (remaining && !*remaining)
+      return failure(e, LC_ERR_PENDING, "piece live ranges remain pending");
+    if (remaining)
+      --*remaining;
+    start =
+        slot->summary.body_start > through ? slot->summary.body_start : through;
+    finish = slot->summary.body_end < end ? slot->summary.body_end : end;
+    if (last && start == through) {
+      last->bytes += finish - start;
     } else {
-      if (out->count == *capacity) {
-        n = *capacity ? *capacity * 2 : 8;
-        grown =
-            lc_realloc_with_allocator(NULL, out->ranges, n * sizeof(*grown));
+      if (capture->count == source->capture_capacity) {
+        size_t n = source->capture_capacity ? source->capture_capacity * 2 : 8;
+        ps_owned_range *grown = lc_realloc_with_allocator(NULL, capture->ranges,
+                                                          n * sizeof(*grown));
         if (!grown)
           return failure(e, LC_ERR_NOMEM,
                          "cannot capture bounded body intervals");
-        out->ranges = grown;
-        *capacity = n;
+        capture->ranges = grown;
+        source->capture_capacity = n;
       }
-      out->ranges[out->count].offset = a;
-      out->ranges[out->count++].bytes = b - a;
-      out->bytes += b - a;
+      last = &capture->ranges[capture->count++];
+      last->offset = start - base;
+      last->bytes = finish - start;
     }
+    capture->bytes += finish - start;
+    through = finish;
   }
-  return range_collect(s->range.tree.right, base, end, out, capacity, e);
+  return LC_OK;
 }
 int ps_key_checkpoint_ranges(ps_key_checkpoint *c, unsigned int kind,
                              uint64_t id, uint64_t base, uint64_t bytes,
-                             ps_checkpoint_ranges *out, lc_error *e) {
+                             size_t *remaining, ps_checkpoint_ranges *out,
+                             lc_error *e) {
   source_count *s;
-  size_t capacity = 0;
   int rc = LC_OK;
   if (!c || !out || !bytes || bytes > PS_STREAM_PIECE_BYTES ||
       base > (uint64_t)LC_I64_MAX - bytes)
@@ -1426,15 +1518,20 @@ int ps_key_checkpoint_ranges(ps_key_checkpoint *c, unsigned int kind,
   if (s && s->prepared)
     rc = range_busy(e);
   if (rc == LC_OK && s) {
-    source_index_ranges(s);
-    out->epoch = s->epoch;
-    rc = range_collect(s->ranges, base, base + bytes, out, &capacity, e);
+    source_index_ranges(s, remaining);
+    if (s->unindexed)
+      rc = failure(e, LC_ERR_PENDING, "source range indexing remains pending");
+    else {
+      rc = range_collect(s, base, base + bytes, remaining, e);
+      if (rc == LC_OK) {
+        *out = s->capture;
+        s->capture.ranges = NULL;
+      }
+      if (rc != LC_ERR_PENDING)
+        clear_capture(s);
+    }
   }
   pthread_mutex_unlock(&c->mutex);
-  if (rc != LC_OK) {
-    lc_free_with_allocator(NULL, out->ranges);
-    memset(out, 0, sizeof(*out));
-  }
   return rc;
 }
 int ps_key_checkpoint_ranges_select(ps_key_checkpoint *c, unsigned int kind,

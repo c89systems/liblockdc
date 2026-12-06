@@ -32,16 +32,6 @@ ctest_parallel_level=${LOCKDC_CTEST_PARALLEL_LEVEL:-4}
 
 cd "$repo_root"
 
-if [ "${LOCKDC_HOST_TEST_DRY_RUN:-0}" = "1" ]; then
-  for deps_preset in "${deps_presets[@]}"; do
-    printf 'deps_preset=%s\n' "$deps_preset"
-  done
-  for preset in "${presets[@]}"; do
-    printf 'preset=%s\n' "$preset"
-  done
-  exit 0
-fi
-
 for index in "${!deps_presets[@]}"; do
   "$script_dir/deps.sh" "${deps_presets[index]}" --for-build "$repo_root/build/${presets[index]}"
 done
@@ -50,6 +40,6 @@ for preset in "${presets[@]}"; do
   "$script_dir/build.sh" "$preset"
   if [ "$mode" = "test" ]; then
     ctest --preset "$preset" --output-on-failure --progress --stop-on-failure \
-      --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" -LE lifecycle-host
+      --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" -LE lifecycle-host --no-tests=error
   fi
 done

@@ -13,6 +13,7 @@ typedef struct ps_stream_info {
   uint64_t preferred_grant_bytes;
   uint64_t
       stored_bytes; /* selected physical bytes/cells, not logical capacity */
+  uint64_t payload_bytes;
   int sealed, retired;
 } ps_stream_info;
 typedef struct ps_stream_piece_info {

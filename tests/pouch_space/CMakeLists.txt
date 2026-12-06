@@ -332,7 +332,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     endforeach()
     foreach(mode shared-authority shared-queue-delivery shared-queue-transaction
         shared-outbox-handoff shared-outbox-recovery shared-outbox-completion
-        release-barrier recovery-retirement stage-barrier stage-delete-renew)
+        release-barrier recovery-retirement stage-barrier stage-delete-renew
+        state-commit-time)
       pouch_space_darwin_case(pouch_space_lease_${mode} pouch_space_lease_test 240 ${mode})
     endforeach()
     foreach(mode shared-messaging-capacity shared-lease-pressure shared-queue-pressure shared-outbox-pressure)
@@ -568,7 +569,8 @@ endif()
 
 if(LOCKDC_BUILD_TESTS)
   foreach(backend multifile single-file single-file-pressure single-file-projection
-      single-file-projection-recovery single-file-append-admission)
+      single-file-projection-recovery single-file-append-admission
+      single-file-state-reclaim)
     add_test(NAME pouch_space_compaction_${backend}
       COMMAND pouch_space_compaction_test ${CMAKE_CURRENT_BINARY_DIR} ${backend})
     set_tests_properties(pouch_space_compaction_${backend} PROPERTIES
@@ -1016,7 +1018,7 @@ if(LOCKDC_BUILD_TESTS)
         TIMEOUT 1200 LABELS "unit;local;pouch-space")
     endforeach()
   endforeach()
-  foreach(mode lifecycle phases policy protection fairness concurrency coordinated capacity-completion capacity-required release-barrier recovery-retirement stage-barrier stage-delete-renew shared-authority shared-queue-delivery shared-queue-transaction shared-outbox-handoff shared-outbox-recovery shared-outbox-completion)
+  foreach(mode lifecycle phases policy protection fairness concurrency coordinated capacity-completion capacity-required release-barrier recovery-retirement stage-barrier stage-delete-renew state-commit-time shared-authority shared-queue-delivery shared-queue-transaction shared-outbox-handoff shared-outbox-recovery shared-outbox-completion)
     add_test(NAME pouch_space_lease_${mode} COMMAND pouch_space_lease_test ${CMAKE_CURRENT_BINARY_DIR} ${mode})
     set_tests_properties(pouch_space_lease_${mode} PROPERTIES TIMEOUT 240 LABELS "unit;local;pouch-space")
   endforeach()
@@ -1300,7 +1302,7 @@ if(LOCKDC_BUILD_TESTS)
     "LINKER:--wrap=lc_alloc_with_allocator" "LINKER:--wrap=lc_calloc_with_allocator"
     "LINKER:--wrap=lc_realloc_with_allocator" "LINKER:--wrap=lc_strdup_with_allocator")
   lc_configure_c_test_target(pouch_space_state_record_test)
-  foreach(mode lifecycle faults concurrency snapshots snapshot-faults)
+  foreach(mode lifecycle faults concurrency snapshots snapshot-faults shared-refresh)
     add_test(NAME pouch_space_state_records_${mode}
       COMMAND pouch_space_state_record_test ${CMAKE_CURRENT_BINARY_DIR} ${mode})
     set_tests_properties(pouch_space_state_records_${mode} PROPERTIES TIMEOUT 120

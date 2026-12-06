@@ -40,14 +40,9 @@ function(lockdc_resolve_bootlin_runtime sysroot external_root primary_lib_dir
     foreach(runtime_dir
         "${external_root}/cpkt/install/lib"
         "${external_root}/cpktdb/install/lib"
-        "${external_root}/curl/install/lib"
-        "${external_root}/openssl/install/lib"
-        "${external_root}/nghttp2/install/lib"
         "${external_root}/pslog/install/lib"
         "${external_root}/lonejson/install/lib"
-        "${external_root}/liblql/install/lib"
-        "${external_root}/libssh2/install/lib"
-        "${external_root}/zlib/install/lib")
+        "${external_root}/liblql/install/lib")
         list(APPEND runtime_dirs "${runtime_dir}")
     endforeach()
     list(REMOVE_DUPLICATES runtime_dirs)

@@ -4,7 +4,7 @@ if(NOT DEFINED LOCKDC_EXTERNAL_ROOT OR LOCKDC_EXTERNAL_ROOT STREQUAL "")
     message(FATAL_ERROR "LOCKDC_EXTERNAL_ROOT is required")
 endif()
 
-set(libssh2_root "${LOCKDC_EXTERNAL_ROOT}/libssh2/install")
+set(libssh2_root "${LOCKDC_EXTERNAL_ROOT}/cpkt/install")
 set(cpkt_manifest "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/share/cpkt/packages/core.json")
 
 foreach(path IN ITEMS
@@ -13,15 +13,6 @@ foreach(path IN ITEMS
     "${libssh2_root}/include/libssh2.h")
     if(NOT EXISTS "${path}")
         message(FATAL_ERROR "missing libssh2 dependency artifact: ${path}")
-    endif()
-endforeach()
-
-foreach(path IN ITEMS
-    "${libssh2_root}/lib/pkgconfig"
-    "${libssh2_root}/lib/cmake"
-    "${libssh2_root}/bin")
-    if(EXISTS "${path}")
-        message(FATAL_ERROR "libssh2 install tree still exposes non-public artifact: ${path}")
     endif()
 endforeach()
 

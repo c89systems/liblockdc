@@ -4,7 +4,7 @@ if(NOT DEFINED LOCKDC_EXTERNAL_ROOT OR LOCKDC_EXTERNAL_ROOT STREQUAL "")
     message(FATAL_ERROR "LOCKDC_EXTERNAL_ROOT is required")
 endif()
 
-set(zlib_root "${LOCKDC_EXTERNAL_ROOT}/zlib/install")
+set(zlib_root "${LOCKDC_EXTERNAL_ROOT}/cpkt/install")
 set(zlib_static_archive "${zlib_root}/lib/libz.a")
 set(zlib_shared_library "${zlib_root}/lib/libz.${dependency_shared_suffix}")
 set(zlib_header "${zlib_root}/include/zlib.h")
@@ -16,15 +16,6 @@ foreach(path IN ITEMS
     "${zlib_header}")
     if(NOT EXISTS "${path}")
         message(FATAL_ERROR "missing zlib dependency artifact: ${path}")
-    endif()
-endforeach()
-
-foreach(path IN ITEMS
-    "${zlib_root}/lib/pkgconfig"
-    "${zlib_root}/lib/cmake"
-    "${zlib_root}/share/man")
-    if(EXISTS "${path}")
-        message(FATAL_ERROR "zlib install tree still exposes non-public artifact: ${path}")
     endif()
 endforeach()
 

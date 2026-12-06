@@ -13371,6 +13371,99 @@ cleanup:
   return rc;
 }
 
+static int lc_pouch_client_lookup_state_namespace(lc_pouch *pouch,
+                                                  const char *ns, int *found,
+                                                  lc_error *error) {
+  lc_pouch_storage *storage = &pouch->storage;
+  int rc = LC_OK;
+  *found = 0;
+  if (storage->ops) {
+    void *selected = NULL;
+    lc_error lookup = {0};
+    rc = storage->ops->namespace_open(storage->context, ns, 0, &selected,
+                                      &lookup);
+    if (rc == LC_OK) {
+      *found = 1;
+      storage->ops->namespace_close(storage->context, selected);
+    } else if (rc == LC_ERR_INVALID && lookup.server_code &&
+               strcmp(lookup.server_code, "pouch_namespace_not_found") == 0) {
+      rc = LC_OK;
+    } else {
+      lc_error_set(error, lookup.code, lookup.http_status, lookup.message,
+                   lookup.detail, lookup.server_code, lookup.correlation_id);
+    }
+    lc_error_cleanup(&lookup);
+  } else {
+    struct stat status;
+    char *path =
+        lc_pouch_namespace_path(&pouch->allocator, pouch->root_path, ns);
+    if (!path)
+      return lc_error_set(error, LC_ERR_NOMEM, 0L,
+                          "failed to allocate pouch namespace path", NULL, NULL,
+                          "pouch");
+    if (stat(path, &status) == 0)
+      *found = 1;
+    else if (errno != ENOENT)
+      rc = lc_error_set(error, LC_ERR_TRANSPORT, 0L,
+                        "failed to inspect pouch namespace", strerror(errno),
+                        NULL, "pouch");
+    lc_free_with_allocator(&pouch->allocator, path);
+  }
+  return rc;
+}
+
+int lc_client_pouch_read_state_commit(lc_client *client, const char *ns,
+                                      const char *key,
+                                      lc_pouch_state_commit *out,
+                                      lc_error *error) {
+  lc_client_handle *handle;
+  lc_client_handle *generation = NULL;
+  lc_pouch_state_read_result state = {0};
+  int found = 0, rc;
+
+  if (!client || !out)
+    return lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "Pouch commit metadata requires a client and output",
+                        NULL, NULL, "pouch");
+  memset(out, 0, sizeof(*out));
+  if (client->impl != client || client->close != lc_client_close_method)
+    return lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                        "commit metadata requires a local Pouch client", NULL,
+                        NULL, "pouch");
+  handle = (lc_client_handle *)client;
+  lc_client_handle_retain(handle);
+  rc = lc_pouch_client_validate_public_key(key, error);
+  if (rc == LC_OK)
+    rc = lc_client_pin_current(handle, &generation, error);
+  if (rc == LC_OK && !generation->pouch)
+    rc = lc_error_set(error, LC_ERR_UNSUPPORTED, 0L,
+                      "commit metadata requires a local Pouch client", NULL,
+                      NULL, "pouch");
+  if (rc == LC_OK)
+    rc = lc_pouch_client_public_namespace(generation, ns, &ns, error);
+  /* The state projection can create a namespace for mutations. Selected
+   * namespace bindings live for the pinned root, so a miss can stop here. */
+  if (rc == LC_OK)
+    rc = lc_pouch_client_lookup_state_namespace(generation->pouch, ns, &found,
+                                                error);
+  if (rc == LC_OK && found) {
+    rc =
+        lc_pouch_state_read_metadata(generation->pouch, ns, key, &state, error);
+    if (rc == LC_OK && state.has_body) {
+      rc = lc_pouch_generation_to_version(state.version, &out->version, error);
+      if (rc == LC_OK) {
+        out->found = 1;
+        out->has_committed_at_unix = state.committed_at_unix > 0;
+        out->committed_at_unix = state.committed_at_unix;
+      }
+    }
+    lc_pouch_state_read_result_cleanup(&generation->allocator, &state);
+  }
+  lc_client_handle_release(generation);
+  lc_client_handle_release(handle);
+  return rc;
+}
+
 int lc_pouch_client_describe_method(lc_client *self, const lc_describe_req *req,
                                     lc_describe_res *out, lc_error *error) {
   lc_client_handle *client;

@@ -10,9 +10,22 @@
   Backup and upgrade report `pouch_history_unavailable` if they cannot verify
   the required revisions. A restore merge can proceed when the affected
   consumers will rescan. See [Pouch backup and restore](docs/pouch-backup.md).
-- Upgrade lonejson to 0.53.0 (ABI 29) across all seven SDK targets. The Lua rock
-  accepts lonejson 0.51.0-1 or newer. SSE handlers and JSON decoders now receive
-  `data:` as bytes arrive.
+- Fix streamed document replacement in shared encrypted Pouch stores after
+  an interrupted upload. Peers continue to read the committed revision until
+  a successful replacement is released. See [streaming lease updates](docs/c-api.md#streaming-lease-updates).
+- Add a local Pouch C accessor for the committed state version and its commit
+  time, including for state with retention disabled. Resume reclamation of
+  deleted state after restart in quiet namespaces, including those with one
+  active segment. See [state retention](docs/state-retention.md).
+- Keep terminal reclamation moving across sources when some sources are
+  deferred. Retry shared Pouch outbox commits when namespace authority is
+  temporarily busy.
+- Upgrade lonejson to 0.53.1 (ABI 29) across all seven SDK targets, including the
+  32-bit object-stream alignment fix. The Lua rock accepts lonejson 0.51.0-1 or
+  newer. SSE handlers and JSON decoders now receive `data:` as bytes arrive.
+- Upgrade liblql to 0.5.0 (ABI 0) across all seven SDK targets for faster
+  streaming JSON scans. Installed SDK consumers can use liblql 0.4.1 or later
+  compatible releases.
 - CMake and pkg-config consumers use minimum dependency versions, including
   liblockdc 0.32.0 for the PostgreSQL provider and lonejson 0.50.0 for the
   native JSON dependency. Core ABI **10** and provider ABI **0** continue.

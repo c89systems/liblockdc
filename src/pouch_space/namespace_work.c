@@ -85,10 +85,10 @@ static int prepare_work_locked(ps_namespace *ns,
                    "invalid maintenance hint admission class");
   if (ordinary && ns->ordinary_work_ready)
     return LC_OK;
-  /* Shared collection name publication and hint removal take the namespace's
-   * collection catalog authority. A peer may have cleared our cached hint. */
+  /* The caller holds the authority used by removal. Shared peers may have
+   * cleared a mutable hint since this owner last cached it. */
   if (!(ns->work_loaded & bit) ||
-      (kind == LC_POUCH_STORAGE_WORK_COLLECTION &&
+      (!ordinary &&
        ps_coordination_shared(ps_space_coordination(ns->root->space)))) {
     rc = ps_namespace_work_get(ns, kind, &present, e);
     if (rc == LC_OK) {

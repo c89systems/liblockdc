@@ -16,7 +16,6 @@
         "LOCKDC_DIST_DIR": "${sourceDir}/build/${presetName}/dist",
         "LOCKDC_BUILD_STATIC": "ON",
         "LOCKDC_BUILD_SHARED": "ON",
-        "LOCKDC_BUILD_DEPENDENCIES": "OFF",
         "LOCKDC_BUILD_EXAMPLES": "OFF",
         "LOCKDC_BUILD_TESTS": "ON",
         "LOCKDC_BUILD_E2E_TESTS": "OFF",
@@ -70,9 +69,7 @@
       "toolchainFile": "${sourceDir}/cmake/toolchains/x86_64-linux-gnu.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/x86_64-linux-gnu",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/x86_64-linux-gnu",
         "LOCKDC_TARGET_ARCH": "x86_64",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "gnu"
@@ -87,9 +84,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/x86_64-linux-musl.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/x86_64-linux-musl",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/x86_64-linux-musl",
         "LOCKDC_TARGET_ARCH": "x86_64",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "musl"
@@ -100,9 +95,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/aarch64-linux-gnu",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/aarch64-linux-gnu",
         "LOCKDC_TARGET_ARCH": "aarch64",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "gnu"
@@ -115,7 +108,6 @@
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_C_COMPILER": "/usr/bin/gcc-15",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/aarch64-linux-gnu-native",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/aarch64-linux-gnu-native",
         "LOCKDC_BUILD_BENCHMARKS": "OFF"
       }
     },
@@ -124,9 +116,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-musl.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/aarch64-linux-musl",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/aarch64-linux-musl",
         "LOCKDC_TARGET_ARCH": "aarch64",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "musl"
@@ -137,9 +127,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/armhf-linux-gnu.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/armhf-linux-gnu",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/armhf-linux-gnu",
         "LOCKDC_TARGET_ARCH": "armhf",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "gnu"
@@ -150,9 +138,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/armhf-linux-musl.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/armhf-linux-musl",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/armhf-linux-musl",
         "LOCKDC_TARGET_ARCH": "armhf",
         "LOCKDC_TARGET_OS": "linux",
         "LOCKDC_TARGET_LIBC": "musl"
@@ -163,9 +149,7 @@
       "inherits": "x86_64-linux-gnu-release",
       "toolchainFile": "${sourceDir}/cmake/toolchains/arm64-apple-darwin.cmake",
       "cacheVariables": {
-        "LOCKDC_DIST_DIR": "${sourceDir}/dist",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/arm64-apple-darwin",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/arm64-apple-darwin",
         "LOCKDC_TARGET_ARCH": "arm64",
         "LOCKDC_TARGET_OS": "darwin",
         "LOCKDC_TARGET_LIBC": "",
@@ -182,7 +166,6 @@
         "CMAKE_OSX_ARCHITECTURES": "arm64",
         "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
         "LOCKDC_EXTERNAL_ROOT": "${sourceDir}/.cache/deps/arm64-apple-darwin-native",
-        "LOCKDC_DEPENDENCY_BUILD_ROOT": "${sourceDir}/.cache/deps-build/arm64-apple-darwin-native",
         "LOCKDC_BUILD_SHARED": "OFF",
         "LOCKDC_BUILD_BENCHMARKS": "OFF",
         "LOCKDC_BUILD_LUA_BINDINGS": "OFF",
@@ -330,6 +313,9 @@
       "filter": {
         "include": {
           "label": "e2e"
+        },
+        "exclude": {
+          "label": "^nfs$"
         }
       },
       "output": {

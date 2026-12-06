@@ -68,9 +68,9 @@ mount.
 
 ## Upgrade a v0.32.0 encrypted container
 
-Starting in v0.33.0, an ordinary `pouch://` open with the original key replaces
-a v0.32.0 encrypted container with one that also protects its metadata. Close
-existing clients and stop services that use the root before opening it with
+An ordinary `pouch://` open with the original key upgrades a v0.32.0
+encrypted container to protect its metadata. Close existing clients and
+stop services that use the root before opening it with
 the new SDK. The upgrade requires exclusive access, enough free space for a
 second store alongside the original, and a filesystem that supports atomic
 file replacement. Use the same endpoint and key after the upgrade.

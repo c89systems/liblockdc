@@ -4,11 +4,7 @@ function(lc_add_integration_test target_name)
   target_include_directories(${target_name} PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${LOCKDC_EXTERNAL_ROOT}/curl/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/openssl/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/nghttp2/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/libssh2/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/zlib/install/include
+    ${LOCKDC_EXTERNAL_ROOT}/cpkt/install/include
   )
   lc_configure_c_test_target(${target_name})
   if(LOCKDC_ENABLE_COVERAGE)
@@ -31,6 +27,25 @@ function(lc_add_integration_test target_name)
 endfunction()
 
 if(TARGET lc_static AND lc_pouch_container_dir)
+  add_executable(lc_pouch_replacement_sdk pouch_replacement_sdk.c
+    ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tracking.c)
+  target_link_libraries(lc_pouch_replacement_sdk PRIVATE lc_static)
+  lc_configure_c_test_target(lc_pouch_replacement_sdk)
+  set_property(GLOBAL APPEND PROPERTY LOCKDC_CROSS_RUNTIME_TEST_TARGETS
+    lc_pouch_replacement_sdk)
+  foreach(mode nosync durable)
+    add_test(NAME pouch_replacement_sdk_${mode}
+      COMMAND "${CMAKE_COMMAND}"
+        -DTEST_BINARY=$<TARGET_FILE:lc_pouch_replacement_sdk>
+        "-DTEST_RUNNER=$<TARGET_PROPERTY:lc_pouch_replacement_sdk,CROSSCOMPILING_EMULATOR>"
+        -DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/sdk-replacement-${mode}
+        -DTEST_MODE=${mode}
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/run_pouch_replacement_sdk.cmake")
+    set_tests_properties(pouch_replacement_sdk_${mode} PROPERTIES
+      LABELS "integration;offline;pouch;cross-runtime" TIMEOUT 30
+      ENVIRONMENT "${LOCKDC_C_TEST_ENVIRONMENT};LOCKDC_TEST_ALLOCATOR_TRACKING=1")
+  endforeach()
+
   add_executable(lc_pouch_multifile_fixture test_pouch_multifile_admission.c)
   target_compile_definitions(lc_pouch_multifile_fixture PRIVATE
     LC_POUCH_MULTIFILE_FIXTURE=1)
@@ -174,15 +189,6 @@ if(TARGET lc_static AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LOCKDC_TARGET_ID STREQUAL "x86_64-linux-gnu")
-  add_executable(lc_tracking_gate_probe test_tracking_gate.c
-    ${CMAKE_SOURCE_DIR}/tests/support/lc_test_tracking.c)
-  target_link_libraries(lc_tracking_gate_probe PRIVATE ${lc_test_link_target})
-  lc_configure_c_test_target(lc_tracking_gate_probe)
-  add_test(NAME e2e_tracking_gate_test COMMAND ${CMAKE_COMMAND}
-    -DBINARY_DIR=${CMAKE_BINARY_DIR} -DPROBE=$<TARGET_FILE:lc_tracking_gate_probe>
-    -P ${CMAKE_SOURCE_DIR}/tests/tracking_gate_test.cmake)
-  set_tests_properties(e2e_tracking_gate_test PROPERTIES
-    LABELS "integration;offline;allocator;e2e;examples" TIMEOUT 30)
   add_library(lc_log_unload_module MODULE test_log_unload_module.c
     ${CMAKE_SOURCE_DIR}/src/lc_log.c)
   target_include_directories(lc_log_unload_module PRIVATE

@@ -29,6 +29,11 @@ LOCKDC_LUA_ENV_PACKAGE_METADATA ?= $(X86_64_GNU_RELEASE_BUILD_DIR)/package-metad
 LOCKDC_LUA_ENV_PACKAGE_PREFIX ?= $(X86_64_GNU_RELEASE_BUILD_DIR)/package
 
 DIST_DIR := $(ROOT)/dist
+NATIVE_PACKAGE_DIR := $(ROOT)/build/package-native
+SOURCE_PACKAGE_DIR := $(ROOT)/build/package-source
+LUA_PACKAGE_DIR := $(ROOT)/build/package-lua
+MATRIX_PACKAGE_DIR := $(ROOT)/build/package-matrix
+override release_output := $(MATRIX_PACKAGE_DIR)
 BENCH_ITERS ?= 0
 COLLECTION_COMPARE_ROWS ?= 8192
 COLLECTION_COMPARE_JSON_BYTES ?= 4096
@@ -175,22 +180,18 @@ POUCH_GO_BENCH_CFLAGS := \
 	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/lonejson/install/include \
 	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/liblql/install/include \
 	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/pslog/install/include \
-	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/curl/install/include \
-	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/libssh2/install/include \
-	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/zlib/install/include \
-	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/openssl/install/include \
-	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/nghttp2/install/include
+	-I$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/include
 POUCH_GO_BENCH_LDFLAGS := \
 	$(X86_64_GNU_RELEASE_BUILD_DIR)/liblockdc.a \
 	$(ROOT)/.cache/deps/x86_64-linux-gnu/pslog/install/lib/libpslog.a \
 	$(ROOT)/.cache/deps/x86_64-linux-gnu/lonejson/install/lib/liblonejson.a \
 	$(ROOT)/.cache/deps/x86_64-linux-gnu/liblql/install/lib/liblql.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/curl/install/lib/libcurl.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/libssh2/install/lib/libssh2.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/zlib/install/lib/libz.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/openssl/install/lib/libssl.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/openssl/install/lib/libcrypto.a \
-	$(ROOT)/.cache/deps/x86_64-linux-gnu/nghttp2/install/lib/libnghttp2.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libcurl.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libssh2.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libz.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libssl.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libcrypto.a \
+	$(ROOT)/.cache/deps/x86_64-linux-gnu/cpkt/install/lib/libnghttp2.a \
 	-pthread -ldl -latomic
 LOCKD_GO_CACHE_ENV := GOMODCACHE=$(ROOT)/.cache/go/pkg/mod GOCACHE=$(ROOT)/.cache/go/build GOBIN=$(ROOT)/.cache/go/bin
 LOCKD_GO_MODULE_DIR := $(ROOT)/.cache/go/pkg/mod/pkt.systems/lockd@$(LOCKD_GO_VERSION)
@@ -198,7 +199,7 @@ LOCKD_GO_MODULE_DIR := $(ROOT)/.cache/go/pkg/mod/pkt.systems/lockd@$(LOCKD_GO_VE
 .PHONY: compare-collection-read compare-collection-layouts compare-collection-layouts-smoke \
   compare-collection-pull compare-collection-pull-smoke \
 	help \
-	__deps-debug __deps-release __deps-cross \
+	__deps-debug __deps-native-release __deps-release __deps-cross \
 	__build-debug __build-host __build-x86_64-linux-gnu-release __build-release __build-e2e __build-coverage __build-fuzz \
 	__test-debug __test-pouch-outbox-preflight __test-host __test-cross __test-e2e __test-install-tree __example-smoke-local __test-all __test-coverage \
 	__format __format-check \
@@ -292,17 +293,17 @@ help:
 		'make benchmark-pouch-go-durable-gate Run strict-durability production metrics and require the same Pouch speedup policy.' \
 		'make benchmark-pouch-go-core-soak Run the bounded, long-duration Pouch core-operation churn soak used by prerelease hardening.' \
 		'make pouch-replay-capture-churn Run the C89-shaped 4,687-key encrypted Pouch replay regression (hardening gate).' \
-		'make package            Build a clean native Bootlin release package with source, Lua, and checksums under dist/.' \
+		'make package            Stage the native SDK, source, Lua, and checksums under build/package-native/.' \
 		'make package-source     Build the source-only release archive.' \
 		'make package-source-smoke  Build and verify the source-only release archive.' \
-		'make package-checksums  Refresh the dist/ checksum manifest.' \
-		'make package-verify     Build and verify release packages, source/SDK/Lua artifacts, checksums, and recursive privacy without rerunning tests.' \
+		'make package-checksums  Refresh checksums for existing native rehearsal packages.' \
+		'make package-verify     Verify the existing rehearsal matrix under build/package-matrix/.' \
 		'make verify-release-archives  Assert the complete shipped release archive set and checksums.' \
 		'make verify-release-privacy  Scan checksum-listed release artifacts for local private traces.' \
 		'make lua-rock           Build the Lua release package and source rock artifacts.' \
 		'make lua-test           Run local Lua layout, SDK, facade, and binding smoke tests.' \
 		'make lua-env            Print shell-evaluable exports for the repo-local Lua 5.5 rock tree.' \
-		'make release-lua-artifacts  Build Lua release artifacts under dist/.' \
+		'make release-lua-artifacts  Stage Lua artifacts under build/package-lua/.' \
 		'make clean-dist         Reset dist/ release artifacts.' \
 		'make cross-build        Build all non-host cross release presets.' \
 		'make cross-preset-test  Run the host ASan/UBSan debug cross-preset packaging-isolation check.' \
@@ -327,8 +328,10 @@ __deps-debug:
 deps-release:
 	$(TIMED) deps-release $(MAKE_RECURSE) __deps-release
 
-__deps-release:
+__deps-native-release:
 	bash ./scripts/deps.sh deps-x86_64-linux-gnu --for-build "$(X86_64_GNU_RELEASE_BUILD_DIR)"
+
+__deps-release: __deps-native-release
 	bash ./scripts/deps.sh deps-x86_64-linux-musl --for-build "$(ROOT)/build/x86_64-linux-musl-release"
 
 deps-cross:
@@ -358,11 +361,11 @@ __build-host:
 build-release:
 	$(TIMED) build-release $(MAKE_RECURSE) __build-release
 
-__build-x86_64-linux-gnu-release: __deps-release
+__build-x86_64-linux-gnu-release: __deps-native-release
 	$(CMAKE) --preset $(X86_64_GNU_RELEASE_PRESET)
 	$(CMAKE) --build --preset $(X86_64_GNU_RELEASE_PRESET)
 
-__build-release: __deps-release __deps-cross
+__build-release:
 	bash ./scripts/run_linux_build_matrix.sh
 
 build-e2e:
@@ -397,7 +400,7 @@ test-debug:
 
 __test-debug:
 	$(TIMED) 'test-debug build' $(MAKE_RECURSE) __build-debug
-	$(TIMED) 'test-debug ctest' $(CTEST) --preset $(DEBUG_PRESET) $(debug_ctest_failure_mode) --no-tests=error --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
+	$(TIMED) 'test-debug ctest' $(CTEST) --preset $(DEBUG_PRESET) --stop-on-failure --no-tests=error --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
 
 test-pouch-outbox-preflight:
 	$(TIMED) test-pouch-outbox-preflight $(MAKE_RECURSE) __test-pouch-outbox-preflight
@@ -436,7 +439,7 @@ test-install-tree:
 
 __test-install-tree: __build-x86_64-linux-gnu-release
 	$(CTEST) --preset $(X86_64_GNU_RELEASE_PRESET) --output-on-failure \
-		--progress --stop-on-failure --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL) -R '^install_tree_sdk_test$$'
+		--progress --stop-on-failure --no-tests=error --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL) -R '^install_tree_sdk_test$$'
 
 example-smoke-local:
 	$(TIMED) example-smoke-local $(MAKE_RECURSE) __example-smoke-local
@@ -444,16 +447,12 @@ example-smoke-local:
 __example-smoke-local:
 	bash ./scripts/test-e2e.sh examples
 
-debug_ctest_failure_mode = --stop-on-failure
-
 test-all:
 	$(TIMED) test-all $(MAKE_RECURSE) __test-all
 
 # `test-all` proves complete native behavior, including the local-service E2E
 # surface.  Release-only toolchains and diagnostics stay out of the edit loop:
 # `make release` invokes the GNU/musl, QEMU, Valgrind, and fuzz gates once.
-# Keep the complete Debug result for a full verification run.
-__test-all: debug_ctest_failure_mode =
 __test-all: __test-debug
 	$(TIMED) 'test-all e2e fixtures' env $(LOCKD_GO_CACHE_ENV) bash ./scripts/build-e2e-fixtures.sh
 	$(TIMED) 'test-all e2e' bash ./scripts/test-e2e.sh --native "$(DEBUG_BUILD_DIR)"
@@ -989,7 +988,8 @@ __benchmark-pouch-go-parity-gate:
 	    POUCH_GO_PRODUCTION_PAYLOAD_BYTES='$(POUCH_GO_BOUNDED_PRODUCTION_PAYLOAD_BYTES)' \
 	    POUCH_GO_PRODUCTION_SEGMENT_TARGET_BYTES='$(POUCH_GO_BOUNDED_PRODUCTION_SEGMENT_TARGET_BYTES)' \
 	    2>&1 | tee $(ROOT)/build/pouch-go-production.bench.txt
-	python3 scripts/pouch_benchmark_parity.py --min-speedup $(POUCH_GO_PARITY_MIN_SPEEDUP) $(ROOT)/build/pouch-go-production.bench.txt
+	cd benchmark && $(LOCKD_GO_CACHE_ENV) $(GO) run ./cmd/pouch-parity \
+	  -min-speedup '$(POUCH_GO_PARITY_MIN_SPEEDUP)' "$(ROOT)/build/pouch-go-production.bench.txt"
 
 benchmark-pouch-go-durable-gate: __benchmark-pouch-go-prepare
 	$(TIMED) benchmark-pouch-go-durable-gate timeout --kill-after=5s \
@@ -1003,7 +1003,8 @@ __benchmark-pouch-go-durable-gate:
 	    POUCH_GO_DURABLE_COUNT='$(POUCH_GO_PARITY_COUNT)' \
 	    POUCH_GO_DURABLE_TIMEOUT='$(POUCH_GO_DURABLE_GATE_TIMEOUT)' \
 	  2>&1 | tee $(ROOT)/build/pouch-go-durable.bench.txt
-	python3 scripts/pouch_benchmark_parity.py --mode durable --min-speedup $(POUCH_GO_PARITY_MIN_SPEEDUP) $(ROOT)/build/pouch-go-durable.bench.txt
+	cd benchmark && $(LOCKD_GO_CACHE_ENV) $(GO) run ./cmd/pouch-parity \
+	  -mode durable -min-speedup '$(POUCH_GO_PARITY_MIN_SPEEDUP)' "$(ROOT)/build/pouch-go-durable.bench.txt"
 
 benchmark-pouch-go-core-soak: __benchmark-pouch-go-prepare
 	$(TIMED) benchmark-pouch-go-core-soak timeout --kill-after=5s \
@@ -1024,13 +1025,9 @@ pouch-replay-capture-churn: __build-x86_64-linux-gnu-release
 	  '$(POUCH_REPLAY_CAPTURE_TIMEOUT)' $(MAKE_RECURSE) __pouch-replay-capture-churn
 
 __pouch-replay-capture-churn:
-	cd $(X86_64_GNU_RELEASE_BUILD_DIR) && \
-	  python3 $(ROOT)/tests/e2e/pouch_replay.py \
-	    $(X86_64_GNU_RELEASE_BUILD_DIR)/bench/lockdc_pouch_replay_probe \
-	    --keys 4687 --updates 1 --encrypted --shared --unclean --live-staged \
-	    --segment-bytes 67108864 --expected-segments 1 \
-	    --max-startup-read-amplification 8 \
-	    --max-probe-read-amplification 16
+	$(CMAKE) -DPROBE="$(X86_64_GNU_RELEASE_BUILD_DIR)/bench/lockdc_pouch_replay_probe" \
+	  -DTEST_DIRECTORY="$(X86_64_GNU_RELEASE_BUILD_DIR)/pouch-replay-capture" \
+	  -DREPLAY_PROFILE=capture -P "$(ROOT)/tests/e2e/pouch_replay.cmake"
 
 __pouch-core-hardening: __benchmark-pouch-go-prepare
 	$(TIMED) 'pouch-core-hardening replay-capture' timeout --kill-after=5s \
@@ -1054,45 +1051,38 @@ __pouch-core-hardening: __benchmark-pouch-go-prepare
 package:
 	$(TIMED) package $(MAKE_RECURSE) __package
 
-__package: __deps-release
+__package: __deps-native-release
 	$(CMAKE) --preset $(X86_64_GNU_RELEASE_PRESET)
 	$(CMAKE) --build --preset $(X86_64_GNU_RELEASE_PRESET) --target lockdc_release_artifacts
-	@if grep -q '^LOCKDC_BUILD_LUA_BINDINGS:BOOL=ON$$' '$(X86_64_GNU_RELEASE_BUILD_DIR)/CMakeCache.txt'; then \
-		$(CMAKE) --build --preset $(X86_64_GNU_RELEASE_PRESET) --target lockdc_lua_runner; \
-	fi
-	$(MAKE_RECURSE) __clean-dist
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_archive.cmake
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_source.cmake
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_lua_rock.cmake
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_checksums.cmake
+	$(CMAKE) -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(NATIVE_PACKAGE_DIR)" -P cmake/package_clean_dist.cmake
+	$(CMAKE) -DLOCKDC_BINARY_DIR="$(X86_64_GNU_RELEASE_BUILD_DIR)" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(NATIVE_PACKAGE_DIR)" -P cmake/package_archive.cmake
+	$(CMAKE) -DLOCKDC_BINARY_DIR="$(X86_64_GNU_RELEASE_BUILD_DIR)" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(NATIVE_PACKAGE_DIR)" -P cmake/package_source.cmake
+	$(CMAKE) -DLOCKDC_BINARY_DIR="$(X86_64_GNU_RELEASE_BUILD_DIR)" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(NATIVE_PACKAGE_DIR)" -P cmake/package_lua_rock.cmake
+	$(MAKE_RECURSE) __package-checksums
 
 package-source:
 	$(TIMED) package-source $(MAKE_RECURSE) __package-source
 
-__package-source: __build-x86_64-linux-gnu-release
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_source.cmake
+__package-source:
+	version=$$(bash ./scripts/release_version.sh) && $(CMAKE) -DLOCKDC_VERSION="$$version" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(SOURCE_PACKAGE_DIR)" -P cmake/package_source.cmake
 
 package-source-smoke:
 	$(TIMED) package-source-smoke $(MAKE_RECURSE) __package-source-smoke
 
-__package-source-smoke: __package-source
-	bash ./scripts/test_release_from_source.sh $(ROOT) $$(ls -t $(DIST_DIR)/liblockdc-*.tar.gz | grep -v -- 'liblockdc-lua-' | grep -v -- '-linux-' | grep -v -- '-apple-darwin' | head -n1)
+__package-source-smoke: __deps-native-release __package-source
+	version=$$(bash ./scripts/release_version.sh) && bash ./scripts/test_release_from_source.sh "$(ROOT)" "$(SOURCE_PACKAGE_DIR)/liblockdc-$$version.tar.gz"
 
 package-checksums:
 	$(TIMED) package-checksums $(MAKE_RECURSE) __package-checksums
 
-__package-checksums: __package
+__package-checksums:
+	$(CMAKE) -DLOCKDC_BINARY_DIR="$(X86_64_GNU_RELEASE_BUILD_DIR)" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(NATIVE_PACKAGE_DIR)" -P cmake/package_checksums.cmake
 
 package-verify:
 	$(TIMED) package-verify $(MAKE_RECURSE) __package-verify
 
 __package-verify:
-	$(MAKE_RECURSE) __build-release
-	@if grep -q '^LOCKDC_BUILD_LUA_BINDINGS:BOOL=ON$$' '$(X86_64_GNU_RELEASE_BUILD_DIR)/CMakeCache.txt'; then \
-		$(CMAKE) --build --preset $(X86_64_GNU_RELEASE_PRESET) --target lockdc_lua_runner; \
-	fi
-	bash ./scripts/run_linux_package_matrix.sh
-	$(MAKE_RECURSE) __verify-release-privacy
+	bash ./scripts/run_linux_package_matrix.sh verify "$(MATRIX_PACKAGE_DIR)"
 
 verify-release-privacy:
 	$(TIMED) verify-release-privacy $(MAKE_RECURSE) __verify-release-privacy
@@ -1103,8 +1093,9 @@ __verify-release-privacy:
 lua-rock:
 	$(TIMED) lua-rock $(MAKE_RECURSE) __lua-rock
 
-__lua-rock: __build-x86_64-linux-gnu-release
-	$(CMAKE) -DLOCKDC_BINARY_DIR=$(X86_64_GNU_RELEASE_BUILD_DIR) -DLOCKDC_ROOT=$(ROOT) -DLOCKDC_DIST_DIR=$(DIST_DIR) -P $(ROOT)/cmake/package_lua_rock.cmake
+__lua-rock: __deps-native-release
+	$(CMAKE) --preset $(X86_64_GNU_RELEASE_PRESET)
+	$(CMAKE) -DLOCKDC_BINARY_DIR="$(X86_64_GNU_RELEASE_BUILD_DIR)" -DLOCKDC_ROOT="$(ROOT)" -DLOCKDC_DIST_DIR="$(LUA_PACKAGE_DIR)" -P cmake/package_lua_rock.cmake
 
 lua-test:
 	$(TIMED) lua-test $(MAKE_RECURSE) __lua-test
@@ -1168,10 +1159,8 @@ release:
 prerelease:
 	$(TIMED) prerelease $(MAKE_RECURSE) __prerelease
 
-prerelease_format := __format
-
 __prerelease-ordinary:
-	$(TIMED) 'prerelease format' $(MAKE_RECURSE) $(prerelease_format)
+	$(TIMED) 'prerelease format' $(MAKE_RECURSE) __format-check
 	$(TIMED) 'prerelease compiler preflight' $(MAKE_RECURSE) __build-fuzz
 	$(TIMED) 'prerelease test-all' $(MAKE_RECURSE) __test-all
 	$(TIMED) 'prerelease valgrind' $(MAKE_RECURSE) __valgrind
@@ -1215,14 +1204,14 @@ print-release-version:
 __release:
 	bash ./scripts/release.sh
 
-__release-pipeline: override prerelease_format := __format-check
+__release-pipeline: override release_output := $(DIST_DIR)
 __release-pipeline: __prerelease __release-matrix
 
 release-matrix:
 	$(TIMED) release-matrix $(MAKE_RECURSE) __release-matrix
 
 __release-matrix:
-	bash ./scripts/run_linux_release_matrix.sh
+	bash ./scripts/run_linux_release_matrix.sh "$(release_output)"
 
 clean:
 	$(TIMED) clean $(MAKE_RECURSE) __clean

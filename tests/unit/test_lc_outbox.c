@@ -337,6 +337,7 @@ typedef struct outbox_fail_once {
 typedef struct outbox_fail_on_call {
   unsigned int calls;
   unsigned int failure_call;
+  const char *busy_code;
 } outbox_fail_on_call;
 
 typedef struct outbox_renewal_lease {
@@ -395,6 +396,10 @@ static int outbox_fail_on_configured_call(void *context, lc_error *error) {
   assert_non_null(failure);
   ++failure->calls;
   if (failure->calls == failure->failure_call) {
+    if (failure->busy_code != NULL)
+      return lc_error_set(error, LC_ERR_PENDING, 0L,
+                          "forced namespace contention", NULL,
+                          failure->busy_code, "pouch");
     return lc_error_set(error, LC_ERR_TRANSPORT, 0L,
                         "forced outbox replay failure", NULL, NULL, "pouch");
   }
@@ -5742,8 +5747,7 @@ test_pouch_indeterminate_first_vote_freezes_transaction(void **state) {
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
 }
 
-static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
-    void **state) {
+static void check_pouch_outbox_commit_replay(int busy_during_release) {
   char root[256], template_path[256], endpoint[320];
   const char *endpoints[1];
   lc_client_config client_config;
@@ -5759,8 +5763,8 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   lc_source *payload;
   lc_error error;
   outbox_fail_on_call replay_failure;
+  int rc;
 
-  (void)state;
   assert_true(snprintf(template_path, sizeof(template_path),
                        OUTBOX_TMP_PREFIX "indeterminate-replay-XXXXXX") > 0);
   assert_true(lc_test_tmp_mkdtemp(template_path, root, sizeof(root),
@@ -5773,7 +5777,9 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   participant = NULL;
   payload = NULL;
   memset(&replay_failure, 0, sizeof(replay_failure));
-  replay_failure.failure_call = 2U;
+  replay_failure.failure_call = busy_during_release ? 1U : 2U;
+  if (busy_during_release)
+    replay_failure.busy_code = "pouch_namespace_state_busy";
   lc_error_init(&error);
   lc_client_config_init(&client_config);
   client_config.endpoints = endpoints;
@@ -5810,16 +5816,22 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   lc_outbox_participant_close(participant);
   participant = NULL;
 
-  /* Both releases have made their XA votes durable before this replay failure.
-   * The caller receives an indeterminate terminal error, but the committed
-   * outbox must still reach the local dispatcher without a restart or scan. */
+  /* The first replay applies the terminal vote inside lease release. The
+   * second confirms the result for the outbox caller. */
   lc_pouch_test_before_txn_replay_context = &replay_failure;
   lc_pouch_test_before_txn_replay_hook = outbox_fail_on_configured_call;
-  assert_int_equal(lc_outbox_transaction_commit(transaction, &error),
-                   LC_ERR_TRANSPORT);
-  assert_int_equal(replay_failure.calls, 2U);
+  rc = lc_outbox_transaction_commit(transaction, &error);
   lc_pouch_test_before_txn_replay_hook = NULL;
   lc_pouch_test_before_txn_replay_context = NULL;
+  if (busy_during_release) {
+    assert_int_equal(rc, LC_OK);
+    assert_int_equal(replay_failure.calls, 3U);
+    assert_non_null(receipt.outbox_key);
+    assert_string_equal(receipt.effect_key, entry.effect_key);
+  } else {
+    assert_int_equal(rc, LC_ERR_TRANSPORT);
+    assert_int_equal(replay_failure.calls, 2U);
+  }
   lc_error_cleanup(&error);
   lc_error_init(&error);
   lc_outbox_transaction_close(transaction);
@@ -5829,6 +5841,8 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   assert_int_equal(lc_outbox_next(outbox, 1000L, &job, &error), LC_OK);
   assert_non_null(job);
   assert_string_equal(job->effect_key, entry.effect_key);
+  if (busy_during_release)
+    assert_string_equal(job->outbox_key, receipt.outbox_key);
   assert_int_equal(lc_outbox_job_complete(job, NULL, &error), LC_OK);
   job = NULL;
 
@@ -5838,6 +5852,17 @@ static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
   lc_client_close(client);
   lc_error_cleanup(&error);
   lc_test_tmp_cleanup_path(root, OUTBOX_TMP_PREFIX);
+}
+
+static void test_pouch_commit_retries_contended_release(void **state) {
+  (void)state;
+  check_pouch_outbox_commit_replay(1);
+}
+
+static void test_pouch_indeterminate_commit_replay_retains_outbox_notification(
+    void **state) {
+  (void)state;
+  check_pouch_outbox_commit_replay(0);
 }
 
 static void
@@ -12379,6 +12404,7 @@ int main(int argc, char **argv) {
           test_pouch_multikey_commit_retry_retains_outbox_notification),
       cmocka_unit_test(test_pouch_partial_command_commit_freezes_transaction),
       cmocka_unit_test(test_pouch_indeterminate_first_vote_freezes_transaction),
+      cmocka_unit_test(test_pouch_commit_retries_contended_release),
       cmocka_unit_test(
           test_pouch_indeterminate_commit_replay_retains_outbox_notification),
       cmocka_unit_test_setup_teardown(

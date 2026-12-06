@@ -163,6 +163,7 @@ func runPouchProductionC(b *testing.B, rows, updatesPerKey, payloadBytes, segmen
 
 func runPouchCompactionC(b *testing.B, rows, updatesPerKey, payloadBytes, segmentTargetBytes, minSegmentCount, minReclaimableBytes int64, scheduled, cryptoEnabled, compressionEnabled bool) {
 	var totalCNS uint64
+	var checkpointAdvances uint64
 	var result C.lockdc_pouch_bench_result
 
 	for i := 0; i < b.N; i++ {
@@ -182,16 +183,20 @@ func runPouchCompactionC(b *testing.B, rows, updatesPerKey, payloadBytes, segmen
 		if rc != 0 {
 			b.Fatalf("pouch compaction benchmark failed: rc=%d rows=%d updates=%d payload=%d segment_target=%d min_segments=%d min_reclaimable=%d scheduled=%t crypto=%t error=%q", int(rc), rows, updatesPerKey, payloadBytes, segmentTargetBytes, minSegmentCount, minReclaimableBytes, scheduled, cryptoEnabled, C.GoString(&result.error[0]))
 		}
+		if result.checkpoint_advanced != 0 && result.checkpoint_advanced != 1 {
+			b.Fatalf("invalid checkpoint advancement indicator: %d", result.checkpoint_advanced)
+		}
 		totalCNS += uint64(result.c_ns)
+		checkpointAdvances += uint64(result.checkpoint_advanced)
 	}
 	if b.N > 0 {
 		b.ReportMetric(float64(totalCNS)/float64(b.N), "c-ns/op")
+		b.ReportMetric(float64(checkpointAdvances)/float64(b.N), "checkpoint-advanced/op")
 	}
 	b.ReportMetric(float64(result.rows), "rows/op")
 	b.ReportMetric(float64(result.writes), "writes/op")
 	b.ReportMetric(float64(result.bytes), "bytes/op")
 	b.ReportMetric(float64(result.segments), "segments/op")
-	b.ReportMetric(float64(result.snapshots), "snapshots/op")
 	b.ReportMetric(float64(result.compactions), "compactions/op")
 	b.ReportMetric(float64(result.candidate_segments), "candidate-segments/op")
 	b.ReportMetric(float64(result.candidate_bytes), "candidate-bytes/op")

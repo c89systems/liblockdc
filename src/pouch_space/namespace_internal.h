@@ -14,8 +14,13 @@ typedef struct ps_ns_label {
 typedef struct ps_history_cut {
   uint64_t segment, offset;
 } ps_history_cut;
+typedef struct ps_source_reclaim {
+  uint64_t cursor, epoch, tail, capacity;
+  int complete;
+} ps_source_reclaim;
 typedef struct ps_ns_resource {
-  uint64_t id, covered, covered_checkpoint, reclaim_cursor;
+  uint64_t id, covered, covered_checkpoint;
+  ps_source_reclaim reclaim;
   unsigned int kind;
   const char *leaf;
   ps_ns_label *label;

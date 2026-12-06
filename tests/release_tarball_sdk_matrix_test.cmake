@@ -22,7 +22,6 @@ else()
     )
 endif()
 
-set(verified_config_digests)
 foreach(lockdc_preset IN LISTS lockdc_release_presets)
     set(lockdc_build_dir "${LOCKDC_ROOT}/build/${lockdc_preset}")
     if(NOT EXISTS "${lockdc_build_dir}/package-metadata.cmake")
@@ -44,7 +43,6 @@ foreach(lockdc_preset IN LISTS lockdc_release_presets)
             -DLOCKDC_DIST_DIR=${lockdc_dist_dir}
             -DLOCKDC_USE_EXISTING_ARCHIVE=ON
             -DLOCKDC_RUN_DOWNSTREAM_BINARIES=${run_downstream}
-            "-DLOCKDC_VERIFIED_CONFIG_DIGESTS=${verified_config_digests}"
             -P "${LOCKDC_ROOT}/tests/release_tarball_sdk_test.cmake"
         RESULT_VARIABLE verify_result
         OUTPUT_VARIABLE verify_stdout
@@ -56,15 +54,4 @@ foreach(lockdc_preset IN LISTS lockdc_release_presets)
             "stdout:\n${verify_stdout}\n"
             "stderr:\n${verify_stderr}")
     endif()
-    # Reuse configure-only permutations for byte-identical package logic.
-    # Every target still builds its own real consumers against its archives.
-    file(GLOB verified_configs
-        "${lockdc_build_dir}/release-tarball-sdk-test/release/*/lib/cmake/lockdc/lockdcConfig.cmake")
-    list(LENGTH verified_configs config_count)
-    if(NOT config_count EQUAL 1)
-        message(FATAL_ERROR "Expected one verified SDK configuration for ${lockdc_preset}")
-    endif()
-    list(GET verified_configs 0 verified_config)
-    file(SHA256 "${verified_config}" verified_digest)
-    list(APPEND verified_config_digests "${verified_digest}")
 endforeach()

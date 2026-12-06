@@ -3,7 +3,11 @@
 #include "pouchbench.h"
 
 #include "lc/lc.h"
+#include "lc_api_internal.h"
 #include "lc_pouch.h"
+#include "lc_pouch_storage.h"
+#include "pouch_space/namespace.h"
+#include "pouch_space/pouch_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -38,9 +42,6 @@ struct lockdc_pouch_bench_fixture {
 
 static char *lockdc_bench_document(long row, long generation,
                                    long payload_bytes, size_t *out_len);
-static long lockdc_bench_count_files_with_prefix_in(const char *path,
-                                                    const char *prefix,
-                                                    const char *suffix);
 
 static void lockdc_bench_fill_production_payload(char *payload,
                                                  size_t payload_len, long row,
@@ -401,26 +402,6 @@ static void lockdc_bench_cleanup_root(const char *path) {
   }
   (void)closedir(dir);
   (void)rmdir(path);
-}
-
-static int lockdc_bench_wait_for_snapshots(const char *root,
-                                           unsigned long timeout_seconds) {
-  time_t deadline;
-
-  if (root == NULL || timeout_seconds == 0UL) {
-    return 0;
-  }
-  deadline = time(NULL) + (time_t)timeout_seconds;
-  for (;;) {
-    if (lockdc_bench_count_files_with_prefix_in(root, "snapshot-", ".log") >
-        0L) {
-      return 1;
-    }
-    if (time(NULL) >= deadline) {
-      return 0;
-    }
-    (void)sleep(1U);
-  }
 }
 
 static int lockdc_bench_open_client(const char *root, const char *crypto_key,
@@ -1097,84 +1078,26 @@ static int lockdc_bench_queue_roundtrip(lc_client *client, long messages,
   return LC_OK;
 }
 
-static long lockdc_bench_count_segments_in(const char *path) {
-  DIR *dir;
-  struct dirent *entry;
-  long count;
-
-  dir = opendir(path);
-  if (dir == NULL) {
-    return 0L;
+static int lockdc_bench_segment_count(lc_client *client, long *count,
+                                      lc_error *error) {
+  lc_client_handle *generation = NULL;
+  ps_namespace *ns = NULL;
+  ps_namespace_status status;
+  int rc =
+      lc_client_pin_current((lc_client_handle *)client, &generation, error);
+  if (rc == LC_OK) {
+    rc = ps_root_namespace_acquire(ps_pouch_state_root(generation->pouch),
+                                   "bench", 0, &ns, error);
   }
-  count = 0L;
-  while ((entry = readdir(dir)) != NULL) {
-    char child[1024];
-    struct stat st;
-    int written;
-
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-      continue;
-    }
-    if (strncmp(entry->d_name, "seg-", 4U) == 0 &&
-        strstr(entry->d_name, ".log") != NULL) {
-      ++count;
-    }
-    written = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
-    if (written <= 0 || (size_t)written >= sizeof(child)) {
-      continue;
-    }
-    if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-      count += lockdc_bench_count_segments_in(child);
-    }
+  if (rc == LC_OK) {
+    rc = ps_namespace_status_get(ns, &status, error);
+    ps_namespace_release(ns);
   }
-  (void)closedir(dir);
-  return count;
-}
-
-static long lockdc_bench_count_files_with_prefix_in(const char *path,
-                                                    const char *prefix,
-                                                    const char *suffix) {
-  DIR *dir;
-  struct dirent *entry;
-  long count;
-  size_t prefix_len;
-  size_t suffix_len;
-
-  if (path == NULL || prefix == NULL || suffix == NULL) {
-    return 0L;
+  lc_client_handle_release(generation);
+  if (rc == LC_OK) {
+    *count = (long)status.bound_segments;
   }
-  dir = opendir(path);
-  if (dir == NULL) {
-    return 0L;
-  }
-  count = 0L;
-  prefix_len = strlen(prefix);
-  suffix_len = strlen(suffix);
-  while ((entry = readdir(dir)) != NULL) {
-    char child[1024];
-    struct stat st;
-    size_t name_len;
-    int written;
-
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-      continue;
-    }
-    name_len = strlen(entry->d_name);
-    if (name_len >= prefix_len + suffix_len &&
-        strncmp(entry->d_name, prefix, prefix_len) == 0 &&
-        strcmp(entry->d_name + name_len - suffix_len, suffix) == 0) {
-      ++count;
-    }
-    written = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
-    if (written <= 0 || (size_t)written >= sizeof(child)) {
-      continue;
-    }
-    if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-      count += lockdc_bench_count_files_with_prefix_in(child, prefix, suffix);
-    }
-  }
-  (void)closedir(dir);
-  return count;
+  return rc;
 }
 
 static int lockdc_bench_pouch_write_document(
@@ -1733,7 +1656,7 @@ join_started_threads:
       }
     }
   }
-  out->segments = lockdc_bench_count_segments_in(root);
+  rc = lockdc_bench_segment_count(clients[0], &out->segments, &error);
 
 done:
   if (rc != LC_OK && out->error[0] == '\0') {
@@ -2305,7 +2228,11 @@ int lockdc_pouch_bench_production_run(long rows, long updates_per_key,
       break;
     }
   }
-  out->segments = lockdc_bench_count_segments_in(root);
+  phase = "inspect segments";
+  rc = lockdc_bench_segment_count(client, &out->segments, &error);
+  if (rc != LC_OK) {
+    goto done;
+  }
   if (out->segments <= 1L) {
     rc = LC_ERR_INVALID;
     snprintf(out->error, sizeof(out->error),
@@ -2338,15 +2265,27 @@ done_without_error_message:
   return rc;
 }
 
+static int lockdc_bench_source_storage(void *context,
+                                       const ps_namespace_source *source,
+                                       lc_error *error) {
+  uint64_t *total = context;
+  (void)error;
+  *total += source->stored_bytes;
+  return LC_OK;
+}
+
 int lockdc_pouch_bench_compaction_run(
     long rows, long updates_per_key, long payload_bytes,
     long segment_target_bytes, long compaction_min_segment_count,
     long compaction_min_reclaimable_bytes, int scheduled, int crypto_enabled,
     int compression_enabled, lockdc_pouch_bench_result *out) {
   char root_template[] = LOCKDC_POUCH_BENCH_TMP_PREFIX "XXXXXX";
-  char root[sizeof(LOCKDC_POUCH_BENCH_TMP_PREFIX "XXXXXX")];
+  char path[sizeof(LOCKDC_POUCH_BENCH_TMP_PREFIX "XXXXXX/bench.pouch")];
   lc_pouch *pouch;
-  lc_pouch_open_options open_options;
+  ps_namespace *ns = NULL;
+  ps_namespace_status before;
+  ps_namespace_status status;
+  ps_pouch_state_options open_options = {0};
   lc_pouch_maintenance_options maintenance_options;
   lc_pouch_maintenance_result maintenance_result;
   lc_error error;
@@ -2354,6 +2293,7 @@ int lockdc_pouch_bench_compaction_run(
   uint64_t start;
   uint64_t end;
   uint64_t phase_start;
+  uint64_t storage_before = 0, storage_after;
   long row;
   long generation;
   int rc;
@@ -2382,13 +2322,12 @@ int lockdc_pouch_bench_compaction_run(
   }
   pouch = NULL;
   crypto_key = NULL;
-  root[0] = '\0';
   lc_error_init(&error);
   if (mkdtemp(root_template) == NULL) {
     out->rc = errno;
     return out->rc;
   }
-  snprintf(root, sizeof(root), "%s", root_template);
+  snprintf(path, sizeof(path), "%s/bench.pouch", root_template);
   start = lockdc_bench_now_ns();
   if (crypto_enabled != 0) {
     rc = lc_pouch_crypto_generate_key_string(&crypto_key, &error);
@@ -2396,26 +2335,31 @@ int lockdc_pouch_bench_compaction_run(
       goto done;
     }
   }
-  memset(&open_options, 0, sizeof(open_options));
-  open_options.segment_target_bytes = (unsigned long)segment_target_bytes;
-  open_options.compaction_min_segment_count =
+  /* Keep the default workloads below foreground reclaim pressure. */
+  open_options.initial_capacity = 128U * PS_MIB;
+  open_options.grow_on_write = 1;
+  open_options.seal_metadata = 1;
+  open_options.logical.segment_target_bytes = (uint64_t)segment_target_bytes;
+  open_options.logical.compaction_min_segment_count =
       (unsigned long)compaction_min_segment_count;
-  open_options.compaction_min_reclaimable_bytes =
-      (unsigned long)compaction_min_reclaimable_bytes;
+  open_options.logical.compaction_min_reclaimable_bytes =
+      (uint64_t)compaction_min_reclaimable_bytes;
   /* Exercise the documented idle-debounced worker without a long test wait. */
-  open_options.compaction_interval_seconds = scheduled != 0 ? 1U : 0U;
-  open_options.background_compaction_enabled = scheduled != 0 ? 1 : 0;
-  open_options.single_writer = 1;
-  open_options.query_engine = "index";
-  open_options.crypto_key = crypto_key;
-  open_options.compression = compression_enabled != 0 ? "zlib" : NULL;
-  rc = lc_pouch_open(root, NULL, &open_options, &pouch, &error);
+  open_options.logical.compaction_interval_seconds = scheduled != 0 ? 1U : 0U;
+  open_options.logical.background_compaction_enabled = scheduled != 0;
+  open_options.logical.background_compaction_enabled_set = 1;
+  open_options.defer_workers = scheduled != 0;
+  open_options.logical.query_engine = "index";
+  open_options.logical.crypto_key = crypto_key;
+  open_options.logical.compression = compression_enabled != 0 ? "zlib" : NULL;
+  rc = ps_pouch_state_open(path, 1, NULL, &open_options, &pouch, &error);
   if (rc != LC_OK) {
     goto done;
   }
 
-  for (row = 0L; row < rows; ++row) {
-    for (generation = 0L; generation < updates_per_key; ++generation) {
+  /* Each update sweep makes whole older segments eligible for retirement. */
+  for (generation = 0L; generation < updates_per_key; ++generation) {
+    for (row = 0L; row < rows; ++row) {
       rc = lockdc_bench_pouch_write_document(
           pouch, row, generation, updates_per_key, payload_bytes, out, &error);
       if (rc != LC_OK) {
@@ -2424,11 +2368,28 @@ int lockdc_pouch_bench_compaction_run(
     }
   }
   out->rows = rows;
-  out->segments = lockdc_bench_count_segments_in(root);
-  out->snapshots =
-      lockdc_bench_count_files_with_prefix_in(root, "snapshot-", ".log");
+  rc = ps_root_namespace_acquire(ps_pouch_state_root(pouch), "bench", 0, &ns,
+                                 &error);
+  if (rc == LC_OK) {
+    rc = ps_namespace_status_get(ns, &before, &error);
+  }
+  if (rc == LC_OK) {
+    rc = ps_namespace_sources_visit(ns, lockdc_bench_source_storage,
+                                    &storage_before, &error);
+  }
+  if (rc != LC_OK) {
+    goto done;
+  }
 
-  if (scheduled == 0) {
+  if (scheduled != 0) {
+    rc = lc_pouch_runtime_start_maintenance(pouch, &error);
+    if (rc == LC_OK) {
+      rc = lc_pouch_runtime_start_indexing(pouch, &error);
+    }
+    if (rc != LC_OK) {
+      goto done;
+    }
+  } else {
     memset(&maintenance_options, 0, sizeof(maintenance_options));
     memset(&maintenance_result, 0, sizeof(maintenance_result));
     maintenance_options.ns = "bench";
@@ -2442,35 +2403,51 @@ int lockdc_pouch_bench_compaction_run(
       lc_pouch_maintenance_result_cleanup(NULL, &maintenance_result);
       goto done;
     }
-    if (maintenance_result.compacted) {
-      ++out->compactions;
-    }
     out->candidate_segments = (long)maintenance_result.candidate_segment_count;
     out->candidate_bytes = (long)maintenance_result.candidate_bytes;
     lc_pouch_maintenance_result_cleanup(NULL, &maintenance_result);
   }
 
-  out->segments = lockdc_bench_count_segments_in(root);
-  out->snapshots =
-      lockdc_bench_count_files_with_prefix_in(root, "snapshot-", ".log");
-  if (scheduled != 0) {
-    if (!lockdc_bench_wait_for_snapshots(root, 10UL)) {
-      rc = LC_ERR_INVALID;
-      snprintf(out->error, sizeof(out->error),
-               "scheduled compaction benchmark did not compact while idle");
-      goto done_without_error_message;
+  phase_start = lockdc_bench_now_ns();
+  for (;;) {
+    storage_after = 0;
+    rc = ps_namespace_sources_visit(ns, lockdc_bench_source_storage,
+                                    &storage_after, &error);
+    if (rc != LC_OK) {
+      goto done;
     }
-    out->snapshots =
-        lockdc_bench_count_files_with_prefix_in(root, "snapshot-", ".log");
-    out->compactions = out->snapshots;
+    if (scheduled == 0 || storage_after < storage_before ||
+        lockdc_bench_now_ns() - phase_start >= UINT64_C(10000000000)) {
+      break;
+    }
+    (void)sleep(1U);
   }
-  if (out->compactions <= 0L || out->snapshots <= 0L) {
+  /* The worker can publish a checkpoint and retire sources between samples. */
+  rc = ps_namespace_status_get(ns, &status, &error);
+  if (rc != LC_OK) {
+    goto done;
+  }
+  out->segments = (long)status.bound_segments;
+  out->checkpoint_advanced = status.checkpoint_epoch > before.checkpoint_epoch;
+  if (storage_after >= storage_before) {
     rc = LC_ERR_INVALID;
     snprintf(out->error, sizeof(out->error),
-             "%s compaction benchmark did not compact",
-             scheduled != 0 ? "scheduled" : "forced");
+             "%s compaction benchmark did not compact (%" PRIu64 " to %" PRIu64
+             " stored bytes, %llu to %llu bound segments)",
+             scheduled != 0 ? "scheduled" : "forced", storage_before,
+             storage_after, (unsigned long long)before.bound_segments,
+             (unsigned long long)status.bound_segments);
     goto done_without_error_message;
   }
+  /* Repacking the seeded sources must first cover pending seed metadata. */
+  if (scheduled != 0 && before.pending_keys && !out->checkpoint_advanced) {
+    rc = lc_error_set(
+        &error, LC_ERR_PROTOCOL, 0,
+        "scheduled compaction did not observe checkpoint advancement", NULL,
+        NULL, NULL);
+    goto done;
+  }
+  out->compactions = 1L;
 
 done:
   if (rc != LC_OK) {
@@ -2478,11 +2455,14 @@ done:
   }
 done_without_error_message:
   end = lockdc_bench_now_ns();
+  if (ns != NULL) {
+    ps_namespace_release(ns);
+  }
   if (pouch != NULL) {
     lc_pouch_close(pouch);
   }
   lc_pouch_crypto_key_string_free(crypto_key);
-  lockdc_bench_cleanup_root(root);
+  lockdc_bench_cleanup_root(root_template);
   lc_error_cleanup(&error);
   out->rc = rc;
   out->c_ns = end >= start ? end - start : 0U;

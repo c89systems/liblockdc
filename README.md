@@ -47,15 +47,16 @@ cmake --build build
 ```
 
 For shared linkage, request the `shared` component and link to
-`lockdc::shared`. The v0.33.0 core shared library uses ABI **10**. Rebuild
-applications and native modules that used ABI 9 with the matching SDK.
+`lockdc::shared`. The core shared library uses ABI **10**, introduced in
+v0.32.0. Rebuild applications and native modules that used ABI 9 with the
+matching SDK.
 See [ABI compatibility](docs/c-api.md#abi-and-storage-compatibility) and the
 [SDK archive guide](docs/releases.md#sdk-archives).
 
 From a source checkout, `make build` prepares the pinned dependencies and
 builds the native Debug SDK and examples. Run `make test` for the Debug suite.
 See [development](docs/development.md) for prerequisites, clangd setup, local
-services, and the release matrix.
+services, and focused tests.
 
 ## C example: write and read leased state
 

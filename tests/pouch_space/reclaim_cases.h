@@ -23,8 +23,8 @@ static void checkpoint_range_saturation(ps_key_checkpoint *c) {
     checkpoint_replay_one(c, &entry, 0, 0);
   }
   CHECK(ps_key_checkpoint_source_bytes(c, PS_CATALOG_BODY, 3) == UINT64_MAX);
-  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 3, 0, PS_CHUNK, &captured,
-                              &error));
+  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 3, 0, PS_CHUNK, NULL,
+                              &captured, &error));
   CHECK(captured.count == 1 && captured.bytes == PS_CHUNK);
   lc_free_with_allocator(NULL, captured.ranges);
   entry.found = entry.payload_span.present = 0;
@@ -105,13 +105,31 @@ static void checkpoint_ranges(int durable) {
         allocation_call = 0;
         allocation_fail = 1;
         int rc = ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, source, 128, 3000,
-                                          &captured, &error);
+                                          NULL, &captured, &error);
         allocation_fail = 0;
         CHECK(rc == LC_ERR_NOMEM && !captured.ranges && !captured.count);
         lc_error_cleanup(&error);
       }
-      OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, source, 128, 3000,
-                                  &captured, &error));
+      if (i == 699 && source == 1) {
+        /* The index is already warm. Charge one extending range per call,
+         * and expose the piece only when its coalesced ranges are complete. */
+        int rc = LC_ERR_PENDING;
+        for (size_t pass = 0; rc == LC_ERR_PENDING && pass < 96; ++pass) {
+          size_t remaining = 1;
+          rc = ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, source, 128, 3000,
+                                        &remaining, &captured, &error);
+          if (!pass)
+            CHECK(rc == LC_ERR_PENDING);
+          if (rc == LC_ERR_PENDING) {
+            CHECK(!remaining && !captured.ranges && !captured.count);
+            lc_error_cleanup(&error);
+          }
+        }
+        CHECK(rc == LC_OK);
+      } else {
+        OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, source, 128, 3000, NULL,
+                                    &captured, &error));
+      }
       uint64_t total = 0, end = 0;
       for (size_t j = 0; j < captured.count; ++j) {
         CHECK(captured.ranges[j].bytes &&
@@ -131,8 +149,8 @@ static void checkpoint_ranges(int durable) {
     }
   }
   /* Same body, new lease metadata: the captured body generation survives. */
-  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 2, 0, PS_CHUNK, &captured,
-                              &error));
+  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 2, 0, PS_CHUNK, NULL,
+                              &captured, &error));
   epoch = captured.epoch;
   lc_free_with_allocator(NULL, captured.ranges);
   entry.index_seq = 701;
@@ -151,8 +169,8 @@ static void checkpoint_ranges(int durable) {
   OK(ps_key_checkpoint_flush(c, &error));
   ps_key_checkpoint_close(c);
   OK(ps_key_checkpoint_open(ns, &c, &error));
-  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 2, 0, PS_CHUNK, &captured,
-                              &error));
+  OK(ps_key_checkpoint_ranges(c, PS_CATALOG_BODY, 2, 0, PS_CHUNK, NULL,
+                              &captured, &error));
   CHECK(captured.count && captured.bytes);
   lc_free_with_allocator(NULL, captured.ranges);
   checkpoint_range_saturation(c);

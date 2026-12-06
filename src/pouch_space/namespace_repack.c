@@ -208,9 +208,10 @@ static int repack_active(struct ps_namespace_data *d, ps_ns_resource *r) {
       return 1;
   return 0;
 }
-int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
-                        size_t limit, ps_piece_select_fn gate, void *context,
-                        ps_namespace_repack_result *out, lc_error *e) {
+int ps_namespace_repack_budgeted(ps_namespace *ns, unsigned int kind,
+                                 uint64_t id, size_t limit, size_t *ranges_left,
+                                 ps_piece_select_fn gate, void *context,
+                                 ps_namespace_repack_result *out, lc_error *e) {
   struct ps_namespace_data *d;
   ps_ns_resource *r = NULL, **job;
   ps_stream_info info;
@@ -222,6 +223,7 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
   repack_selection selection = {0};
   uint64_t cursor = 0, cover = 0, encoded, table, footprint;
   int rc, found = 0, matches = 0, partial, unused, shared, inactive = 0;
+  int complete = 0;
   if (!out || !limit || !id ||
       (kind != PS_CATALOG_SEGMENT && kind != PS_CATALOG_BODY))
     return lc_error_set(e, LC_ERR_INVALID, 0,
@@ -251,22 +253,29 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
       cover = id < coverage.segment ? info.tail : coverage.offset;
     else if (coverage.epoch && kind == PS_CATALOG_BODY && info.sealed)
       cover = info.tail;
-    rc = ps_stream_pin_mappings(r->stream, e);
-    if (rc == LC_OK) {
+    selection.epoch = ps_key_checkpoint_source_epoch(d->checkpoint, kind, id);
+    if (r->reclaim.epoch == selection.epoch) {
+      cursor = r->reclaim.cursor;
+      complete = ranges_left && r->reclaim.complete &&
+                 r->reclaim.tail == info.tail &&
+                 r->reclaim.capacity == info.capacity;
+    }
+    if (!complete)
+      rc = ps_stream_pin_mappings(r->stream, e);
+    if (rc == LC_OK && !complete) {
       /* Hold the source and its mappings across the private copy. A shared
        * refresh can install a new owner while this job is outside authority. */
       ps_ns_resource_retain(r);
       __atomic_store_n(&r->repacking, 1, __ATOMIC_RELEASE);
       r->repack_next = d->repacking;
       d->repacking = r;
-      cursor = r->reclaim_cursor;
-    } else
+    } else if (rc != LC_OK)
       ps_ns_resource_park(d, r);
   }
   pthread_mutex_unlock(&d->mutex);
   if (shared)
     ps_ns_leave(d);
-  if (rc != LC_OK)
+  if (rc != LC_OK || complete)
     return rc;
   ps_namespace_retain(ns);
   selection.data = d;
@@ -311,12 +320,18 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
     if (rc == LC_OK)
       rc = coverage.pending && !unused
                ? busy(e)
-               : ps_key_checkpoint_ranges(
-                     d->checkpoint, kind, id, piece.base,
-                     unused ? piece.bytes : piece.completed_bytes, &live, e);
+               : ps_key_checkpoint_ranges(d->checkpoint, kind, id, piece.base,
+                                          unused ? piece.bytes
+                                                 : piece.completed_bytes,
+                                          ranges_left, &live, e);
     pthread_mutex_unlock(&d->mutex);
     if (rc != LC_OK)
       break;
+    if (live.epoch != selection.epoch) {
+      out->pending = 1;
+      cursor = 0;
+      break;
+    }
     if (unused && live.count) {
       rc = lc_error_set(e, LC_ERR_PROTOCOL, 0,
                         "canonical body extends beyond committed source tail",
@@ -324,7 +339,6 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
       break;
     }
     selection.unused = unused;
-    selection.epoch = live.epoch;
     if (piece.mapped)
       rc = ps_stream_piece_matches(r->stream, piece.base, live.ranges,
                                    live.count, &matches, e);
@@ -422,7 +436,23 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
     rc = LC_OK;
   }
   pthread_mutex_lock(&d->mutex);
-  r->reclaim_cursor = cursor;
+  /* Even an unchanged piece was checked against the sweep's live ranges.
+   * A mutation can make its storage reclaimable before the sweep ends. */
+  if (rc == LC_OK &&
+      (current_source(d, r, NULL) != LC_OK ||
+       ps_key_checkpoint_ranges_select(d->checkpoint, kind, id, selection.epoch,
+                                       unchanged, NULL, NULL) != LC_OK)) {
+    out->pending = 1;
+    cursor = 0;
+  }
+  /* A blocked neighbour must not make terminal maintenance spend its piece
+   * allowance on this source again. Changes to live ranges or stream size
+   * make the source eligible for another scan. */
+  r->reclaim.cursor = cursor;
+  r->reclaim.epoch = selection.epoch;
+  r->reclaim.tail = info.tail;
+  r->reclaim.capacity = info.capacity;
+  r->reclaim.complete = ranges_left && rc == LC_OK && !out->pending;
   for (job = &d->repacking; *job != r; job = &(*job)->repack_next) {
   }
   *job = r->repack_next;
@@ -433,4 +463,10 @@ int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
   ps_ns_resource_release(r);
   ps_namespace_release(ns);
   return rc;
+}
+int ps_namespace_repack(ps_namespace *ns, unsigned int kind, uint64_t id,
+                        size_t limit, ps_piece_select_fn gate, void *context,
+                        ps_namespace_repack_result *out, lc_error *e) {
+  return ps_namespace_repack_budgeted(ns, kind, id, limit, NULL, gate, context,
+                                      out, e);
 }

@@ -147,6 +147,16 @@ replaying a decision must not grant another full retention period. If recovery
 finishes after expiry, it still applies the committed transaction before
 ordinary retention may delete the published state.
 
+For a local Pouch client, `lc_client_pouch_read_state_commit()` reads the
+committed body version and its publication time in Unix seconds in one metadata
+read. Pass `NULL` for the client's default namespace. The time is available
+when native retention is disabled and survives reopen. Staging, rollback, and
+metadata-only changes preserve the time associated with the previous committed
+body. A key without a committed body returns `found == 0`. Reading an absent
+namespace returns the same result and leaves the catalog unchanged. Older
+bodies can return `found == 1` and a version with `has_committed_at_unix == 0`
+when their commit time is unavailable.
+
 Use checked arithmetic before accepting a duration, and again when choosing
 the commit timestamp. Validate every participant's selected positive duration
 before global COMMIT, not just the last state written. All commit paths,
@@ -238,6 +248,14 @@ durable tombstones and reuse normal query-index invalidation and terminal
 reclamation. Physical space reclamation follows normal snapshot installation,
 compaction thresholds, history pins, and obsolete-file deletion grace. Retention
 is neither a secure-erasure guarantee nor a disk-space reclamation deadline.
+
+Single-file Pouch records terminal maintenance work before publishing a
+committed deletion. The worker rediscovers it on reopen, applies the terminal
+reclaim threshold even to a lone active segment, and checkpoints retired
+extents after each namespace finishes its eligible sources. The allocator
+checks reader-held extents independently, so a pin in another namespace
+does not keep a finished namespace queued. A terminal pass finishes pending
+namespace metadata even when the deleted data falls below the reclaim threshold.
 
 Run the retention turn outside the namespace guard already held by
 `lc_pouch_maintenance_run()`. Its cleanup operation must follow the existing

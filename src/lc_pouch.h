@@ -294,6 +294,7 @@ typedef struct lc_pouch_state_read_result {
   unsigned char *metadata;
   size_t metadata_length;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds committed_at_unix;
   /* Zero disables expiry; positive values are Unix deadlines; negative
    * values are transaction-staged durations pending commit. */
   lc_pouch_unix_seconds retention;

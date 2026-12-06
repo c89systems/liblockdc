@@ -5,9 +5,14 @@
 #include "namespace_work.h"
 #include "outbox_markers.h"
 #include "pouch_internal.h"
+#include "root_internal.h"
 #include <string.h>
 
-enum { MAINTENANCE_PIECES = PS_NAMESPACE_REPACK_BYTES / PS_STREAM_PIECE_BYTES };
+enum {
+  MAINTENANCE_PIECES = PS_NAMESPACE_REPACK_BYTES / PS_STREAM_PIECE_BYTES,
+  TERMINAL_RANGE_WORK = 256,
+  TERMINAL_REPACK_RESERVE = TERMINAL_RANGE_WORK / 2
+};
 typedef struct compact {
   lc_pouch *pouch;
   const char *name, *reason;
@@ -17,17 +22,21 @@ typedef struct compact {
   lc_pouch_maintenance_result *maintenance;
   ps_pouch_compaction_result result;
   uint64_t candidates, bytes, obsolete_segments;
-  uint64_t selected_id, selected_bytes;
+  uint64_t selected_id, selected_bytes, terminal_source_id, terminal_plan_id;
   ps_namespace_retirement *retirements[PS_NAMESPACE_RETIRE_LIMIT];
-  size_t retirement_count;
-  unsigned int selected_kind;
-  int background;
+  size_t retirement_count, pieces_left, ranges_left;
+  unsigned int selected_kind, terminal_source_kind, terminal_plan_kind;
+  int background, terminal_present, terminal_plan_pending;
+  int terminal_turn_done;
 } compact;
 static int fail(lc_error *e, int code, const char *message) {
   return lc_error_set(e, code, 0, message, NULL, NULL, "pouch");
 }
-static uint64_t background_minimum(const compact *w) {
+static uint64_t background_minimum(const compact *w, int closed) {
   uint64_t minimum = w->pouch->compaction_min_reclaimable_bytes;
+  if (w->options && w->options->terminal_reclaim &&
+      (!closed || w->pouch->terminal_reclaim_min_bytes < minimum))
+    minimum = w->pouch->terminal_reclaim_min_bytes;
   return minimum > PS_NAMESPACE_REPACK_BYTES ? PS_NAMESPACE_REPACK_BYTES
                                              : minimum;
 }
@@ -46,35 +55,75 @@ static int compact_namespace(compact *w, lc_pouch_state_precondition_fn fn,
                                                          context, e);
   return lc_pouch_state_with_namespace_lock(w->pouch, w->name, fn, context, e);
 }
-static int candidate(void *context, const ps_namespace_source *source,
-                     lc_error *e) {
-  compact *w = context;
+static uint64_t candidate_bytes(const compact *w,
+                                const ps_namespace_source *source,
+                                size_t *ranges_left) {
   uint64_t bytes = source->stored_bytes;
-  int active = w->background || !w->options || w->options->force ||
-               (w->options->terminal_reclaim &&
-                source->stored_bytes >= w->pouch->terminal_reclaim_min_bytes);
+  int terminal = w->options && w->options->terminal_reclaim;
+  uint64_t active_size = w->background ? source->tail : bytes;
+  int active = !w->options || w->options->force ||
+               (terminal ? active_size >= w->pouch->terminal_reclaim_min_bytes
+                         : w->background);
   if ((source->kind != PS_CATALOG_SEGMENT && source->kind != PS_CATALOG_BODY) ||
       !source->stored_bytes ||
       (source->kind == PS_CATALOG_SEGMENT &&
        source->id == w->before.active_segment && !active))
-    return LC_OK;
+    return 0;
   if (w->background) {
-    uint64_t live = ps_namespace_source_bytes(w->ns, source->kind, source->id);
+    uint64_t live = source->live_bytes;
+    uint64_t minimum = background_minimum(w, source->closed);
+    if (live && w->terminal_present) {
+      bytes = source->payload_bytes;
+      /* Shared body references can otherwise hide eligible dead space.
+       * Calculate the union only if the fast estimate could reject work. */
+      if (live >= bytes || bytes - live < minimum) {
+        live = ps_namespace_source_live_bytes(w->ns, source->kind, source->id,
+                                              ranges_left);
+        if (live == LC_U64_MAX)
+          return LC_U64_MAX;
+        if (!live)
+          bytes = source->stored_bytes;
+      }
+    }
     if (live >= bytes)
-      return LC_OK;
+      return 0;
     bytes -= live;
-    /* Discount page rounding and sparse-map overhead for retained bodies.
-     * This estimate only schedules work. Selection uses exact ranges. */
-    if (live) {
+    /* Terminal selection discounts the actual mapping overhead above. The
+     * ordinary estimate keeps its conservative per-run discount. */
+    if (live && !w->terminal_present) {
       if (source->runs > bytes / PS_PAGE)
-        return LC_OK;
+        return 0;
       bytes -= source->runs * PS_PAGE;
     }
-    if (!bytes || bytes < background_minimum(w))
-      return LC_OK;
-    if (!live && source->kind == PS_CATALOG_SEGMENT && source->closed)
+    /* A sparse source has already been repacked. Its mapping may have
+     * removed enough bytes to fall below the initial threshold before the
+     * sweep reached the end. Sparse storage survives owner replacement. */
+    if (bytes < minimum &&
+        !(terminal && source->payload_bytes < source->capacity))
+      return 0;
+  }
+  return bytes;
+}
+static int candidate(void *context, const ps_namespace_source *source,
+                     lc_error *e) {
+  compact *w = context;
+  size_t ranges_before = w->ranges_left;
+  uint64_t bytes = candidate_bytes(w, source, &w->ranges_left);
+  if (ranges_before && !w->ranges_left) {
+    w->terminal_plan_kind = source->kind;
+    w->terminal_plan_id = source->id;
+  }
+  if (bytes == LC_U64_MAX) {
+    w->terminal_plan_pending = 1;
+    return LC_OK;
+  }
+  if (!bytes)
+    return LC_OK;
+  if (w->background) {
+    if (!source->live_bytes && source->kind == PS_CATALOG_SEGMENT &&
+        source->closed)
       ++w->obsolete_segments;
-    if (bytes > w->selected_bytes) {
+    if (!w->terminal_present && bytes > w->selected_bytes) {
       w->selected_bytes = bytes;
       w->selected_kind = source->kind;
       w->selected_id = source->id;
@@ -160,15 +209,35 @@ static int retire_source(void *context, const ps_namespace_source *source,
   compact *w = context;
   ps_namespace_repack_result repack;
   retire_task task = {0};
+  uint64_t reclaimed = w->result.reclaimed_sources;
+  int terminal = w->background && w->terminal_present;
   int rc;
   if (background_stopping(w))
     return stop_pending(e);
   if ((source->kind != PS_CATALOG_SEGMENT && source->kind != PS_CATALOG_BODY) ||
       (source->kind == PS_CATALOG_SEGMENT &&
        source->id > w->after.covered_segment) ||
-      (w->background &&
+      (w->background && !w->terminal_present &&
        (source->kind != w->selected_kind || source->id != w->selected_id)))
     return LC_OK;
+  if (terminal) {
+    uint64_t bytes;
+    size_t cached_only = 0;
+    bytes = candidate_bytes(w, source, &cached_only);
+    if (bytes == LC_U64_MAX) {
+      rc = LC_ERR_PENDING;
+      goto outcome;
+    }
+    if (!bytes)
+      return LC_OK;
+    /* Charge exact scans even when no mapping can shrink. */
+    if (w->terminal_turn_done || !w->pieces_left) {
+      ++w->result.pending_sources;
+      return LC_OK;
+    }
+    w->terminal_source_kind = source->kind;
+    w->terminal_source_id = source->id;
+  }
   task.work = w;
   task.kind = source->kind;
   task.id = source->id;
@@ -192,11 +261,17 @@ static int retire_source(void *context, const ps_namespace_source *source,
   }
   if (!source->closed ||
       ps_namespace_source_refs(w->ns, source->kind, source->id)) {
-    rc = ps_namespace_repack(w->ns, source->kind, source->id,
-                             MAINTENANCE_PIECES, select_logical, w, &repack, e);
+    rc = ps_namespace_repack_budgeted(
+        w->ns, source->kind, source->id,
+        terminal ? w->pieces_left : MAINTENANCE_PIECES,
+        terminal ? &w->ranges_left : NULL, select_logical, w, &repack, e);
+    if (terminal)
+      w->pieces_left -= (size_t)repack.visited;
     if (rc == LC_OK) {
       w->result.body_bytes += repack.body_bytes;
       w->result.copied_bytes += repack.mapping_bytes;
+      if (repack.replaced)
+        w->terminal_turn_done = 1;
       if (repack.pending)
         ++w->result.pending_sources;
       else if ((source->closed || repack.finished_tail) &&
@@ -208,6 +283,8 @@ static int retire_source(void *context, const ps_namespace_source *source,
     rc = compact_namespace(w, retire_locked, &task, e);
   }
 outcome:
+  if (w->result.reclaimed_sources != reclaimed)
+    w->terminal_turn_done = 1;
   if (rc == LC_ERR_PENDING ||
       (rc == LC_ERR_INVALID && e && e->server_code &&
        !strcmp(e->server_code, "pouch_namespace_busy"))) {
@@ -217,11 +294,37 @@ outcome:
   }
   return rc;
 }
+static int sweep_sources(compact *w, lc_error *e) {
+  ps_namespace *ns = w->ns;
+  int rc;
+  if (!w->background || !w->terminal_present)
+    return ps_namespace_sources_visit(ns, retire_source, w, e);
+  w->pieces_left = MAINTENANCE_PIECES;
+  /* Exact planning cannot consume the allowance reserved for known work. */
+  w->ranges_left += TERMINAL_REPACK_RESERVE;
+  rc = ps_namespace_sources_visit_after(
+      ns, w->terminal_source_kind, w->terminal_source_id, retire_source, w, e);
+  if (rc == LC_OK) {
+    /* A deferred attempt still advances the next turn. Every turn wraps over
+     * the full capture so skipped candidates continue to hold the work hint. */
+    pthread_mutex_lock(&ns->maintenance);
+    ns->terminal_source_kind = w->terminal_source_kind;
+    ns->terminal_source_id = w->terminal_source_id;
+    pthread_mutex_unlock(&ns->maintenance);
+  }
+  return rc;
+}
+static int checkpoint_sources(compact *w, lc_error *e) {
+  int rc = ps_namespace_checkpoint_flush(w->ns, e);
+  if (rc == LC_OK)
+    rc = ps_namespace_status_get(w->ns, &w->after, e);
+  return rc;
+}
 static int compact_locked(void *context, lc_error *e) {
   compact *w = context;
   uint64_t closed, pending, minimum_bytes;
   unsigned long minimum_segments;
-  int present, rc, pinned;
+  int present, rc, pinned, checkpointed = 0;
   if (background_stopping(w))
     return stop_pending(e);
   rc = w->pouch->storage.ops->namespace_open(w->pouch->storage.context, w->name,
@@ -230,10 +333,11 @@ static int compact_locked(void *context, lc_error *e) {
     rc = ps_namespace_work_get(w->ns, LC_POUCH_STORAGE_WORK_ORDINARY, &present,
                                e);
   if (rc == LC_OK && w->options && w->options->terminal_reclaim)
-    rc = ps_namespace_work_get(w->ns, LC_POUCH_STORAGE_WORK_TERMINAL, &present,
-                               e);
+    rc = ps_namespace_work_get(w->ns, LC_POUCH_STORAGE_WORK_TERMINAL,
+                               &w->terminal_present, e);
   if (rc == LC_OK)
     rc = ps_namespace_status_get(w->ns, &w->before, e);
+  w->after = w->before;
   if (rc == LC_OK)
     rc = history_pinned(w, &pinned, e);
   if (rc == LC_OK && pinned) {
@@ -263,8 +367,32 @@ static int compact_locked(void *context, lc_error *e) {
     return LC_OK;
   if (w->background && w->before.runs)
     rc = ps_namespace_checkpoint_recover(w->ns, e);
+  if (rc == LC_OK && w->background && w->terminal_present) {
+    pthread_mutex_lock(&w->ns->maintenance);
+    w->terminal_source_kind = w->ns->terminal_source_kind;
+    w->terminal_source_id = w->ns->terminal_source_id;
+    w->terminal_plan_kind = w->ns->terminal_plan_kind;
+    w->terminal_plan_id = w->ns->terminal_plan_id;
+    pthread_mutex_unlock(&w->ns->maintenance);
+    /* A below-threshold terminal pass must still finish canonical metadata
+     * work. Plan candidates against the checkpoint that can clear the hint. */
+    rc = ps_namespace_status_get(w->ns, &w->after, e);
+    if (rc == LC_OK && w->after.pending_keys) {
+      rc = checkpoint_sources(w, e);
+      checkpointed = 1;
+    }
+  }
   if (rc == LC_OK)
-    rc = ps_namespace_sources_visit(w->ns, candidate, w, e);
+    rc = ps_namespace_sources_visit_after(w->ns, w->terminal_plan_kind,
+                                          w->terminal_plan_id, candidate, w, e);
+  if (rc == LC_OK && !w->ranges_left) {
+    /* Advance planning even if every candidate needs more range work and
+     * there will be no repack sweep this turn. */
+    pthread_mutex_lock(&w->ns->maintenance);
+    w->ns->terminal_plan_kind = w->terminal_plan_kind;
+    w->ns->terminal_plan_id = w->terminal_plan_id;
+    pthread_mutex_unlock(&w->ns->maintenance);
+  }
   if (rc == LC_OK && w->maintenance) {
     w->maintenance->candidate_segment_count = (unsigned long)w->candidates;
     w->maintenance->candidate_bytes = w->bytes;
@@ -291,10 +419,8 @@ static int compact_locked(void *context, lc_error *e) {
   }
   if (rc == LC_OK && background_stopping(w))
     return stop_pending(e);
-  if (rc == LC_OK)
-    rc = ps_namespace_checkpoint_flush(w->ns, e);
-  if (rc == LC_OK)
-    rc = ps_namespace_status_get(w->ns, &w->after, e);
+  if (rc == LC_OK && !checkpointed)
+    rc = checkpoint_sources(w, e);
   if (rc == LC_OK) {
     w->result.snapshot = w->after.checkpoint_epoch;
     w->result.boundary = w->after.covered_segment;
@@ -306,7 +432,7 @@ static int compact_locked(void *context, lc_error *e) {
   if (rc == LC_OK && w->obsolete_segments > 1 && background_stopping(w))
     return stop_pending(e);
   if (rc == LC_OK && w->obsolete_segments > 1)
-    rc = ps_namespace_unlink_covered(w->ns, background_minimum(w),
+    rc = ps_namespace_unlink_covered(w->ns, background_minimum(w, 1),
                                      w->retirements, &w->retirement_count, e);
   return rc;
 }
@@ -320,21 +446,30 @@ static int reap_finished(compact *w, lc_error *e) {
   }
   return rc;
 }
-static int terminal_complete(const compact *w) {
-  return !w->result.pending_sources && !w->maintenance->cleanup_pending_count &&
-         !w->after.pending_keys &&
-         w->after.tail < w->pouch->terminal_reclaim_min_bytes;
+static int terminal_complete(const compact *w, const ps_namespace_status *s) {
+  if (w->result.pending_sources || w->maintenance->cleanup_pending_count ||
+      s->pending_keys)
+    return 0;
+  if (!w->background)
+    return s->tail < w->pouch->terminal_reclaim_min_bytes;
+  /* Do not clear the hint if another publication or a new route made
+   * work visible after the planning pass. A live tail alone is not work. */
+  return s->active_segment == w->after.active_segment &&
+         s->tail == w->after.tail &&
+         s->checkpoint_epoch == w->after.checkpoint_epoch;
 }
 static int finish_terminal_locked(void *context, lc_error *e) {
   compact *w = context;
-  int rc = ps_namespace_status_get(w->ns, &w->after, e);
-  if (rc == LC_OK && terminal_complete(w))
+  ps_namespace_status current;
+  int rc = ps_namespace_status_get(w->ns, &current, e);
+  if (rc == LC_OK && terminal_complete(w, &current))
     rc = reap_finished(w, e);
-  if (rc == LC_OK && terminal_complete(w))
+  if (rc == LC_OK && terminal_complete(w, &current))
     rc = lc_pouch_terminal_reclaim_marker_remove(w->pouch, w->name, e);
   return rc;
 }
 static int finish_compaction(compact *w, lc_error *e) {
+  ps_namespace_status current;
   int rc;
   if (background_stopping(w))
     return stop_pending(e);
@@ -346,8 +481,8 @@ static int finish_compaction(compact *w, lc_error *e) {
   if (rc != LC_OK || !w->options || !w->options->terminal_reclaim ||
       w->result.pending_sources || w->maintenance->cleanup_pending_count)
     return rc;
-  rc = ps_namespace_status_get(w->ns, &w->after, e);
-  if (rc != LC_OK || !terminal_complete(w))
+  rc = ps_namespace_status_get(w->ns, &current, e);
+  if (rc != LC_OK || !terminal_complete(w, &current))
     return rc;
   if (background_stopping(w))
     return stop_pending(e);
@@ -366,7 +501,7 @@ static int compact_run(lc_pouch *pouch, const char *name,
   uint64_t orphaned, skipped;
   unsigned int retired;
   size_t i;
-  int rc, retirement_rc;
+  int rc, retirement_rc, settle_terminal;
   memset(&w, 0, sizeof(w));
   if (out)
     memset(out, 0, sizeof(*out));
@@ -378,6 +513,7 @@ static int compact_run(lc_pouch *pouch, const char *name,
   w.options = options;
   w.maintenance = maintenance;
   w.background = options && options->background && !options->force;
+  w.ranges_left = TERMINAL_RANGE_WORK - TERMINAL_REPACK_RESERVE;
   rc = compact_namespace(&w, compact_locked, &w, e);
   retirement_rc = ps_namespace_retire_unlinked_batch(
       w.ns, w.retirements, w.retirement_count, &retired,
@@ -398,8 +534,19 @@ static int compact_run(lc_pouch *pouch, const char *name,
    * are serialized with canonical mutations. Unlinked batch sources and the
    * active predecessor retire physically under stream authority. */
   if (rc == LC_OK && !w.result.skipped && !w.retirement_count)
-    rc = ps_namespace_sources_visit(w.ns, retire_source, &w, e);
-  if (rc == LC_OK && !w.result.skipped)
+    rc = sweep_sources(&w, e);
+  if (w.terminal_plan_pending && !w.result.pending_sources)
+    ++w.result.pending_sources;
+  settle_terminal = w.background && w.terminal_present &&
+                    (!w.result.skipped || !strcmp(w.reason, "no-candidates"));
+  if (rc == LC_OK && settle_terminal && !w.result.pending_sources &&
+      !maintenance->cleanup_pending_count) {
+    /* Finish the retirement boundary even when replay finds no more copying.
+     * The allocator's own probe collects quarantine after foreign pins drain.
+     */
+    rc = ps_checkpoint_cleanup(ps_root_space(root), PS_CLEANUP_FLUSH, e);
+  }
+  if (rc == LC_OK && (!w.result.skipped || settle_terminal))
     rc = finish_compaction(&w, e);
   if (w.ns)
     pouch->storage.ops->namespace_close(pouch->storage.context, w.ns);

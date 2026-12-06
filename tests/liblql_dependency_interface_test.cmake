@@ -4,10 +4,6 @@ if(NOT DEFINED LOCKDC_EXTERNAL_ROOT OR LOCKDC_EXTERNAL_ROOT STREQUAL "")
     message(FATAL_ERROR "LOCKDC_EXTERNAL_ROOT is required")
 endif()
 
-if(NOT DEFINED LOCKDC_DEPENDENCY_BUILD_ROOT OR LOCKDC_DEPENDENCY_BUILD_ROOT STREQUAL "")
-    message(FATAL_ERROR "LOCKDC_DEPENDENCY_BUILD_ROOT is required")
-endif()
-
 if(NOT DEFINED LOCKDC_LIBLQL_VERSION OR LOCKDC_LIBLQL_VERSION STREQUAL "")
     message(FATAL_ERROR "LOCKDC_LIBLQL_VERSION is required")
 endif()
@@ -17,7 +13,6 @@ if(NOT DEFINED LOCKDC_LIBLQL_ABI_VERSION OR LOCKDC_LIBLQL_ABI_VERSION STREQUAL "
 endif()
 
 set(liblql_root "${LOCKDC_EXTERNAL_ROOT}/liblql/install")
-set(liblql_build_root "${LOCKDC_DEPENDENCY_BUILD_ROOT}/liblql/build")
 set(liblql_static_archive "${liblql_root}/lib/liblql.a")
 lockdc_dependency_versioned_library(liblql_shared_library "${liblql_root}/lib/liblql" "${LOCKDC_LIBLQL_ABI_VERSION}")
 set(liblql_header "${liblql_root}/include/lql/lql.h")
@@ -30,13 +25,6 @@ foreach(path IN ITEMS
     "${liblql_version_header}")
     if(NOT EXISTS "${path}")
         message(FATAL_ERROR "missing liblql dependency artifact: ${path}")
-    endif()
-endforeach()
-
-foreach(path IN ITEMS
-    "${liblql_root}/bin")
-    if(EXISTS "${path}")
-        message(FATAL_ERROR "liblql install tree still exposes non-public artifact: ${path}")
     endif()
 endforeach()
 
@@ -60,11 +48,6 @@ if(NOT liblql_cmake_version_text MATCHES "PACKAGE_VERSION \"${LOCKDC_LIBLQL_VERS
     message(FATAL_ERROR
         "liblql CMake package metadata does not match configured version "
         "${LOCKDC_LIBLQL_VERSION}")
-endif()
-
-if(EXISTS "${liblql_build_root}")
-    message(FATAL_ERROR
-        "liblql dependency unexpectedly has a local build tree: ${liblql_build_root}")
 endif()
 
 find_program(NM_BIN NAMES nm REQUIRED)

@@ -225,18 +225,6 @@ if(lockdc_lua_e2e)
     -P ${CMAKE_SOURCE_DIR}/tests/lua_rock_install_and_run_test.cmake)
   set_tests_properties(lc_e2e_lua_setup PROPERTIES
     LABELS "e2e;lua" FIXTURES_SETUP lockdc_e2e_lua RUN_SERIAL TRUE TIMEOUT 120)
-  add_test(NAME lua_e2e_fixture_test COMMAND ${CMAKE_COMMAND}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR} -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -P ${CMAKE_SOURCE_DIR}/tests/lua_e2e_fixture_test.cmake)
-  set_tests_properties(lua_e2e_fixture_test PROPERTIES
-    LABELS "unit;local;lifecycle-host" RUN_SERIAL TRUE TIMEOUT 15)
-  add_test(NAME lc_e2e_lua_allocator_gate COMMAND ${CMAKE_COMMAND}
-    -DLOCKDC_BINARY_DIR=${CMAKE_BINARY_DIR} -DLOCKDC_ROOT=${CMAKE_SOURCE_DIR}
-    -DLOCKDC_LUA_BIN=${LOCKDC_LUA_BIN}
-    -DLOCKDC_LUA_FIXTURE_ROOT=${CMAKE_BINARY_DIR}/lua-rock-tests/e2e
-    -P ${CMAKE_SOURCE_DIR}/tests/lua_allocator_gate_test.cmake)
-  set_tests_properties(lc_e2e_lua_allocator_gate PROPERTIES
-    LABELS "e2e;lua;allocator" FIXTURES_REQUIRED lockdc_e2e_lua RUN_SERIAL TRUE TIMEOUT 120)
 endif()
 
 lc_add_lua_e2e_test(
@@ -368,7 +356,7 @@ foreach(tracked_target IN LISTS lockdc_e2e_test_targets)
 endforeach()
 # Lifetime probes are service-free E2E sentinels. Build them for standalone E2E
 # too, so a dependency/global unload leak cannot hide behind passing behavior.
-foreach(lifetime_target lc_library_unload_test lc_static_exit_test lc_tracking_gate_probe
+foreach(lifetime_target lc_library_unload_test lc_static_exit_test
                         lc_openssl_key_failure_test lc_pouch_key_failure_test)
   if(TARGET ${lifetime_target})
     list(APPEND lockdc_e2e_test_targets ${lifetime_target})

@@ -10,10 +10,6 @@ endif()
 if(NOT DEFINED LOCKDC_ARCHIVE_NAME OR LOCKDC_ARCHIVE_NAME STREQUAL "")
     message(FATAL_ERROR "LOCKDC_ARCHIVE_NAME is required")
 endif()
-if(NOT DEFINED LOCKDC_ARCHIVE_OUTPUT OR LOCKDC_ARCHIVE_OUTPUT STREQUAL "")
-    message(FATAL_ERROR "LOCKDC_ARCHIVE_OUTPUT is required")
-endif()
-
 string(TOLOWER "${LOCKDC_ARCHIVE_SHA256}" lockdc_archive_sha256)
 string(LENGTH "${lockdc_archive_sha256}" lockdc_archive_sha256_length)
 if(NOT lockdc_archive_sha256_length EQUAL 64 OR NOT lockdc_archive_sha256 MATCHES "^[0-9a-f]+$")
@@ -22,14 +18,7 @@ if(NOT lockdc_archive_sha256_length EQUAL 64 OR NOT lockdc_archive_sha256 MATCHE
 endif()
 
 if(NOT LOCKDC_ARCHIVE_URL MATCHES "^https://")
-    if(NOT DEFINED LOCKDC_ARCHIVE_ALLOW_FILE_URL OR NOT LOCKDC_ARCHIVE_ALLOW_FILE_URL)
-        message(FATAL_ERROR
-            "${LOCKDC_ARCHIVE_COMPONENT} archive URL must be an HTTPS release asset: ${LOCKDC_ARCHIVE_URL}")
-    endif()
-    if(NOT LOCKDC_ARCHIVE_URL MATCHES "^file://")
-        message(FATAL_ERROR
-            "${LOCKDC_ARCHIVE_COMPONENT} test archive URL must use file:// when LOCKDC_ARCHIVE_ALLOW_FILE_URL is set: ${LOCKDC_ARCHIVE_URL}")
-    endif()
+    message(FATAL_ERROR "${LOCKDC_ARCHIVE_COMPONENT} requires an HTTPS release asset")
 endif()
 
 if(NOT DEFINED CPKT_DEPENDENCY_CACHE OR CPKT_DEPENDENCY_CACHE STREQUAL "")
@@ -60,7 +49,7 @@ set(lockdc_lock_dir "${CPKT_DEPENDENCY_CACHE}/locks")
 set(lockdc_lock_path "${lockdc_lock_dir}/${lockdc_archive_sha256}.lock")
 
 file(MAKE_DIRECTORY "${lockdc_archive_dir}" "${lockdc_lock_dir}")
-file(LOCK "${lockdc_lock_path}"
+file(LOCK "${lockdc_lock_path}" GUARD FUNCTION
     TIMEOUT "${LOCKDC_ARCHIVE_LOCK_TIMEOUT}"
     RESULT_VARIABLE lockdc_lock_result)
 if(NOT lockdc_lock_result EQUAL 0)
@@ -116,31 +105,5 @@ if(NOT lockdc_cache_hit)
             "cache_path=${lockdc_archive_path}")
     endif()
 
-    if(DEFINED LOCKDC_ARCHIVE_TEST_DELAY_BEFORE_PUBLISH
-       AND NOT LOCKDC_ARCHIVE_TEST_DELAY_BEFORE_PUBLISH STREQUAL "")
-        execute_process(
-            COMMAND "${CMAKE_COMMAND}" -E sleep
-                "${LOCKDC_ARCHIVE_TEST_DELAY_BEFORE_PUBLISH}"
-            RESULT_VARIABLE lockdc_archive_delay_result)
-        if(NOT lockdc_archive_delay_result EQUAL 0)
-            file(REMOVE "${lockdc_tmp_path}")
-            message(FATAL_ERROR
-                "test pre-publish delay failed for ${LOCKDC_ARCHIVE_COMPONENT}")
-        endif()
-    endif()
-
     file(RENAME "${lockdc_tmp_path}" "${lockdc_archive_path}")
-endif()
-
-get_filename_component(lockdc_output_dir "${LOCKDC_ARCHIVE_OUTPUT}" DIRECTORY)
-file(MAKE_DIRECTORY "${lockdc_output_dir}")
-file(COPY_FILE "${lockdc_archive_path}" "${LOCKDC_ARCHIVE_OUTPUT}" ONLY_IF_DIFFERENT)
-file(SHA256 "${LOCKDC_ARCHIVE_OUTPUT}" lockdc_output_sha256)
-string(TOLOWER "${lockdc_output_sha256}" lockdc_output_sha256)
-if(NOT lockdc_output_sha256 STREQUAL lockdc_archive_sha256)
-    message(FATAL_ERROR
-        "${LOCKDC_ARCHIVE_COMPONENT} local archive copy checksum mismatch\n"
-        "expected=${lockdc_archive_sha256}\n"
-        "actual=${lockdc_output_sha256}\n"
-        "output=${LOCKDC_ARCHIVE_OUTPUT}")
 endif()

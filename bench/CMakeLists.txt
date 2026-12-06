@@ -16,7 +16,6 @@ target_link_libraries(lockdc_bench PRIVATE lc_static)
 lc_configure_c_target(lockdc_bench)
 lc_enable_coverage_if_requested(lockdc_bench)
 
-# Fresh-process public-API driver for tests/e2e/pouch_replay.py.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(lockdc_collection_edit_probe EXCLUDE_FROM_ALL
       collection_edit_probe.c bench_pouch.c)
@@ -32,8 +31,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(lockdc_collection_layout_probe PRIVATE lc_static)
   lc_configure_c_target(lockdc_collection_layout_probe)
 
-  add_executable(lockdc_pouch_replay_probe pouch_replay_probe.c)
-  target_link_libraries(lockdc_pouch_replay_probe PRIVATE lc_static)
-  lc_configure_c_target(lockdc_pouch_replay_probe)
-  lc_enable_coverage_if_requested(lockdc_pouch_replay_probe)
+  if(lc_pouch_container_dir)
+    add_executable(lockdc_pouch_replay_probe pouch_replay_probe.c)
+    target_include_directories(lockdc_pouch_replay_probe PRIVATE
+      ${CMAKE_SOURCE_DIR}/src ${lc_pouch_container_dir})
+    target_link_libraries(lockdc_pouch_replay_probe PRIVATE lc_static)
+    lc_configure_c_target(lockdc_pouch_replay_probe)
+    lc_enable_coverage_if_requested(lockdc_pouch_replay_probe)
+  endif()
 endif()

@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static size_t checks;
@@ -523,6 +524,8 @@ static void threads(void) {
 typedef struct handoff_probe {
   ps_coordination_guard *release;
   size_t conflicts;
+  long hold_ms;
+  struct timespec first_conflict;
 } handoff_probe;
 static int observe_handoff(void *context, int fd, int command,
                            struct flock *lock) {
@@ -532,8 +535,19 @@ static int observe_handoff(void *context, int fd, int command,
   if (rc < 0 && reason == EAGAIN && command == F_OFD_SETLK &&
       lock->l_type == F_WRLCK) {
     ++probe->conflicts;
-    ps_coordination_unlock(probe->release);
-    probe->release = NULL;
+    if (probe->release) {
+      struct timespec now;
+      long elapsed_ms;
+      REQUIRE(!clock_gettime(CLOCK_MONOTONIC, &now));
+      if (probe->conflicts == 1)
+        probe->first_conflict = now;
+      elapsed_ms = (now.tv_sec - probe->first_conflict.tv_sec) * 1000L +
+                   (now.tv_nsec - probe->first_conflict.tv_nsec) / 1000000L;
+      if (elapsed_ms >= probe->hold_ms) {
+        ps_coordination_unlock(probe->release);
+        probe->release = NULL;
+      }
+    }
   }
   errno = reason;
   return rc;
@@ -573,6 +587,20 @@ static void namespace_handoff(void) {
             ps_coordination_users(peer) == 0);
     ps_coordination_unlock(held);
   }
+
+  /* The file authority remains held for longer than a short handoff.
+   * A shared foreground state operation should still enter when it clears. */
+  ps_coordination_guard *acquired = NULL;
+  ok(ps_coordination_lock(owner, PS_COORDINATION_NAMESPACE_STATE, 0, 0,
+                          &probe.release, &e),
+     &e);
+  probe.conflicts = 0;
+  probe.hold_ms = 115;
+  ok(ps_coordination_namespace_handoff(peer, PS_COORDINATION_NAMESPACE_STATE, 0,
+                                       0, &acquired, &e),
+     &e);
+  REQUIRE(probe.conflicts > 1 && !probe.release && acquired);
+  ps_coordination_unlock(acquired);
   ok(ps_coordination_close(peer, &e), &e);
   ok(ps_coordination_close(owner, &e), &e);
 }

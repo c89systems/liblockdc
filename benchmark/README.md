@@ -276,23 +276,27 @@ bounded scan subset.
 
 `make benchmark-pouch-go-compaction` runs opt-in pouch-only compaction
 benchmarks. It reports forced maintenance compaction time as `compaction-ns/op`
-and background-scheduled compaction impact through `write-ns/op` plus
-`max-write-ns/op`. A Pouch pthread worker performs scheduled work after a
-mutation signals it, so foreground writes do not execute the compaction pass.
-The scheduled profile waits for an actual idle-debounced compaction snapshot;
-it cannot pass merely because it queued background work before close.
-Forced compaction keeps both default profiles; scheduled compaction uses a
-bounded default profile so the target is usable as a routine gate while still
-exercising an early compaction threshold. Setting any
-`POUCH_GO_COMPACTION_*` value replaces the defaults with a single env-driven
-scenario. Use these environment knobs to simulate different schedules:
+and seeding write latency as `write-ns/op` and `max-write-ns/op`.
+The Pouch worker starts after seeding and the storage baseline capture.
+Both modes require a reduction in bytes occupied by bound state sources after
+the last write. The scheduled profile samples segment count and checkpoint
+status after observing that reduction. `checkpoint-advanced/op` reports the
+fraction of benchmark iterations where maintenance advanced the namespace
+checkpoint.
+Forced compaction runs both default profiles. Scheduled compaction runs the
+bounded profile and applies the reclaimable-byte threshold. Each update sweep
+overwrites the prior sweep so older single-file Pouch segments can be retired.
+Set any of these workload variables to replace the defaults with one scenario:
 
 - `POUCH_GO_COMPACTION_ROWS`
 - `POUCH_GO_COMPACTION_UPDATES`
 - `POUCH_GO_COMPACTION_PAYLOAD_BYTES`
 - `POUCH_GO_COMPACTION_SEGMENT_TARGET_BYTES`
-- `POUCH_GO_COMPACTION_MIN_SEGMENTS`
 - `POUCH_GO_COMPACTION_MIN_RECLAIMABLE_BYTES`
+
+The `POUCH_GO_COMPACTION_MIN_SEGMENTS` setting is recorded in the scenario
+name. The single-file background worker selects candidates by reclaimable
+bytes.
 
 `make benchmark-pouch-go-core-soak` is a finite Pouch-only churn run for
 prerelease hardening. It repeats the full production operation set on one root

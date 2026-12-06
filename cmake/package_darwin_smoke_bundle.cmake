@@ -47,38 +47,23 @@ get_filename_component(lockdc_darwin_tool_bin "${CMAKE_LINKER}" DIRECTORY)
 set(lockdc_darwin_tool_path "${lockdc_darwin_tool_bin}:$ENV{PATH}")
 
 set(bundle_root "${LOCKDC_BINARY_DIR}/darwin-smoke-bundle")
-set(bundle_dist "${bundle_root}/dist")
 set(extract_root "${bundle_root}/release")
 set(consumer_src_dir "${bundle_root}/consumer")
 set(consumer_bin_dir "${bundle_root}/consumer-build")
 set(stage_name "liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}-smoke")
 set(stage_root "${bundle_root}/${stage_name}")
-set(release_archive "${bundle_dist}/liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}.tar.gz")
+set(release_archive "${lockdc_dist_dir}/liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}.tar.gz")
 set(release_prefix "${extract_root}/liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}")
 set(smoke_archive "${bundle_root}/${stage_name}.zip")
 
 lockdc_assert_generated_path("${LOCKDC_ROOT}" "${LOCKDC_BINARY_DIR}")
 lockdc_assert_generated_path("${LOCKDC_ROOT}" "${lockdc_dist_dir}")
 lockdc_assert_generated_path("${LOCKDC_ROOT}" "${bundle_root}")
-file(REMOVE_RECURSE "${bundle_root}")
-file(MAKE_DIRECTORY "${bundle_dist}" "${extract_root}" "${consumer_src_dir}" "${consumer_bin_dir}")
-
-execute_process(
-    COMMAND "${CMAKE_COMMAND}"
-        -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR}
-        -DLOCKDC_ROOT=${LOCKDC_ROOT}
-        -DLOCKDC_DIST_DIR=${bundle_dist}
-        -P "${LOCKDC_ROOT}/cmake/package_archive.cmake"
-    RESULT_VARIABLE package_result
-    OUTPUT_VARIABLE package_stdout
-    ERROR_VARIABLE package_stderr
-)
-if(NOT package_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to build Darwin release archive for smoke bundle\n"
-        "stdout:\n${package_stdout}\n"
-        "stderr:\n${package_stderr}")
+if(NOT EXISTS "${release_archive}")
+    message(FATAL_ERROR "missing staged Darwin archive: ${release_archive}")
 endif()
+file(REMOVE_RECURSE "${bundle_root}")
+file(MAKE_DIRECTORY "${extract_root}" "${consumer_src_dir}" "${consumer_bin_dir}")
 
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E tar xf "${release_archive}"

@@ -62,6 +62,7 @@ typedef struct lc_pouch_state_entry {
   uint64_t bytes;
   uint64_t cipher_bytes;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds committed_at_unix;
   /* Zero disables expiry, positive values are deadlines, negative values are
    * staged durations pending commit and require a staged key. */
   lc_pouch_unix_seconds retention;

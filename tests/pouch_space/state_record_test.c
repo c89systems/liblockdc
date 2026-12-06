@@ -313,6 +313,51 @@ static int recover(ps_stream *stream, uint64_t checkpoint, uint64_t capacity,
   lc_free_with_allocator(&allocator, scratch);
   return rc;
 }
+static void shared_refresh(const char *path, const char *key, int durable) {
+  lc_error e;
+  lc_pouch_crypto_open_options crypto_options = {0};
+  lc_pouch_crypto *crypto = NULL;
+  ps_options options = {0};
+  ps_space *space = NULL;
+  ps_stream *stream = NULL;
+  ps_key stream_key = {5, 7, PS_STREAM};
+  ps_record_writer writer;
+  lc_pouch_state_entry q = request(), r = {0};
+  size_t recovered = 0;
+  observed observation;
+  input s = source(128, &observation);
+  s.pub.impl = &s;
+  lc_error_init(&e);
+  crypto_options.key_string = key;
+  ok(lc_pouch_crypto_open(&allocator, &crypto_options, &crypto, NULL, &e), &e);
+  options.metadata_crypto = crypto;
+  options.shared = 1;
+  options.durable_sync = durable;
+  ok(ps_open(path, 1, &options, &space, &e), &e);
+  ok(ps_stream_open(space, NULL, stream_key, 1, NULL, recover, &recovered,
+                    &stream, &e),
+     &e);
+  ok(ps_record_begin(stream, &writer, &e), &e);
+  ok(lc_pouch_state_record_append(&allocator, crypto, ps_record_output(&writer),
+                                  leaf, &q, &s.pub, 0, &r, &e),
+     &e);
+  ok(ps_record_commit(&writer, PS_COMMIT_DEFAULT, NULL, NULL, &e), &e);
+  ps_record_abort(&writer);
+  lc_pouch_state_entry_cleanup(&allocator, &r);
+
+  /* Canceling an edit leaves the next append to recover the existing tail. */
+  ok(ps_record_begin(stream, &writer, &e), &e);
+  ps_record_abort(&writer);
+  REQUIRE(recovered == 0);
+  ok(ps_record_begin(stream, &writer, &e), &e);
+  REQUIRE(recovered == 1);
+  ps_record_abort(&writer);
+  ok(ps_stream_close(stream, &e), &e);
+  ok(ps_close(space, &e), &e);
+  lc_pouch_crypto_close(crypto);
+  lc_error_cleanup(&e);
+  REQUIRE(unlink(path) == 0);
+}
 static void lifecycle(const char *path, const char *key) {
   lc_error e;
   lc_error_init(&e);
@@ -1325,7 +1370,10 @@ static void *worker(void *p) {
   run *r = p;
   if (!strcmp(r->mode, "lifecycle"))
     lifecycle(r->path, r->key);
-  else if (!strcmp(r->mode, "concurrency"))
+  else if (!strcmp(r->mode, "shared-refresh")) {
+    shared_refresh(r->path, r->key, 0);
+    shared_refresh(r->path, r->key, 1);
+  } else if (!strcmp(r->mode, "concurrency"))
     concurrency(r->path, r->key);
   else if (!strcmp(r->mode, "snapshots"))
     snapshot_records(r->path, r->key);

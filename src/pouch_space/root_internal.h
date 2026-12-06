@@ -25,6 +25,9 @@ struct ps_namespace {
   pthread_cond_t outbox_changed;
   struct ps_outbox_marker_gate *outbox_writers;
   uint64_t ordinary_work_ready; /* protected by maintenance */
+  /* Terminal planning and sweep positions, protected by maintenance. */
+  uint64_t terminal_source_id, terminal_plan_id;
+  unsigned int terminal_source_kind, terminal_plan_kind;
   unsigned int work_loaded, work_present;
   struct ps_namespace *next, *hash_next;
   struct ps_namespace **link;

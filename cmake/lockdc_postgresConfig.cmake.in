@@ -59,16 +59,9 @@ endif()
 
 find_dependency(CpktPostgres @LOCKDC_CPKT_POSTGRES_MIN_VERSION@ CONFIG)
 set(PACKAGE_PREFIX_DIR "${_lockdc_postgres_prefix}")
-set(_lockdc_postgres_static_dependency cpkt::postgres)
-set(_lockdc_postgres_shared_dependency cpkt::postgres_shared)
 foreach(variant IN LISTS _lockdc_postgres_variants)
   if(NOT TARGET lockdc::postgres_${variant})
-    string(TOUPPER "${variant}" _lockdc_postgres_kind)
-    add_library(lockdc::postgres_${variant} ${_lockdc_postgres_kind} IMPORTED)
-    set_target_properties(lockdc::postgres_${variant} PROPERTIES
-      IMPORTED_LOCATION "${_lockdc_postgres_${variant}_library}"
-      INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
-      INTERFACE_LINK_LIBRARIES "${_lockdc_postgres_${variant}_dependency};lockdc::${variant}")
+    include("${CMAKE_CURRENT_LIST_DIR}/lockdc_postgres_${variant}_targets.cmake")
   endif()
   set(lockdc_postgres_${variant}_FOUND TRUE)
 endforeach()

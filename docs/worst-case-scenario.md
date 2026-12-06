@@ -29,7 +29,8 @@ multiwriter and stateful-retention phases. Operators can scale any
 
 The campaign is serial and combines these independent failure pressures:
 
-- the encrypted, shared-writer, unclean C89-shaped replay capture;
+- the encrypted, shared-writer, unclean C89-shaped replay capture, with the
+  single-segment layout verified by the seed before its unclean exit;
 - core Pouch state, query, attachment, queue, compaction, and concurrent
   shared-root churn probes, with tighter segments and higher mutation density
   than prerelease hardening;

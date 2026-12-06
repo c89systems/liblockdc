@@ -39,7 +39,9 @@ typedef struct ps_namespace_source {
   const char *leaf;
   unsigned int kind;
   uint64_t id, tail, capacity, stored_bytes, runs;
-  int closed; /* An inactive segment or a sealed immutable body. */
+  uint64_t payload_bytes;
+  uint64_t live_bytes; /* UINT64_MAX when the canonical projection is absent */
+  int closed;          /* An inactive segment or a sealed immutable body. */
 } ps_namespace_source;
 typedef int (*ps_namespace_source_fn)(void *, const ps_namespace_source *,
                                       lc_error *);
@@ -48,6 +50,11 @@ typedef int (*ps_namespace_source_fn)(void *, const ps_namespace_source *,
  * the namespace capability remains retained. */
 int ps_namespace_sources_visit(ps_namespace *, ps_namespace_source_fn, void *,
                                lc_error *);
+/* Visit the same capture in source order, starting strictly after (kind, id)
+ * and wrapping to the first source. The starting source may have retired. */
+int ps_namespace_sources_visit_after(ps_namespace *, unsigned int kind,
+                                     uint64_t id, ps_namespace_source_fn,
+                                     void *, lc_error *);
 
 /* Namespace-owned canonical segments. Caller retains its namespace pin during
  * synchronous calls. Returned append/view/window handles retain another pin.
@@ -79,9 +86,10 @@ int ps_namespace_admission_proven_locked(ps_space *, uint64_t owner,
 /* Before exposing the root, recover state claims and release empty caches. */
 int ps_namespace_recover_on_open(ps_namespace *, lc_error *);
 uint64_t ps_namespace_source_refs(ps_namespace *, unsigned int, uint64_t);
-/* Upper bound on live encoded bytes, or UINT64_MAX without a current
- * projection. The caller holds logical namespace mutation authority. */
-uint64_t ps_namespace_source_bytes(ps_namespace *, unsigned int, uint64_t);
+/* Exact live body bytes, or UINT64_MAX while ownership or the union is
+ * unsettled. Indexing and measuring live ranges charge the same budget. */
+uint64_t ps_namespace_source_live_bytes(ps_namespace *, unsigned int, uint64_t,
+                                        size_t *remaining);
 /* Conservative durable work marker, independent of the segment head/tail.
  * Ensure precedes expiry-bearing publication, including for NoSync roots. A
  * failed mutation may leave a harmless positive hint. */
@@ -318,6 +326,12 @@ typedef struct ps_namespace_repack_result {
 int ps_namespace_repack(ps_namespace *, unsigned int, uint64_t, size_t limit,
                         ps_piece_select_fn gate, void *,
                         ps_namespace_repack_result *, lc_error *);
+/* Also charge cold index construction to a shared live-range allowance. With
+ * an allowance, a completed scan is reused until liveness or size changes. */
+int ps_namespace_repack_budgeted(ps_namespace *, unsigned int, uint64_t,
+                                 size_t limit, size_t *ranges_left,
+                                 ps_piece_select_fn gate, void *,
+                                 ps_namespace_repack_result *, lc_error *);
 /* Drop an abandoned unselected successor before draining retired sources.
  * Mutation exclusion protects live producers; catalog/read pins may defer
  * physical retirement. A failed first append needs no canonical checkpoint

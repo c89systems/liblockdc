@@ -6612,6 +6612,8 @@ static int lc_outbox_transaction_terminal(lc_outbox_transaction *self,
   lc_release_req request;
   lc_txn_replay_req replay_request;
   lc_txn_replay_res replay_result;
+  lc_error discarded_release_error = {0};
+  lc_error *release_error = error != NULL ? error : &discarded_release_error;
   char **prepared_notification_keys;
   lc_outbox_commit_result prepared_result;
   char *pouch_txn_id;
@@ -6774,7 +6776,17 @@ static int lc_outbox_transaction_terminal(lc_outbox_transaction *self,
       }
     }
 #endif
-    rc = lc_lease_release(transaction->leases[i], &request, error);
+    rc = lc_lease_release(transaction->leases[i], &request, release_error);
+    /* Namespace contention can interrupt application after the vote is
+     * recorded. The failed release retains the lease, so retry the same vote
+     * once before returning an unconfirmed outcome. */
+    if (!rollback && transaction->outbox->client->is_pouch &&
+        rc == LC_ERR_PENDING && release_error->server_code != NULL &&
+        strcmp(release_error->server_code, "pouch_namespace_state_busy") == 0) {
+      lc_error_cleanup(release_error);
+      rc = lc_lease_release(transaction->leases[i], &request, release_error);
+    }
+    lc_error_cleanup(&discarded_release_error);
     if (rc != LC_OK) {
       lc_outbox_transaction_free_prepared_notification_keys(
           transaction, prepared_notification_keys);

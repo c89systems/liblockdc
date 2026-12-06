@@ -85,6 +85,8 @@ typedef struct ps_stream_state {
   ps_writer_stamp writer;
   uint64_t edit_wire, complete_generation, structure_wire;
   uint64_t storage; /* derived selected mappings, excluding pinned old ones */
+  uint64_t
+      payload; /* selected encoded body bytes, excluding mapping overhead */
   struct ps_entry *owned_first, *owned_last;
   struct ps_entry *next;
   size_t handles;

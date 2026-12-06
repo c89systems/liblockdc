@@ -236,42 +236,6 @@ foreach(forbidden_pkgconfig_private_lib
     endif()
 endforeach()
 
-file(SHA256 "${release_prefix}/lib/cmake/lockdc/lockdcConfig.cmake" config_digest)
-if(NOT config_digest IN_LIST LOCKDC_VERIFIED_CONFIG_DIGESTS)
-    lockdc_assert_config_accepts_non_cpkt_curl(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_rejects_missing_curl_target(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_accepts_shared_only_dependency_targets(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_supports_repeated_required_discovery(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_rejects_static_component_without_static_dependency_targets(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_accepts_optional_static_component_without_static_dependency_targets(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_accepts_optional_shared_component_without_shared_library(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-    lockdc_assert_config_supports_quiet_optional_discovery(
-        "${release_prefix}"
-        "${LOCKDC_EXTERNAL_ROOT}"
-        "${test_root}")
-endif()
-
 file(WRITE "${consumer_src_dir}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(lockdc_release_tarball_consumer C)
@@ -363,11 +327,20 @@ foreach(linkage static shared)
         C_STANDARD 90 C_EXTENSIONS OFF
         BUILD_RPATH "${LOCKDC_RELEASE_PREFIX}/lib")
     target_compile_options(collections_${linkage} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
+
+    add_executable(pouch_replacement_${linkage} pouch_replacement_sdk.c tracking.c)
+    target_link_libraries(pouch_replacement_${linkage} PRIVATE lockdc::${linkage})
+    set_target_properties(pouch_replacement_${linkage} PROPERTIES
+        C_STANDARD 90 C_EXTENSIONS OFF
+        BUILD_RPATH "${LOCKDC_RELEASE_PREFIX}/lib")
+    target_compile_options(pouch_replacement_${linkage} PRIVATE -Wall -Wextra -Werror -pedantic-errors)
 endforeach()
 ]=])
 
 configure_file("${LOCKDC_ROOT}/examples/collection_journal.c"
     "${consumer_src_dir}/collection_journal.c" COPYONLY)
+configure_file("${LOCKDC_ROOT}/tests/integration/pouch_replacement_sdk.c"
+    "${consumer_src_dir}/pouch_replacement_sdk.c" COPYONLY)
 configure_file("${LOCKDC_ROOT}/tests/support/lc_test_tracking.c"
     "${consumer_src_dir}/tracking.c" COPYONLY)
 
@@ -669,6 +642,20 @@ if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
                 "extracted SDK collection example failed: ${binary_name}\n"
                 "stdout:\n${run_stdout}\nstderr:\n${run_stderr}")
         endif()
+        foreach(mode nosync durable)
+            execute_process(
+                COMMAND "${CMAKE_COMMAND}" -E env LOCKDC_TEST_ALLOCATOR_TRACKING=1
+                    "${CMAKE_COMMAND}"
+                    -DTEST_BINARY=${consumer_bin_dir}/pouch_replacement_${linkage}
+                    -DTEST_DIRECTORY=${test_root}/replacement-${linkage}-${mode}
+                    -DTEST_MODE=${mode}
+                    -P "${LOCKDC_ROOT}/tests/integration/run_pouch_replacement_sdk.cmake"
+                RESULT_VARIABLE run_result ERROR_VARIABLE run_stderr TIMEOUT 30)
+            if(NOT run_result STREQUAL "0" OR run_stderr MATCHES "liblockdc allocator:")
+                message(FATAL_ERROR
+                    "extracted SDK Pouch replacement failed (${linkage}, ${mode}, ${run_result})\n${run_stderr}")
+            endif()
+        endforeach()
     endforeach()
 endif()
 

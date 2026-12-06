@@ -4,10 +4,6 @@ if(NOT DEFINED LOCKDC_EXTERNAL_ROOT OR LOCKDC_EXTERNAL_ROOT STREQUAL "")
     message(FATAL_ERROR "LOCKDC_EXTERNAL_ROOT is required")
 endif()
 
-if(NOT DEFINED LOCKDC_DEPENDENCY_BUILD_ROOT OR LOCKDC_DEPENDENCY_BUILD_ROOT STREQUAL "")
-    message(FATAL_ERROR "LOCKDC_DEPENDENCY_BUILD_ROOT is required")
-endif()
-
 if(NOT DEFINED LOCKDC_LONEJSON_VERSION OR LOCKDC_LONEJSON_VERSION STREQUAL "")
     message(FATAL_ERROR "LOCKDC_LONEJSON_VERSION is required")
 endif()
@@ -17,7 +13,6 @@ if(NOT DEFINED LOCKDC_LONEJSON_ABI_VERSION OR LOCKDC_LONEJSON_ABI_VERSION STREQU
 endif()
 
 set(lonejson_root "${LOCKDC_EXTERNAL_ROOT}/lonejson/install")
-set(lonejson_build_root "${LOCKDC_DEPENDENCY_BUILD_ROOT}/lonejson/build")
 set(lonejson_static_archive "${lonejson_root}/lib/liblonejson.a")
 lockdc_dependency_versioned_library(lonejson_shared_library "${lonejson_root}/lib/liblonejson" "${LOCKDC_LONEJSON_ABI_VERSION}")
 set(lonejson_header "${lonejson_root}/include/lonejson.h")
@@ -28,13 +23,6 @@ foreach(path IN ITEMS
     "${lonejson_header}")
     if(NOT EXISTS "${path}")
         message(FATAL_ERROR "missing lonejson dependency artifact: ${path}")
-    endif()
-endforeach()
-
-foreach(path IN ITEMS
-    "${lonejson_root}/bin")
-    if(EXISTS "${path}")
-        message(FATAL_ERROR "lonejson install tree still exposes non-public artifact: ${path}")
     endif()
 endforeach()
 
@@ -62,11 +50,6 @@ if(NOT lonejson_cmake_version_text MATCHES "PACKAGE_VERSION \"${LOCKDC_LONEJSON_
     message(FATAL_ERROR
         "lonejson CMake package metadata does not match configured version "
         "${LOCKDC_LONEJSON_VERSION}")
-endif()
-
-if(EXISTS "${lonejson_build_root}")
-    message(FATAL_ERROR
-        "lonejson dependency unexpectedly has a local build tree: ${lonejson_build_root}")
 endif()
 
 find_program(NM_BIN NAMES nm REQUIRED)

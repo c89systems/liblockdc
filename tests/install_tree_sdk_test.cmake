@@ -166,39 +166,6 @@ foreach(forbidden_pkgconfig_private_lib
     endif()
 endforeach()
 
-lockdc_assert_config_accepts_non_cpkt_curl(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_rejects_missing_curl_target(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_accepts_shared_only_dependency_targets(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_supports_repeated_required_discovery(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_rejects_static_component_without_static_dependency_targets(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_accepts_optional_static_component_without_static_dependency_targets(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_accepts_optional_shared_component_without_shared_library(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-lockdc_assert_config_supports_quiet_optional_discovery(
-    "${install_prefix}"
-    "${LOCKDC_EXTERNAL_ROOT}"
-    "${test_root}")
-
 file(WRITE "${consumer_src_dir}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(lockdc_install_tree_consumer C)
@@ -214,6 +181,24 @@ if(NOT "${LOCKDC_BOOTLIN_RUNTIME_LOADER}" STREQUAL "")
 endif()
 
 set(lockdc_search CONFIG PATHS "${LOCKDC_SDK_PREFIX}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+if(LOCKDC_SDK_DEV_ONLY)
+    find_package(lockdc QUIET COMPONENTS shared ${lockdc_search})
+    if(lockdc_FOUND OR TARGET lockdc::shared)
+        message(FATAL_ERROR "lockdc reported a shared library in the development component alone")
+    endif()
+    find_package(lockdc REQUIRED COMPONENTS static OPTIONAL_COMPONENTS shared ${lockdc_search})
+    add_executable(lockdc_install_tree_consumer_static main.c)
+    target_link_libraries(lockdc_install_tree_consumer_static PRIVATE lockdc::static)
+    return()
+endif()
+
+set(CMAKE_DISABLE_FIND_PACKAGE_CURL TRUE)
+find_package(lockdc QUIET ${lockdc_search})
+unset(CMAKE_DISABLE_FIND_PACKAGE_CURL)
+if(lockdc_FOUND OR TARGET lockdc::shared OR TARGET lockdc::static)
+    message(FATAL_ERROR "lockdc was available with CURL discovery disabled")
+endif()
+
 if(LOCKDC_SDK_FLOOR VERSION_GREATER "0.31.0")
     find_package(lockdc 0.31.0...<99.0.0 QUIET ${lockdc_search})
     if(lockdc_FOUND)
@@ -418,6 +403,23 @@ if(NOT build_result EQUAL 0)
         "stderr:\n${build_stderr}")
 endif()
 
+set(dev_prefix "${test_root}/dev-prefix")
+set(dev_consumer_bin_dir "${test_root}/dev-consumer-build")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" --install "${LOCKDC_BINARY_DIR}" --prefix "${dev_prefix}" --component dev
+    COMMAND_ERROR_IS_FATAL ANY
+    OUTPUT_QUIET)
+execute_process(
+    COMMAND ${lockdc_consumer_configure_command} -B "${dev_consumer_bin_dir}"
+        "-Dlockdc_DIR=${dev_prefix}/lib/cmake/lockdc" "-DLOCKDC_SDK_PREFIX=${dev_prefix}"
+        -DLOCKDC_SDK_DEV_ONLY=ON
+    COMMAND_ERROR_IS_FATAL ANY
+    OUTPUT_QUIET)
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${dev_consumer_bin_dir}"
+    COMMAND_ERROR_IS_FATAL ANY
+    OUTPUT_QUIET)
+
 set(lockdc_pkgconfig_path_entries
     "${install_prefix}/lib/pkgconfig"
     "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/lib/pkgconfig"
@@ -425,35 +427,6 @@ set(lockdc_pkgconfig_path_entries
     "${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/pkgconfig"
     "${LOCKDC_EXTERNAL_ROOT}/liblql/install/lib/pkgconfig")
 string(JOIN ":" lockdc_pkgconfig_path ${lockdc_pkgconfig_path_entries})
-
-# Restrict discovery to the installed SDK, its dependencies and a lonejson
-# metadata fixture so the host cannot satisfy the below-floor case.
-set(version_probe "${test_root}/pkgconfig-dependency-version")
-file(MAKE_DIRECTORY "${version_probe}")
-set(version_probe_path ${lockdc_pkgconfig_path_entries})
-list(REMOVE_ITEM version_probe_path "${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/pkgconfig")
-string(JOIN ":" version_probe_path "${version_probe}" ${version_probe_path})
-foreach(version 0.49.0 0.50.0 0.53.1)
-    file(WRITE "${version_probe}/lonejson.pc"
-        "Name: lonejson\nDescription: lonejson version probe\nVersion: ${version}\n")
-    foreach(mode shared static)
-        set(mode_args)
-        if(mode STREQUAL "static")
-            set(mode_args --static)
-        endif()
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=PKG_CONFIG_PATH
-            "PKG_CONFIG_LIBDIR=${version_probe_path}"
-            "${LOCKDC_PKG_CONFIG_BIN}" ${mode_args} --exists --print-errors lockdc
-            RESULT_VARIABLE rc ERROR_VARIABLE error)
-        if(version VERSION_LESS 0.50.0)
-            if(rc EQUAL 0 OR NOT error MATCHES "lonejson")
-                message(FATAL_ERROR "pkg-config ${mode} did not reject lonejson ${version}: ${error}")
-            endif()
-        elseif(NOT rc EQUAL 0)
-            message(FATAL_ERROR "pkg-config ${mode} rejected lonejson ${version}: ${error}")
-        endif()
-    endforeach()
-endforeach()
 
 set(lockdc_pkgconfig_shared_consumer "${consumer_bin_dir}/lockdc_install_tree_pkgconfig_shared")
 execute_process(

@@ -49,6 +49,7 @@
 #define LC_POUCH_STATE_PAYLOAD_FLAG_STAGED_DELETE 4U
 #define LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK 8U
 #define LC_POUCH_STATE_PAYLOAD_FLAG_RETENTION 16U
+#define LC_POUCH_STATE_PAYLOAD_FLAG_COMMIT_TIME 32U
 #define LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE 256U
 #define LC_POUCH_STATE_SHARED_FORCE_AFTER_SKIPS 64UL
 #define LC_POUCH_STATE_BODY_CACHE_MAX_BYTES (16U * 1024U * 1024U)
@@ -124,6 +125,27 @@ static int lc_pouch_state_retention_publish(lc_pouch *pouch, const char *ns,
   if (rc == LC_OK && *out > 0 && !lc_pouch_state_key_is_staged(key)) {
     rc = lc_pouch_retention_hint_ensure(pouch, ns, error);
   }
+  return rc;
+}
+
+static int lc_pouch_state_finish_write_retention(
+    lc_pouch *pouch, const char *ns, const char *key,
+    lc_pouch_unix_seconds *retention, lc_pouch_unix_seconds *committed_at_unix,
+    lc_error *error) {
+  int rc = LC_OK;
+  if (*committed_at_unix) {
+    rc = lc_pouch_now_unix(committed_at_unix, error);
+    if (rc == LC_OK && *committed_at_unix <= 0)
+      rc = lc_error_set(error, LC_ERR_INVALID, 0L,
+                        "pouch commit requires a positive wall clock", NULL,
+                        NULL, "pouch");
+    if (rc == LC_OK)
+      rc = lc_pouch_retention_resolve(*retention, *committed_at_unix, retention,
+                                      error);
+  }
+  if (rc == LC_OK)
+    rc = lc_pouch_state_retention_publish(pouch, ns, key, *retention, retention,
+                                          error);
   return rc;
 }
 
@@ -1956,6 +1978,7 @@ typedef struct lc_pouch_state_cache_record {
   uint64_t bytes;
   uint64_t cipher_bytes;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds committed_at_unix;
   /* Zero disables expiry; positive values are Unix deadlines; negative
    * values are transaction-staged durations pending commit. */
   lc_pouch_unix_seconds retention;
@@ -2055,6 +2078,7 @@ typedef struct lc_pouch_state_read_many_snapshot {
   uint64_t bytes;
   uint64_t cipher_bytes;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds committed_at_unix;
   /* Zero disables expiry; positive values are Unix deadlines; negative
    * values are transaction-staged durations pending commit. */
   lc_pouch_unix_seconds retention;
@@ -2081,6 +2105,7 @@ typedef struct lc_pouch_state_scan_body_snapshot {
   uint64_t bytes;
   uint64_t cipher_bytes;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds committed_at_unix;
   /* Zero disables expiry; positive values are Unix deadlines; negative
    * values are transaction-staged durations pending commit. */
   lc_pouch_unix_seconds retention;
@@ -3769,6 +3794,7 @@ static int lc_pouch_state_metadata_append_entry_copy(
   destination->has_query_index_seq = source->has_query_index_seq;
   destination->bytes = source->bytes;
   destination->cipher_bytes = source->cipher_bytes;
+  destination->committed_at_unix = source->committed_at_unix;
   destination->retention = source->retention;
   destination->has_query_hidden = source->has_query_hidden;
   destination->query_hidden = source->query_hidden;
@@ -4393,6 +4419,7 @@ static int lc_pouch_state_scan_body_snapshot_append(
     snapshot->body_cache = record->body_cache;
   }
   snapshot->updated_at_unix = record->updated_at_unix;
+  snapshot->committed_at_unix = record->committed_at_unix;
   snapshot->retention = record->retention;
   snapshot->has_query_hidden = record->has_query_hidden;
   snapshot->query_hidden = record->query_hidden;
@@ -4509,6 +4536,7 @@ static int lc_pouch_state_scan_body_snapshot_open_result(
         current.bytes = snapshot->bytes;
         current.cipher_bytes = snapshot->cipher_bytes;
         current.updated_at_unix = snapshot->updated_at_unix;
+        current.committed_at_unix = snapshot->committed_at_unix;
         current.retention = snapshot->retention;
         current.has_query_hidden = snapshot->has_query_hidden;
         current.query_hidden = snapshot->query_hidden;
@@ -4569,6 +4597,7 @@ static int lc_pouch_state_scan_body_snapshot_open_result(
   out->bytes = snapshot->bytes;
   out->cipher_bytes = snapshot->cipher_bytes;
   out->updated_at_unix = snapshot->updated_at_unix;
+  out->committed_at_unix = snapshot->committed_at_unix;
   out->retention = snapshot->retention;
   out->has_query_hidden = snapshot->has_query_hidden;
   out->query_hidden = snapshot->query_hidden;
@@ -4722,6 +4751,7 @@ static int lc_pouch_state_read_many_snapshot_from_entry(
     snapshot->bytes = current->bytes;
     snapshot->cipher_bytes = current->cipher_bytes;
     snapshot->updated_at_unix = current->updated_at_unix;
+    snapshot->committed_at_unix = current->committed_at_unix;
     snapshot->retention = current->retention;
     snapshot->has_query_hidden = current->has_query_hidden;
     snapshot->query_hidden = current->query_hidden;
@@ -4846,6 +4876,7 @@ static int lc_pouch_state_read_many_snapshot_from_entry(
   snapshot->bytes = current->bytes;
   snapshot->cipher_bytes = current->cipher_bytes;
   snapshot->updated_at_unix = current->updated_at_unix;
+  snapshot->committed_at_unix = current->committed_at_unix;
   snapshot->retention = current->retention;
   snapshot->has_query_hidden = current->has_query_hidden;
   snapshot->query_hidden = current->query_hidden;
@@ -6029,6 +6060,7 @@ static int lc_pouch_state_cache_apply_entry(lc_pouch *pouch,
   record->bytes = entry->bytes;
   record->cipher_bytes = entry->cipher_bytes;
   record->updated_at_unix = entry->updated_at_unix;
+  record->committed_at_unix = entry->committed_at_unix;
   record->retention = entry->retention;
   record->has_query_hidden = entry->has_query_hidden;
   record->query_hidden = entry->query_hidden;
@@ -6110,6 +6142,7 @@ static int lc_pouch_state_entry_from_cache_record(
   out->bytes = record->bytes;
   out->cipher_bytes = record->cipher_bytes;
   out->updated_at_unix = record->updated_at_unix;
+  out->committed_at_unix = record->committed_at_unix;
   out->retention = record->retention;
   out->has_query_hidden = record->has_query_hidden;
   out->query_hidden = record->query_hidden;
@@ -6146,6 +6179,7 @@ static void lc_pouch_state_entry_borrow_cache_record(
   out->bytes = record->bytes;
   out->cipher_bytes = record->cipher_bytes;
   out->updated_at_unix = record->updated_at_unix;
+  out->committed_at_unix = record->committed_at_unix;
   out->retention = record->retention;
   out->has_query_hidden = record->has_query_hidden;
   out->query_hidden = record->query_hidden;
@@ -7677,8 +7711,9 @@ static int lc_pouch_state_encode_payload_meta_into(
     const char *payload_context, const unsigned char *metadata,
     size_t metadata_length, size_t descriptor_reserve, int has_query_hidden,
     int query_hidden, int staged_delete_marker, lc_pouch_unix_seconds retention,
-    unsigned char *reserved, size_t reserved_length, unsigned char **out,
-    size_t *out_length, lc_error *error) {
+    lc_pouch_unix_seconds committed_at_unix, unsigned char *reserved,
+    size_t reserved_length, unsigned char **out, size_t *out_length,
+    lc_error *error) {
   char ref_container[64];
   uint64_t ref_record_offset;
   uint64_t ref_offset;
@@ -7746,7 +7781,8 @@ static int lc_pouch_state_encode_payload_meta_into(
                         "pouch state metadata field exceeds local limit", NULL,
                         NULL, "pouch");
   }
-  metadata_trailer_len = 4U + metadata_length + (retention != 0 ? 8U : 0U);
+  metadata_trailer_len = 4U + metadata_length + (retention != 0 ? 8U : 0U) +
+                         (committed_at_unix > 0 ? 8U : 0U);
   length = LC_POUCH_STATE_PAYLOAD_META_FIXED_BYTES + content_type_len +
            etag_len + descriptor_capacity + ref_container_len +
            payload_context_len + metadata_trailer_len +
@@ -7811,6 +7847,11 @@ static int lc_pouch_state_encode_payload_meta_into(
   }
   if (retention != 0) {
     lc_pouch_state_put64(cursor, (uint64_t)retention);
+    cursor += 8U;
+  }
+  if (committed_at_unix > 0) {
+    meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_COMMIT_TIME;
+    lc_pouch_state_put64(cursor, (uint64_t)committed_at_unix);
   }
   lc_pouch_state_put64(meta + length - LC_POUCH_STATE_INDEX_TRAILER_BYTES, 0U);
   lc_pouch_state_put32(meta + length - LC_POUCH_STATE_INDEX_TRAILER_BYTES + 8U,
@@ -7829,12 +7870,14 @@ static int lc_pouch_state_encode_payload_meta(
     const char *payload_context, const unsigned char *metadata,
     size_t metadata_length, size_t descriptor_reserve, int has_query_hidden,
     int query_hidden, int staged_delete_marker, lc_pouch_unix_seconds retention,
-    unsigned char **out, size_t *out_length, lc_error *error) {
+    lc_pouch_unix_seconds committed_at_unix, unsigned char **out,
+    size_t *out_length, lc_error *error) {
   return lc_pouch_state_encode_payload_meta_into(
       allocator, version, updated_at_unix, plain_bytes, stored_bytes,
       content_type, etag, descriptor, payload_span, payload_context, metadata,
       metadata_length, descriptor_reserve, has_query_hidden, query_hidden,
-      staged_delete_marker, retention, NULL, 0, out, out_length, error);
+      staged_delete_marker, retention, committed_at_unix, NULL, 0, out,
+      out_length, error);
 }
 
 static uint64_t lc_pouch_state_delete_bytes(uint64_t key, uint64_t etag) {
@@ -8206,6 +8249,24 @@ payload_ref_decoded:
   rc = lc_pouch_state_decode_retention_meta(
       meta, meta_len, consumed_len, lc_pouch_state_key_is_staged(entry->key),
       &entry->retention, error);
+  if (rc == LC_OK && (meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_COMMIT_TIME)) {
+    size_t trailer_offset;
+    int has_query_sequence;
+    size_t offset =
+        consumed_len +
+        ((meta[60] & LC_POUCH_STATE_PAYLOAD_FLAG_RETENTION) ? 8U : 0U);
+
+    rc = lc_pouch_state_meta_trailer(meta, meta_len, &trailer_offset,
+                                     &has_query_sequence, error);
+    if (rc == LC_OK && offset <= trailer_offset &&
+        trailer_offset - offset >= 8U)
+      entry->committed_at_unix = lc_pouch_state_decode_unix_seconds(
+          lc_pouch_state_get64(meta + offset));
+    if (rc == LC_OK && entry->committed_at_unix <= 0)
+      rc = lc_error_set(error, LC_ERR_PROTOCOL, 0L,
+                        "pouch state commit timestamp is invalid", NULL, NULL,
+                        "pouch");
+  }
   if (rc != LC_OK) {
     lc_pouch_state_entry_cleanup(allocator, entry);
     return rc;
@@ -8796,7 +8857,7 @@ static int lc_pouch_state_record_append_inner(
       request->payload_context, request->metadata, request->metadata_length,
       LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, request->has_query_hidden,
       request->query_hidden, request->staged_delete_marker, request->retention,
-      &meta, &meta_length, error);
+      request->committed_at_unix, &meta, &meta_length, error);
   base_metadata = meta_length;
   if (rc == LC_OK && expected && expected->has_query_index_seq)
     rc = lc_pouch_state_meta_set_index_sequences(
@@ -8866,8 +8927,9 @@ static int lc_pouch_state_record_append_inner(
         &record.payload_span, request->payload_context, request->metadata,
         request->metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
         request->has_query_hidden, request->query_hidden,
-        request->staged_delete_marker, request->retention, meta, base_metadata,
-        &meta, &meta_length, error);
+        request->staged_delete_marker, request->retention,
+        request->committed_at_unix, meta, base_metadata, &meta, &meta_length,
+        error);
   if (rc == LC_OK) {
     if (expected && expected->has_query_index_seq)
       rc = lc_pouch_state_meta_set_index_sequences(
@@ -9070,7 +9132,7 @@ int lc_pouch_state_record_recode_bound(const lc_allocator *allocator,
       entry->metadata, entry->metadata_length,
       LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, entry->has_query_hidden,
       entry->query_hidden, entry->staged_delete_marker, entry->retention,
-      &metadata, &length, error);
+      entry->committed_at_unix, &metadata, &length, error);
   if (rc == LC_OK)
     rc = lc_pouch_state_meta_set_index_sequences(
         allocator, &metadata, &length, entry->index_seq,
@@ -11807,6 +11869,7 @@ static int lc_pouch_state_read_result_from_entry(
     out->bytes = current->bytes;
     out->cipher_bytes = current->cipher_bytes;
     out->updated_at_unix = current->updated_at_unix;
+    out->committed_at_unix = current->committed_at_unix;
     out->retention = current->retention;
     out->has_query_hidden = current->has_query_hidden;
     out->query_hidden = current->query_hidden;
@@ -11871,6 +11934,7 @@ static int lc_pouch_state_read_result_from_cache_record(
   out->bytes = record->bytes;
   out->cipher_bytes = record->cipher_bytes;
   out->updated_at_unix = record->updated_at_unix;
+  out->committed_at_unix = record->committed_at_unix;
   out->retention = record->retention;
   out->has_query_hidden = record->has_query_hidden;
   out->query_hidden = record->query_hidden;
@@ -11941,7 +12005,7 @@ static int lc_pouch_state_snapshot_encode(
         record->descriptor, span, record->payload_context, record->metadata,
         record->metadata_length, reserve, record->has_query_hidden,
         record->query_hidden, record->staged_delete_marker, record->retention,
-        meta, length, error);
+        record->committed_at_unix, meta, length, error);
     if (rc == LC_OK &&
         (type == LC_POUCH_STATE_RECORD_STATE_LINK ||
          type == LC_POUCH_STATE_RECORD_STATE_META) &&
@@ -13075,7 +13139,7 @@ static int lc_pouch_state_cache_apply_write(
     lc_pouch_unix_seconds updated_at_unix, int has_query_hidden,
     int query_hidden, int staged_delete_marker, int found,
     unsigned char record_type, lc_pouch_unix_seconds retention,
-    uint64_t lifetime) {
+    lc_pouch_unix_seconds committed_at_unix, uint64_t lifetime) {
   lc_pouch_namespace_logstore *cache;
   lc_pouch_state_entry entry;
   lc_error ignored;
@@ -13102,6 +13166,7 @@ static int lc_pouch_state_cache_apply_write(
   entry.bytes = bytes;
   entry.cipher_bytes = cipher_bytes;
   entry.updated_at_unix = updated_at_unix;
+  entry.committed_at_unix = committed_at_unix;
   entry.retention = retention;
   entry.has_query_hidden = has_query_hidden;
   entry.query_hidden = query_hidden;
@@ -13218,7 +13283,10 @@ static int lc_pouch_state_append_record(
       &pouch->allocator, version, updated_at_unix, bytes, cipher_bytes,
       content_type, etag, descriptor, payload_span, payload_context, metadata,
       metadata_length, 0U, has_query_hidden, query_hidden, staged_delete_marker,
-      retention, &meta, &meta_len, error);
+      retention,
+      prior && payload_span && payload_span->present ? prior->committed_at_unix
+                                                     : 0,
+      &meta, &meta_len, error);
   if (rc == LC_OK) {
     rc = lc_pouch_state_meta_set_index_sequences(
         &pouch->allocator, &meta, &meta_len, 0UL, query_index_seq, error);
@@ -13258,7 +13326,7 @@ static void lc_pouch_state_finish_stage_cache(
     (void)lc_pouch_state_cache_apply_write(
         pouch, ns, manifest, key, NULL, etag, NULL, NULL, NULL, 0U, version,
         0UL, 0UL, NULL, updated_at, 0, 0, 0, 0,
-        LC_POUCH_STATE_RECORD_STATE_DELETE, 0, lifetime);
+        LC_POUCH_STATE_RECORD_STATE_DELETE, 0, 0, lifetime);
 }
 
 static int lc_pouch_state_append_staged_commit_batch(
@@ -13332,8 +13400,8 @@ static int lc_pouch_state_append_staged_commit_batch(
         staged->cipher_bytes, staged->content_type, staged->etag,
         committed_descriptor, &staged->payload_span, staged->payload_context,
         metadata, metadata_length, 0U, staged->has_query_hidden,
-        staged->query_hidden, 0, staged->retention, &link_meta, &link_meta_len,
-        error);
+        staged->query_hidden, 0, staged->retention, staged->committed_at_unix,
+        &link_meta, &link_meta_len, error);
   }
   if (rc == LC_OK && object_record) {
     link_meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
@@ -13512,8 +13580,17 @@ static int lc_pouch_state_append_staged_delete_commit_batch(
     items[item_count].meta = staged_delete_meta;
     items[item_count].meta_len = staged_delete_meta_len;
     ++item_count;
-    rc = lc_pouch_state_append_binary_records(pouch, ns, manifest, items,
-                                              item_count, error);
+    /* A completed delete must leave work discoverable even if the worker has
+     * never run. Select the hint before publishing the committed tombstone,
+     * while namespace authority keeps a peer from clearing it. */
+    if (delete_committed && pouch->storage.ops &&
+        pouch->storage.ops->maintenance) {
+      rc = pouch->storage.ops->maintenance->hint_ensure(
+          pouch->storage.context, ns, LC_POUCH_STORAGE_WORK_TERMINAL, error);
+    }
+    if (rc == LC_OK)
+      rc = lc_pouch_state_append_binary_records(pouch, ns, manifest, items,
+                                                item_count, error);
     if (rc == LC_OK)
       lc_pouch_state_finish_stage_cache(
           pouch, ns, manifest, staged_key, staged_etag, discard_version,
@@ -13581,7 +13658,7 @@ static int lc_pouch_state_commit_staged_delete_locked(
         version, 0UL, 0UL, NULL, updated_at_unix, 0, 0, 0, 0,
         object_record ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
                       : LC_POUCH_STATE_RECORD_STATE_DELETE,
-        0, committed->lifetime);
+        0, 0, committed->lifetime);
   }
   if (rc == LC_OK && delete_committed) {
     out->etag = etag;
@@ -13760,7 +13837,7 @@ static int lc_pouch_state_recover_staged_decisions_locked(lc_pouch *pouch,
       (void)lc_pouch_state_cache_apply_write(
           pouch, ns, &manifest, decision->staged_key, NULL, decision->etag,
           NULL, NULL, NULL, 0U, tombstone_version, 0UL, 0UL, NULL,
-          updated_at_unix, 0, 0, 0, 0, LC_POUCH_STATE_RECORD_STATE_DELETE, 0,
+          updated_at_unix, 0, 0, 0, 0, LC_POUCH_STATE_RECORD_STATE_DELETE, 0, 0,
           staged.lifetime);
       recovered_count++;
     }
@@ -13977,7 +14054,7 @@ static int lc_pouch_state_write_delete_intent(
   }
   rc = lc_pouch_state_encode_payload_meta(
       &pouch->allocator, version, updated, 0, 0, content_type, etag, NULL, NULL,
-      NULL, metadata, metadata_length, 0, has_hidden, hidden, 1, retention,
+      NULL, metadata, metadata_length, 0, has_hidden, hidden, 1, retention, 0,
       &meta, &length, error);
   if (rc == LC_OK && options->object_record)
     meta[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;
@@ -14009,7 +14086,7 @@ static int lc_pouch_state_write_delete_intent(
         metadata_length, version, 0, 0, NULL, updated, has_hidden, hidden, 1, 1,
         options->object_record ? LC_POUCH_STATE_RECORD_OBJECT_PUT
                                : LC_POUCH_STATE_RECORD_STATE_META,
-        retention, lifetime);
+        retention, 0, lifetime);
     out->etag = etag;
     etag = NULL;
     out->index_seq = index;
@@ -14078,6 +14155,7 @@ static int lc_pouch_state_write_resolved_locked(
   size_t materialized_stored_len;
   lc_pouch_unix_seconds updated_at_unix;
   lc_pouch_unix_seconds retention;
+  lc_pouch_unix_seconds committed_at_unix;
   int has_query_hidden;
   int query_hidden;
   int staged_delete_marker;
@@ -14250,6 +14328,10 @@ static int lc_pouch_state_write_resolved_locked(
                   : 1UL;
   }
   updated_at_unix = lc_pouch_maintenance_now_seconds();
+  /* Reserve the optional field in the private prefix. Sample the commit
+   * clock after the source has finished, before publishing the record. */
+  committed_at_unix = !lc_pouch_state_key_is_staged(key) &&
+                      !(options && options->object_record);
   etag = NULL;
   retention = options != NULL && options->has_retention ? options->retention
                                                         : current.retention;
@@ -14410,6 +14492,7 @@ static int lc_pouch_state_write_resolved_locked(
       preview.record_type = put_record_type;
       preview.version = version;
       preview.updated_at_unix = updated_at_unix;
+      preview.committed_at_unix = committed_at_unix;
       preview.bytes = bytes;
       preview.cipher_bytes = cipher_bytes;
       preview.content_type = (char *)content_type;
@@ -14448,7 +14531,7 @@ static int lc_pouch_state_write_resolved_locked(
           placeholder_etag, NULL, &preview.payload_span, payload_context,
           metadata, metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
           has_query_hidden, query_hidden, staged_delete_marker, retention,
-          &admission.metadata, &length, error);
+          committed_at_unix, &admission.metadata, &length, error);
       if (rc == LC_OK)
         rc = lc_pouch_state_meta_set_index_sequences(
             &pouch->allocator, &admission.metadata, &length, 0UL,
@@ -14666,8 +14749,8 @@ append_ready:
       &pouch->allocator, version, updated_at_unix, 0UL, 0UL, content_type,
       placeholder_etag, NULL, &payload_span, payload_context, metadata,
       metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
-      has_query_hidden, query_hidden, staged_delete_marker, retention, &meta,
-      &meta_len, error);
+      has_query_hidden, query_hidden, staged_delete_marker, retention,
+      committed_at_unix, &meta, &meta_len, error);
   if (rc == LC_OK) {
     rc = lc_pouch_state_meta_set_index_sequences(
         &pouch->allocator, &meta, &meta_len, 0UL, query_index_seq, error);
@@ -14720,8 +14803,8 @@ append_ready:
     }
     updated_at_unix = lc_pouch_maintenance_now_seconds();
     if (rc == LC_OK) {
-      rc = lc_pouch_state_retention_publish(pouch, ns, key, retention,
-                                            &retention, error);
+      rc = lc_pouch_state_finish_write_retention(pouch, ns, key, &retention,
+                                                 &committed_at_unix, error);
     }
     if (rc == LC_OK) {
       lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
@@ -14735,7 +14818,7 @@ append_ready:
           content_type, etag, descriptor, &payload_span, payload_context,
           metadata, metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
           has_query_hidden, query_hidden, staged_delete_marker, retention,
-          &final_meta, &final_meta_len, error);
+          committed_at_unix, &final_meta, &final_meta_len, error);
       if (rc == LC_OK) {
         rc = lc_pouch_state_meta_set_index_sequences(
             &pouch->allocator, &final_meta, &final_meta_len, 0UL,
@@ -14860,8 +14943,8 @@ append_ready:
     }
     updated_at_unix = lc_pouch_maintenance_now_seconds();
     if (rc == LC_OK) {
-      rc = lc_pouch_state_retention_publish(pouch, ns, key, retention,
-                                            &retention, error);
+      rc = lc_pouch_state_finish_write_retention(pouch, ns, key, &retention,
+                                                 &committed_at_unix, error);
     }
     if (rc == LC_OK) {
       lc_pouch_state_payload_span_cleanup(&pouch->allocator, &payload_span);
@@ -14875,7 +14958,7 @@ append_ready:
           content_type, etag, descriptor, &payload_span, payload_context,
           metadata, metadata_length, LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
           has_query_hidden, query_hidden, staged_delete_marker, retention,
-          &final_meta, &final_meta_len, error);
+          committed_at_unix, &final_meta, &final_meta_len, error);
       if (rc == LC_OK) {
         rc = lc_pouch_state_meta_set_index_sequences(
             &pouch->allocator, &final_meta, &final_meta_len, 0UL,
@@ -15001,7 +15084,7 @@ append_finish:
         payload_context, metadata, metadata_length, version, bytes,
         cipher_bytes, descriptor, updated_at_unix, has_query_hidden,
         query_hidden, staged_delete_marker, 1, put_record_type, retention,
-        lc_pouch_state_body_lifetime(&current, index_seq));
+        committed_at_unix, lc_pouch_state_body_lifetime(&current, index_seq));
   }
   if (rc == LC_OK) {
     out->etag = etag;
@@ -15426,7 +15509,8 @@ static void lc_pouch_state_metadata_append_process(
           request->current->payload_context, metadata, metadata_length, 0U,
           request->has_query_hidden, request->query_hidden,
           request->current->staged_delete_marker, request->retention,
-          &items[index].meta, &items[index].meta_len, &batch_error);
+          request->current->committed_at_unix, &items[index].meta,
+          &items[index].meta_len, &batch_error);
       if (rc != LC_OK) {
         break;
       }
@@ -15499,7 +15583,7 @@ static void lc_pouch_state_metadata_append_process(
             request->has_query_hidden, request->query_hidden,
             request->current->staged_delete_marker, 1,
             LC_POUCH_STATE_RECORD_STATE_META, request->retention,
-            request->current->lifetime);
+            request->current->committed_at_unix, request->current->lifetime);
         request->rc = LC_OK;
       } else {
         lc_pouch_state_write_result_cleanup(&pouch->allocator, request->out);
@@ -16254,7 +16338,7 @@ static int lc_pouch_state_update_metadata_from_current_locked(
         version, current->bytes, current->cipher_bytes, current->descriptor,
         updated_at_unix, has_query_hidden, query_hidden,
         current->staged_delete_marker, 1, LC_POUCH_STATE_RECORD_STATE_META,
-        out->retention, current->lifetime);
+        out->retention, current->committed_at_unix, current->lifetime);
   }
   if (rc != LC_OK) {
     lc_pouch_state_write_result_cleanup(&pouch->allocator, out);
@@ -16681,7 +16765,7 @@ lc_pouch_state_delete_locked(lc_pouch *pouch, const char *ns, const char *key,
         options != NULL && options->object_record
             ? LC_POUCH_STATE_RECORD_OBJECT_DELETE
             : current.record_type,
-        0, current.lifetime);
+        0, 0, current.lifetime);
   }
   if (rc == LC_OK) {
     out->etag = etag;
@@ -17311,7 +17395,7 @@ static int lc_pouch_state_stage_metadata_prepared_locked(void *context,
           logical_version, current->bytes, current->cipher_bytes,
           staged_descriptor, updated_at_unix, has_query_hidden, query_hidden,
           current->staged_delete_marker, 1, LC_POUCH_STATE_RECORD_STATE_META,
-          stage->out->retention,
+          stage->out->retention, current->committed_at_unix,
           current->payload_span.present
               ? lc_pouch_state_body_lifetime(&staged,
                                              manifest.state_max_version)
@@ -17368,6 +17452,20 @@ int lc_pouch_state_stage_metadata_prepared(
       error);
 }
 
+static void
+lc_pouch_state_note_committed_time(lc_pouch_state_entry *staged,
+                                   const lc_pouch_state_entry *previous,
+                                   lc_pouch_unix_seconds decided_at) {
+  if (!staged->payload_span.present)
+    staged->committed_at_unix = 0;
+  else if (staged->record_type == LC_POUCH_STATE_RECORD_STATE_META &&
+           previous->payload_span.present &&
+           staged->version == previous->version)
+    staged->committed_at_unix = previous->committed_at_unix;
+  else
+    staged->committed_at_unix = decided_at > 0 ? decided_at : 0;
+}
+
 static int lc_pouch_state_promote_staged_locked(
     lc_pouch *pouch, const char *ns, const char *key, const char *txn_id,
     const char *expected_committed_etag, lc_pouch_state_write_result *out,
@@ -17387,6 +17485,7 @@ static int lc_pouch_state_promote_staged_locked(
   const unsigned char *promoted_metadata;
   size_t promoted_metadata_length;
   lc_pouch_unix_seconds updated_at_unix;
+  lc_pouch_unix_seconds commit_at_unix;
   unsigned char committed_record_type;
   int query_index_guard_started;
   int rc;
@@ -17482,10 +17581,13 @@ static int lc_pouch_state_promote_staged_locked(
    * committed document version. */
   version = staged.version;
   updated_at_unix = lc_pouch_maintenance_now_seconds();
-  rc = lc_pouch_state_retention_commit(staged.retention, 0, &staged.retention,
-                                       error);
+  rc = lc_pouch_now_unix(&commit_at_unix, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_retention_commit(staged.retention, commit_at_unix,
+                                         &staged.retention, error);
   if (rc != LC_OK)
     goto cleanup;
+  lc_pouch_state_note_committed_time(&staged, &committed, commit_at_unix);
   rc = lc_pouch_state_retention_publish(pouch, ns, key, staged.retention,
                                         &staged.retention, error);
   if (rc != LC_OK)
@@ -17513,7 +17615,7 @@ static int lc_pouch_state_promote_staged_locked(
       : lc_pouch_state_record_type_is_object(staged.record_type)
           ? LC_POUCH_STATE_RECORD_OBJECT_PUT
           : LC_POUCH_STATE_RECORD_STATE_PUT,
-      staged.retention,
+      staged.retention, staged.committed_at_unix,
       staged.payload_span.present
           ? lc_pouch_state_body_lifetime(&committed, committed_index_seq)
           : committed.lifetime);
@@ -17705,10 +17807,14 @@ int lc_pouch_state_commit_staged_locked(lc_pouch *pouch, const char *ns,
    * committed document version. */
   version = staged.version;
   updated_at_unix = lc_pouch_maintenance_now_seconds();
-  rc = lc_pouch_state_retention_commit(staged.retention, commit_at_unix,
-                                       &staged.retention, error);
+  if (commit_at_unix == 0)
+    rc = lc_pouch_now_unix(&commit_at_unix, error);
+  if (rc == LC_OK)
+    rc = lc_pouch_state_retention_commit(staged.retention, commit_at_unix,
+                                         &staged.retention, error);
   if (rc != LC_OK)
     goto cleanup;
+  lc_pouch_state_note_committed_time(&staged, &committed, commit_at_unix);
   rc = lc_pouch_state_retention_publish(pouch, ns, key, staged.retention,
                                         &staged.retention, error);
   if (rc != LC_OK)
@@ -17736,7 +17842,7 @@ int lc_pouch_state_commit_staged_locked(lc_pouch *pouch, const char *ns,
       : lc_pouch_state_record_type_is_object(staged.record_type)
           ? LC_POUCH_STATE_RECORD_OBJECT_PUT
           : LC_POUCH_STATE_RECORD_STATE_PUT,
-      staged.retention,
+      staged.retention, staged.committed_at_unix,
       staged.payload_span.present
           ? lc_pouch_state_body_lifetime(&committed, committed_index_seq)
           : committed.lifetime);
@@ -18031,6 +18137,7 @@ static int lc_pouch_state_read_internal(lc_pouch *pouch, const char *ns,
         out->bytes = current.bytes;
         out->cipher_bytes = current.cipher_bytes;
         out->updated_at_unix = current.updated_at_unix;
+        out->committed_at_unix = current.committed_at_unix;
         out->retention = current.retention;
         out->has_query_hidden = current.has_query_hidden;
         out->query_hidden = current.query_hidden;
@@ -18418,6 +18525,7 @@ static int lc_pouch_state_read_many_internal(
         read_result.bytes = snapshots[index].bytes;
         read_result.cipher_bytes = snapshots[index].cipher_bytes;
         read_result.updated_at_unix = snapshots[index].updated_at_unix;
+        read_result.committed_at_unix = snapshots[index].committed_at_unix;
         read_result.retention = snapshots[index].retention;
         read_result.has_query_hidden = snapshots[index].has_query_hidden;
         read_result.query_hidden = snapshots[index].query_hidden;
@@ -19321,7 +19429,7 @@ static int lc_pouch_collection_writer_start(lc_pouch_collection_writer *writer,
                                                         : NULL,
         &span, record->context, binding, binding_length,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
-        0, 0, 0, writer->retention != 0, &writer->metadata, &meta_length,
+        0, 0, 0, writer->retention != 0, 0, &writer->metadata, &meta_length,
         error);
   if (rc == LC_OK)
     meta_length =
@@ -19609,7 +19717,7 @@ int lc_pouch_collection_writer_publish(lc_pouch_collection_writer *writer,
         record->descriptor[0] != '\0' ? record->descriptor : NULL, &span,
         record->context, binding, binding_length,
         record->stream_extents ? 0 : LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE,
-        0, 0, 0, record->retention, writer->metadata,
+        0, 0, 0, record->retention, 0, writer->metadata,
         record->metadata_length + 8U, &meta, &meta_length, error);
   if (rc == LC_OK)
     rc =
@@ -19791,7 +19899,7 @@ int lc_pouch_collection_record_metadata(
         &pouch->allocator, current->position, now, current->bytes,
         current->stored_bytes, "application/json", current->etag,
         current->descriptor, &span, current->context, binding, binding_length,
-        0U, 0, 0, 0, out->retention, &meta, &length, error);
+        0U, 0, 0, 0, out->retention, 0, &meta, &length, error);
   if (rc == LC_OK)
     rc = lc_pouch_state_meta_set_index_seq(meta, length, generation, error);
   if (rc == LC_OK)
@@ -20676,8 +20784,8 @@ static int lc_ps_recode_meta(const lc_allocator *allocator,
       entry->content_type, entry->etag, descriptor, span,
       entry->payload_context, metadata, metadata_length,
       LC_POUCH_STATE_RECORD_DESCRIPTOR_RESERVE, entry->has_query_hidden,
-      entry->query_hidden, entry->staged_delete_marker, entry->retention, meta,
-      length, error);
+      entry->query_hidden, entry->staged_delete_marker, entry->retention,
+      entry->committed_at_unix, meta, length, error);
   if (rc == LC_OK) {
     if (entry->object_link)
       (*meta)[60] |= LC_POUCH_STATE_PAYLOAD_FLAG_OBJECT_LINK;

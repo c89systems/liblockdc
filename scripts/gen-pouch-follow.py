@@ -1,9 +1,6 @@
 """Emit typed forwarding calls for the declared C client receiver.
 
-Run from the repository root:
-  generated=$(set -o pipefail; python3 scripts/gen-pouch-follow.py |
-    clang-format --assume-filename=src/lc_pouch_follow.c) &&
-    printf '%s\n' "$generated" > src/lc_pouch_follow_methods.inc
+Regenerate the checked-in include with the regenerate-pouch-follow CMake target.
 """
 
 import pathlib

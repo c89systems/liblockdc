@@ -29,16 +29,6 @@ unset LD_LIBRARY_PATH
 
 cd "$repo_root"
 
-if [ "${LOCKDC_VALGRIND_DRY_RUN:-0}" = "1" ]; then
-  printf 'preset=%s\n' "$preset"
-  printf 'build_dir=%s\n' "$build_dir"
-  printf 'valgrind=%s\n' "$valgrind_bin"
-  for test_name in "${valgrind_tests[@]}"; do
-    printf 'test=%s\n' "$test_name"
-  done
-  exit 0
-fi
-
 if ! command -v "$valgrind_bin" >/dev/null 2>&1; then
   printf '%s\n' \
     'PKT_DIAGNOSTIC_BEGIN' \

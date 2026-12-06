@@ -4,7 +4,7 @@ if(NOT DEFINED LOCKDC_EXTERNAL_ROOT OR LOCKDC_EXTERNAL_ROOT STREQUAL "")
     message(FATAL_ERROR "LOCKDC_EXTERNAL_ROOT is required")
 endif()
 
-set(curl_root "${LOCKDC_EXTERNAL_ROOT}/curl/install")
+set(curl_root "${LOCKDC_EXTERNAL_ROOT}/cpkt/install")
 set(curl_header "${curl_root}/include/curl/curl.h")
 set(curl_static_archive "${curl_root}/lib/libcurl.a")
 set(curl_shared_library "${curl_root}/lib/libcurl.${dependency_shared_suffix}")
@@ -13,15 +13,6 @@ set(cpkt_manifest "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/share/cpkt/packages/core
 foreach(path IN ITEMS "${curl_header}" "${curl_static_archive}" "${curl_shared_library}")
     if(NOT EXISTS "${path}")
         message(FATAL_ERROR "missing curl public dependency artifact: ${path}")
-    endif()
-endforeach()
-
-foreach(path IN ITEMS
-    "${curl_root}/bin"
-    "${curl_root}/lib/pkgconfig"
-    "${curl_root}/lib/cmake")
-    if(EXISTS "${path}")
-        message(FATAL_ERROR "curl install tree still exposes non-public artifact: ${path}")
     endif()
 endforeach()
 

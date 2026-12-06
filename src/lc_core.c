@@ -2817,6 +2817,7 @@ int lc_client_open_with_pouch_factory(const lc_client_config *config,
   client->pub.watch_queue = lc_client_watch_queue_method;
   client->pub.close = lc_client_close_method;
   if (client->is_pouch) {
+    client->pub.impl = client;
     client->pub.acquire = lc_pouch_client_acquire_method;
     client->pub.acquire_for_update = lc_pouch_client_acquire_for_update_method;
     client->pub.describe = lc_pouch_client_describe_method;

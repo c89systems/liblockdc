@@ -184,10 +184,10 @@ static int collect_resource(void *context, const void *name, size_t length,
     lc_free_with_allocator(NULL, s->label);
     s->label = old->label;
     s->leaf = old->leaf;
-    /* A bounded sweep resumes by logical offset. A peer checkpoint can
-     * refresh the directory without replacing this stream incarnation. */
+    /* A peer checkpoint can refresh the directory without replacing this
+     * stream incarnation. Keep its bounded sweep progress. */
     if (old->binding.target.incarnation == binding->target.incarnation)
-      s->reclaim_cursor = old->reclaim_cursor;
+      s->reclaim = old->reclaim;
   } else {
     s->label->next = d->labels;
     d->labels = s->label;
@@ -467,12 +467,13 @@ static int load(ps_namespace *ns, struct ps_namespace_data *previous,
     *out = d;
   return rc;
 }
-int ps_namespace_sources_visit(ps_namespace *ns, ps_namespace_source_fn visit,
-                               void *context, lc_error *e) {
+int ps_namespace_sources_visit_after(ps_namespace *ns, unsigned int kind,
+                                     uint64_t id, ps_namespace_source_fn visit,
+                                     void *context, lc_error *e) {
   struct ps_namespace_data *d;
   ps_namespace_source *sources = NULL;
   ps_stream_info info;
-  size_t i, count = 0;
+  size_t i, start = 0, count = 0;
   int rc;
   if (!visit)
     return failure(e, LC_ERR_INVALID, "namespace sources need a visitor");
@@ -501,6 +502,11 @@ int ps_namespace_sources_visit(ps_namespace *ns, ps_namespace_source_fn visit,
       sources[count].tail = info.tail;
       sources[count].capacity = info.capacity;
       sources[count].stored_bytes = info.stored_bytes;
+      sources[count].payload_bytes = info.payload_bytes;
+      sources[count].live_bytes =
+          d->checkpoint_ready
+              ? ps_key_checkpoint_source_bytes(d->checkpoint, s->kind, s->id)
+              : LC_U64_MAX;
       sources[count].runs = info.runs;
       sources[count].closed =
           s->kind == PS_CATALOG_SEGMENT ? s->id < d->active : info.sealed;
@@ -508,11 +514,21 @@ int ps_namespace_sources_visit(ps_namespace *ns, ps_namespace_source_fn visit,
     }
   }
   pthread_mutex_unlock(&d->mutex);
-  for (i = 0; rc == LC_OK && i < count; ++i)
+  while (start < count &&
+         (sources[start].kind < kind ||
+          (sources[start].kind == kind && sources[start].id <= id)))
+    ++start;
+  for (i = start; rc == LC_OK && i < count; ++i)
+    rc = visit(context, &sources[i], e);
+  for (i = 0; rc == LC_OK && i < start; ++i)
     rc = visit(context, &sources[i], e);
   lc_free_with_allocator(NULL, sources);
   ps_namespace_release(ns);
   return rc;
+}
+int ps_namespace_sources_visit(ps_namespace *ns, ps_namespace_source_fn visit,
+                               void *context, lc_error *e) {
+  return ps_namespace_sources_visit_after(ns, 0, 0, visit, context, e);
 }
 
 /* A namespace's address, labels, and captured views survive a handoff.
@@ -2545,15 +2561,16 @@ uint64_t ps_namespace_source_refs(ps_namespace *ns, unsigned int kind,
   pthread_mutex_unlock(&d->mutex);
   return refs;
 }
-uint64_t ps_namespace_source_bytes(ps_namespace *ns, unsigned int kind,
-                                   uint64_t id) {
+uint64_t ps_namespace_source_live_bytes(ps_namespace *ns, unsigned int kind,
+                                        uint64_t id, size_t *remaining) {
   struct ps_namespace_data *d;
   uint64_t bytes = LC_U64_MAX;
   if (ps_ns_data_lookup(ns, &d, NULL) != LC_OK)
     return bytes;
   pthread_mutex_lock(&d->mutex);
   if (d->checkpoint_ready)
-    bytes = ps_key_checkpoint_source_bytes(d->checkpoint, kind, id);
+    bytes =
+        ps_key_checkpoint_source_live_bytes(d->checkpoint, kind, id, remaining);
   pthread_mutex_unlock(&d->mutex);
   return bytes;
 }

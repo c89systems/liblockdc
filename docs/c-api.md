@@ -88,8 +88,8 @@ operation manually.
 
 ## JSON and lonejson
 
-`liblockdc` uses the pinned lonejson SDK listed in the
-[dependency table](development.md#dependencies). `lonejson` is used for:
+`liblockdc` uses the pinned lonejson SDK for the following operations.
+[Dependency pins](../cmake/LcDependencyPins.cmake)
 
 - typed JSON response parsing for management, attachment, queue, namespace,
   transaction, and state metadata paths
@@ -171,6 +171,20 @@ application threads, and static process shutdown. Close all SDK handles and
 finish concurrent SDK calls before unloading the library. Library-owned fallback
 loggers and thread runtimes are released before the allocator exit report.
 
+## Streaming lease updates
+
+Pass a file or callback source to `lc_lease_update()` or `lease->update()` to
+stream a replacement JSON document. The caller closes the source after the
+call returns. A callback signals a read failure by setting `error->code` to a
+non-`LC_OK` value and returning zero. Zero with `LC_OK` signals end of stream.
+
+On single-file Pouch, updates on a lease acquired without an explicit
+`txn_id` are staged until release. A source read error leaves the committed
+body and version intact, including for peers sharing an encrypted store.
+While the lease is valid, retry with a new or successfully rewound source.
+Release normally to commit a successful update, or set the `rollback` field
+of `lc_release_req` to `1` when releasing to discard staged changes.
+
 ## Callback snapshots
 
 For callback-style update flows, `lc_acquire_for_update()` acquires the lease,
@@ -190,7 +204,7 @@ acknowledge, negatively acknowledge, or close the local handle explicitly.
 
 ## ABI and storage compatibility
 
-The v0.33.0 SDK retains core ABI **10** (`liblockdc.so.10` or
+The SDK uses core ABI **10** (`liblockdc.so.10` or
 `liblockdc.10.dylib`) and optional PostgreSQL provider ABI **0**. The transition
 from core ABI 9 to 10 occurred in v0.32.0, when `lc_pouch_settings` and the
 client, lease, and sink receivers grew. Consumers built against ABI 9 need
@@ -200,7 +214,7 @@ against the matching core SDK. See the
 See [Pouch guards](pouch-storage.md#coordinate-application-sessions) for
 ownership and contention behavior.
 
-The SDK uses lonejson 0.53.0 with its own ABI **29**.
+The SDK uses lonejson 0.53.1 with its own ABI **29**.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
 the runtime receiver. Mapped-record init/reset/cleanup calls return status and
 accept an optional error output. Check initialization/reset before using records;
@@ -211,9 +225,9 @@ remain unchanged. See
 [the dependency upgrade notes](../CHANGELOG.md#upgrading-from-030x).
 
 Single-file Pouch imports an eligible multifile root on open under exclusive
-ownership. Starting in v0.33.0, open also upgrades encrypted v0.32.0 containers
-to protect their metadata. Close other clients before upgrading and retain the
-original key outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root)
+ownership. Open also upgrades encrypted v0.32.0 containers to protect their
+metadata. Close other clients before upgrading and retain the original
+key outside the root. See [upgrading a multifile root](pouch-storage.md#upgrade-a-multifile-root)
 and [upgrading an encrypted container](pouch-storage.md#upgrade-a-v0320-encrypted-container).
 Shared-library ABI and on-disk format versions are independent. Earlier
 source migrations remain documented in the [release notes](../CHANGELOG.md).

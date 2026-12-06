@@ -38,63 +38,30 @@ function(lockdc_import_cache_path var_name)
 endfunction()
 
 lockdc_import_cache_path(LOCKDC_EXTERNAL_ROOT)
-lockdc_import_cache_path(LOCKDC_DEPENDENCY_BUILD_ROOT)
 lockdc_import_cache_path(CMAKE_STRIP)
 lockdc_import_cache_path(LOCKDC_OTOOL)
 
-function(lockdc_read_dependency_manifest_value manifest_path key out_var)
-    if(NOT EXISTS "${manifest_path}")
-        message(FATAL_ERROR "missing dependency manifest: ${manifest_path}")
-    endif()
-    file(STRINGS "${manifest_path}" _lockdc_manifest_line
-         REGEX "^${key}=" LIMIT_COUNT 1)
-    if(NOT _lockdc_manifest_line)
-        message(FATAL_ERROR "dependency manifest ${manifest_path} is missing ${key}")
-    endif()
-    string(REGEX REPLACE "^[^=]*=" "" _lockdc_manifest_value "${_lockdc_manifest_line}")
-    set(${out_var} "${_lockdc_manifest_value}" PARENT_SCOPE)
-endfunction()
-
-function(lockdc_verify_dependency_version dependency)
-    string(TOUPPER "${dependency}" name)
-    set(resolved_version "${LOCKDC_${name}_BUILD_VERSION}")
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_version" manifest_version)
-    if(resolved_version STREQUAL "" OR NOT resolved_version STREQUAL manifest_version)
-        message(FATAL_ERROR
-            "${dependency} build and manifest versions differ: built with '${resolved_version}', "
-            "manifest records '${manifest_version}'. Reconfigure and build with the prepared dependency SDK.")
-    endif()
-endfunction()
-
-function(lockdc_read_dependency_archive dependency archive_prefix out_name out_hash)
-    string(TOUPPER "${dependency}" name)
-    set(resolved_version "${LOCKDC_${name}_BUILD_VERSION}")
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_asset_name" archive_name)
-    lockdc_read_dependency_manifest_value("${_lockdc_dependency_manifest}" "${dependency}_asset_hash" archive_hash)
-    string(LENGTH "${archive_hash}" hash_length)
-    if(NOT archive_name STREQUAL "${archive_prefix}-${resolved_version}-${LOCKDC_TARGET_ID}.tar.gz"
-       OR NOT hash_length EQUAL 64 OR NOT archive_hash MATCHES "^[a-f0-9]+$")
-        message(FATAL_ERROR "invalid ${dependency} release archive identity in ${_lockdc_dependency_manifest}")
-    endif()
-    set(${out_name} "${archive_name}" PARENT_SCOPE)
-    set(${out_hash} "${archive_hash}" PARENT_SCOPE)
-endfunction()
-
-set(_lockdc_dependency_manifest "${LOCKDC_EXTERNAL_ROOT}/manifest.txt")
-foreach(dependency cpkt openssl zlib curl nghttp2 libssh2 pslog lonejson liblql)
-    lockdc_verify_dependency_version("${dependency}")
-endforeach()
+include("${CMAKE_CURRENT_LIST_DIR}/LcDependencyPins.cmake")
+set(sdk_components cpkt pslog lonejson liblql)
 if(LOCKDC_BUILD_POSTGRES)
-    lockdc_verify_dependency_version(cpktdb)
+    list(APPEND sdk_components cpktdb)
 endif()
-lockdc_read_dependency_archive(cpkt cpkt _lockdc_cpkt_asset_name _lockdc_cpkt_asset_hash)
-lockdc_read_dependency_archive(pslog libpslog _lockdc_pslog_asset_name _lockdc_pslog_asset_hash)
-if(NOT "${LOCKDC_PSLOG_BUILD_ASSET_HASH}" STREQUAL ""
-   AND NOT LOCKDC_PSLOG_BUILD_ASSET_HASH STREQUAL _lockdc_pslog_asset_hash)
-    message(FATAL_ERROR "pslog archive checksum differs from the acquisition pin in ${_lockdc_dependency_manifest}")
-endif()
-lockdc_read_dependency_archive(lonejson liblonejson _lockdc_lonejson_asset_name _lockdc_lonejson_asset_hash)
-lockdc_read_dependency_archive(liblql liblql _lockdc_liblql_asset_name _lockdc_liblql_asset_hash)
+foreach(component IN LISTS sdk_components)
+    lockdc_sdk_pin("${component}" "${LOCKDC_TARGET_ID}")
+    string(TOUPPER "${component}" name)
+    set(marker "${LOCKDC_EXTERNAL_ROOT}/${component}/archive.sha256")
+    if(NOT EXISTS "${marker}")
+        message(FATAL_ERROR "Missing ${component} archive identity. Prepare dependencies and rebuild before packaging.")
+    endif()
+    file(STRINGS "${marker}" prepared_hash LIMIT_COUNT 1)
+    if(NOT prepared_hash STREQUAL sdk_archive_hash OR
+       NOT LOCKDC_${name}_BUILD_ASSET_HASH STREQUAL sdk_archive_hash)
+        message(FATAL_ERROR "${component} SDK changed since the build. Prepare dependencies and rebuild before packaging.")
+    endif()
+    set(_lockdc_${component}_asset_name "${sdk_archive_name}")
+    set(_lockdc_${component}_asset_hash "${sdk_archive_hash}")
+    set(_lockdc_${component}_source_url "${sdk_archive_url}")
+endforeach()
 
 file(REMOVE_RECURSE "${package_root}")
 file(MAKE_DIRECTORY "${package_root}/include/lc")
@@ -127,15 +94,6 @@ if(NOT lockdc_dev_install_result EQUAL 0)
 endif()
 
 function(lockdc_write_sdk_metadata package_root)
-    set(_lockdc_cpkt_source_url
-        "https://github.com/c89systems/cpkt/releases/download/v${LOCKDC_CPKT_BUILD_VERSION}/${_lockdc_cpkt_asset_name}")
-    set(_lockdc_lonejson_source_url
-        "https://github.com/c89systems/lonejson/releases/download/v${LOCKDC_LONEJSON_BUILD_VERSION}/${_lockdc_lonejson_asset_name}")
-    set(_lockdc_liblql_source_url
-        "https://github.com/c89systems/liblql/releases/download/v${LOCKDC_LIBLQL_BUILD_VERSION}/${_lockdc_liblql_asset_name}")
-    set(_lockdc_pslog_source_url
-        "https://github.com/c89systems/libpslog/releases/download/v${LOCKDC_PSLOG_BUILD_VERSION}/${_lockdc_pslog_asset_name}")
-
     file(WRITE "${package_root}/share/lockdc/package-metadata.cmake"
         "set(LOCKDC_PACKAGE_NAME \"liblockdc\")\n"
         "set(LOCKDC_VERSION \"${LOCKDC_VERSION}\")\n"

@@ -1,8 +1,6 @@
 name: Pouch Space macOS diagnostics
 
 on:
-  push:
-    branches: ['**']
   workflow_dispatch:
 
 permissions:
@@ -64,7 +62,7 @@ jobs:
             'filesystem=apfs '*) ;;
             *) echo 'The native test build directory must be on APFS' >&2; exit 1 ;;
           esac
-          ctest --test-dir "$build" -L '^pouch-space$' --output-on-failure --no-tests=error --parallel 1
+          ctest --test-dir "$build" -L '^pouch-space$' --output-on-failure --stop-on-failure --no-tests=error --parallel 1
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: linux-wire

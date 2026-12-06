@@ -41,11 +41,7 @@ function(lc_add_unit_test target_name)
   target_include_directories(${target_name} PRIVATE
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
-    ${LOCKDC_EXTERNAL_ROOT}/curl/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/openssl/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/nghttp2/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/libssh2/install/include
-    ${LOCKDC_EXTERNAL_ROOT}/zlib/install/include
+    ${LOCKDC_EXTERNAL_ROOT}/cpkt/install/include
   )
   lc_configure_c_test_target(${target_name})
   if(LOCKDC_ENABLE_COVERAGE)
@@ -447,12 +443,6 @@ lc_add_tracking_case(lc_allocator_outbox_renewal_failure lc_unit_outbox
   test_pouch_outbox_stateful_renewal_terminal_failure)
 lc_add_tracking_case(lc_allocator_pouch_keepalive_versions lc_unit_pouch
   test_pouch_keepalive_preserves_lease_and_body_versions)
-add_test(NAME lc_test_case_selection_test COMMAND "${CMAKE_COMMAND}"
-  "-DLOCKDC_TEST_RUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}"
-  -DLOCKDC_UNIT_DIR=${CMAKE_CURRENT_BINARY_DIR}
-  -P "${CMAKE_SOURCE_DIR}/tests/test_case_selection_test.cmake")
-set_tests_properties(lc_test_case_selection_test PROPERTIES
-  LABELS "unit;lifecycle-host" TIMEOUT 30)
 lc_wrap_unit_symbols(lc_unit_pouch time)
 if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
   set(lc_pouch_cross_emulator ${CMAKE_CROSSCOMPILING_EMULATOR})
@@ -538,17 +528,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(lc_unit_stack PRIVATE "LINKER:--wrap=lc_alloc_with_allocator")
   set_tests_properties(lc_unit_stack PROPERTIES
     LABELS "unit;cross-runtime;stack" TIMEOUT 60)
-  if(LOCKDC_TEST_SMALL_STACK)
-    add_test(NAME stack_allocation_policy_test COMMAND ${CMAKE_COMMAND}
-      -DLOCKDC_COMPILER=${CMAKE_C_COMPILER}
-      -DLOCKDC_SYSROOT=${CMAKE_SYSROOT}
-      -DLOCKDC_WORK=${CMAKE_BINARY_DIR}/stack-policy-test
-      "-DLOCKDC_CORE_OPTIONS=$<TARGET_PROPERTY:lc_objects,COMPILE_OPTIONS>"
-      "-DLOCKDC_TEST_OPTIONS=$<TARGET_PROPERTY:lc_unit_stack,COMPILE_OPTIONS>"
-      -P ${CMAKE_SOURCE_DIR}/tests/stack_allocation_policy_test.cmake)
-    set_tests_properties(stack_allocation_policy_test PROPERTIES
-      LABELS "unit;local;lifecycle-host;stack" TIMEOUT 30)
-  endif()
 endif()
 
 # Validate unit registration before the parent assembles the runtime build

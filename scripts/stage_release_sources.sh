@@ -6,57 +6,37 @@ if [[ $# -lt 2 || $# -gt 3 ]]; then
     exit 1
 fi
 
-repo_root=$1
+repo_root=$(CDPATH= cd -- "$1" && pwd -P)
 stage_dir=$2
 release_version=${3:-}
 manifest_path="$repo_root/RELEASE_MANIFEST"
-tmp_manifest=""
-tmp_filtered=""
-tmp_existing=""
 
 # shellcheck source=assert_generated_path.sh
 source "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/assert_generated_path.sh"
 
-cleanup() {
-    if [[ -n "$tmp_manifest" && -f "$tmp_manifest" ]]; then
-        rm -f "$tmp_manifest"
-    fi
-    if [[ -n "$tmp_filtered" && -f "$tmp_filtered" ]]; then
-        rm -f "$tmp_filtered"
-    fi
-    if [[ -n "$tmp_existing" && -f "$tmp_existing" ]]; then
-        rm -f "$tmp_existing"
-    fi
-}
-
-trap cleanup EXIT INT TERM
+git_root=$(git -C "$repo_root" rev-parse --show-toplevel 2>/dev/null || true)
+if [[ -n "$git_root" ]]; then
+    git_root=$(CDPATH= cd -- "$git_root" && pwd -P)
+fi
+if [[ "$git_root" != "$repo_root" && ! -s "$manifest_path" ]]; then
+    printf 'stage_release_sources.sh: source must own a Git checkout or contain RELEASE_MANIFEST\n' >&2
+    exit 1
+fi
 
 lockdc_assert_generated_path "$repo_root" "$stage_dir"
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir"
 
-if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    tmp_manifest="$(mktemp)"
-    tmp_filtered="$(mktemp)"
-    git -C "$repo_root" ls-files --cached \
-        | sort -u >"$tmp_manifest"
-    cp "$tmp_manifest" "$tmp_filtered"
-    tmp_existing="$(mktemp)"
-    while IFS= read -r source_path; do
-        if [[ -e "$repo_root/$source_path" || -L "$repo_root/$source_path" ]]; then
-            printf '%s\n' "$source_path" >>"$tmp_existing"
+if [[ "$git_root" = "$repo_root" ]]; then
+    git -C "$repo_root" ls-files --cached | sort -u | while IFS= read -r path; do
+        if [[ -e "$repo_root/$path" || -L "$repo_root/$path" ]]; then
+            printf '%s\n' "$path"
         fi
-    done <"$tmp_filtered"
-    mv "$tmp_existing" "$tmp_filtered"
-    tmp_existing=""
-    cp "$tmp_filtered" "$stage_dir/RELEASE_MANIFEST"
-    tar -C "$repo_root" -cf - -T "$tmp_filtered" | tar -xf - -C "$stage_dir"
-elif [[ -f "$manifest_path" ]]; then
+    done >"$stage_dir/RELEASE_MANIFEST"
+    tar -C "$repo_root" -cf - -T "$stage_dir/RELEASE_MANIFEST" | tar -xf - -C "$stage_dir"
+else
     cp "$manifest_path" "$stage_dir/RELEASE_MANIFEST"
     tar -C "$repo_root" -cf - -T "$manifest_path" | tar -xf - -C "$stage_dir"
-else
-    printf 'stage_release_sources.sh: git worktree or RELEASE_MANIFEST is required\n' >&2
-    exit 1
 fi
 
 if [[ -n "$release_version" ]]; then

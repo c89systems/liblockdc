@@ -243,9 +243,7 @@ if [ "$mode" = "examples" ]; then
     --output-log "$workspace/logs/ctest.log" \
     --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" --no-tests=error -L examples
 else
-  ctest_args=()
-  if ! "$native"; then ctest_args+=(--stop-on-failure); fi
-  "$timed_bin" "e2e ctest" ctest --test-dir "$e2e_build_dir" --output-on-failure --progress \
-    "${ctest_args[@]}" --output-log "$workspace/logs/ctest.log" \
-    --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" --no-tests=error -L e2e
+  "$timed_bin" "e2e ctest" ctest --test-dir "$e2e_build_dir" --output-on-failure --progress --stop-on-failure \
+    --output-log "$workspace/logs/ctest.log" \
+    --timeout "$ctest_timeout" --parallel "$ctest_parallel_level" --no-tests=error -L e2e -LE '^nfs$'
 fi

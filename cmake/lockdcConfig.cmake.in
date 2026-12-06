@@ -15,217 +15,67 @@ find_dependency(pslog @LOCKDC_PSLOG_MIN_VERSION@ CONFIG)
 find_dependency(lonejson @LOCKDC_LONEJSON_MIN_VERSION@ CONFIG COMPONENTS curl oidc openssl)
 find_dependency(liblql @LOCKDC_LIBLQL_MIN_VERSION@ CONFIG)
 
-macro(_lockdc_mark_not_found message_text)
-  set(lockdc_FOUND FALSE)
-  set(lockdc_NOT_FOUND_MESSAGE "${message_text}")
-  if(lockdc_FIND_REQUIRED)
-    message(FATAL_ERROR "${message_text}")
+set(_lockdc_library_static liblockdc.a)
+set(_lockdc_library_shared "@LOCKDC_SHARED_LINK_NAME@")
+set(_lockdc_dependencies_static "@LOCKDC_SDK_DEPENDENCIES_static@")
+set(_lockdc_dependencies_shared "@LOCKDC_SDK_DEPENDENCIES_shared@")
+set(_lockdc_missing)
+foreach(_lockdc_variant static shared)
+  set(_lockdc_target lockdc::${_lockdc_variant})
+  set(lockdc_${_lockdc_variant}_FOUND FALSE)
+  if(TARGET ${_lockdc_target})
+    set(lockdc_${_lockdc_variant}_FOUND TRUE)
+    continue()
   endif()
-  return()
-endmacro()
+  if(_lockdc_library_${_lockdc_variant} STREQUAL "" OR
+     NOT EXISTS "${lockdc_LIBRARY_DIR}/${_lockdc_library_${_lockdc_variant}}")
+    list(APPEND _lockdc_missing "The lockdc ${_lockdc_variant} library is absent.")
+    continue()
+  endif()
 
-function(_lockdc_try_select_dependency_target out_var missing_var package_name)
-  foreach(target_name IN LISTS ARGN)
-    if(TARGET "${target_name}")
-      set("${out_var}" "${target_name}" PARENT_SCOPE)
-      set("${missing_var}" "" PARENT_SCOPE)
-      return()
+  set(_lockdc_replacements)
+  set(_lockdc_unavailable)
+  foreach(_lockdc_pair IN LISTS _lockdc_dependencies_${_lockdc_variant})
+    string(REPLACE "," ";" _lockdc_names "${_lockdc_pair}")
+    list(POP_FRONT _lockdc_names _lockdc_exported)
+    set(_lockdc_selected "")
+    foreach(_lockdc_name IN LISTS _lockdc_names)
+      if(TARGET ${_lockdc_name})
+        set(_lockdc_selected "${_lockdc_name}")
+        break()
+      endif()
+    endforeach()
+    if(_lockdc_selected STREQUAL "")
+      list(JOIN _lockdc_names " or " _lockdc_expected)
+      list(APPEND _lockdc_unavailable "${_lockdc_expected}")
+    elseif(NOT _lockdc_selected STREQUAL _lockdc_exported)
+      list(APPEND _lockdc_replacements "${_lockdc_exported},${_lockdc_selected}")
     endif()
   endforeach()
-
-  set(candidate_targets ${ARGN})
-  string(REPLACE ";" ", " candidate_target_list "${candidate_targets}")
-  set("${out_var}" "" PARENT_SCOPE)
-  set("${missing_var}"
-    "lockdc requires the selected ${package_name} CMake config to provide one of these imported targets: "
-    "${candidate_target_list}. Set ${package_name}_DIR or CMAKE_PREFIX_PATH to a compatible dependency prefix."
-    PARENT_SCOPE)
-endfunction()
-
-function(_lockdc_append_missing_dependency_target out_var target_name package_name)
-  set(missing_targets ${${out_var}})
-  if(NOT TARGET "${target_name}")
-    list(APPEND missing_targets
-      "lockdc static target requires the selected ${package_name} CMake config to provide imported target '${target_name}'.")
-  endif()
-  set("${out_var}" "${missing_targets}" PARENT_SCOPE)
-endfunction()
-
-set(lockdc_shared_FOUND FALSE)
-if(TARGET lockdc::shared)
-  set(lockdc_shared_FOUND TRUE)
-endif()
-set(lockdc_static_FOUND FALSE)
-if(TARGET lockdc::static)
-  set(lockdc_static_FOUND TRUE)
-endif()
-
-set(_lockdc_has_shared_library FALSE)
-if(NOT "@LOCKDC_SHARED_LINK_NAME@" STREQUAL "" AND EXISTS "${lockdc_LIBRARY_DIR}/@LOCKDC_SHARED_LINK_NAME@")
-  set(_lockdc_has_shared_library TRUE)
-endif()
-
-set(_lockdc_has_static_library FALSE)
-if(EXISTS "${lockdc_LIBRARY_DIR}/liblockdc.a")
-  set(_lockdc_has_static_library TRUE)
-endif()
-
-if(_lockdc_has_shared_library)
-  _lockdc_try_select_dependency_target(_lockdc_curl_shared_target _lockdc_shared_missing_reason CURL
-    cpkt::curl_shared CURL::libcurl)
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_openssl_ssl_shared_target _lockdc_shared_missing_reason OpenSSL
-      cpkt::openssl_ssl_shared OpenSSL::SSL)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_openssl_crypto_shared_target _lockdc_shared_missing_reason OpenSSL
-      cpkt::openssl_crypto_shared OpenSSL::Crypto)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_nghttp2_shared_target _lockdc_shared_missing_reason nghttp2
-      cpkt::nghttp2_shared nghttp2::nghttp2)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_libssh2_shared_target _lockdc_shared_missing_reason Libssh2
-      cpkt::libssh2_shared Libssh2::libssh2)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_zlib_shared_target _lockdc_shared_missing_reason ZLIB
-      cpkt::zlib_shared ZLIB::ZLIB)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_pslog_shared_target _lockdc_shared_missing_reason pslog
-      pslog::pslog_shared pslog::pslog)
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "" AND NOT TARGET lonejson::lonejson)
-    set(_lockdc_shared_missing_reason
-      "lockdc shared target requires the selected lonejson CMake config to provide imported target 'lonejson::lonejson'. "
-      "Set lonejson_DIR or CMAKE_PREFIX_PATH to a compatible dependency prefix.")
-  endif()
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_try_select_dependency_target(_lockdc_liblql_shared_target _lockdc_shared_missing_reason liblql
-      liblql::lql_shared liblql::lql)
-  endif()
-endif()
-
-set(_lockdc_static_missing_reasons)
-if(_lockdc_has_static_library)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons CURL::libcurl CURL)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons OpenSSL::SSL OpenSSL)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons OpenSSL::Crypto OpenSSL)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons nghttp2::nghttp2 nghttp2)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons Libssh2::libssh2 Libssh2)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons ZLIB::ZLIB ZLIB)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons pslog::pslog_static pslog)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons lonejson::lonejson_static lonejson)
-  _lockdc_append_missing_dependency_target(_lockdc_static_missing_reasons liblql::lql_static liblql)
-endif()
-
-if(NOT TARGET lockdc::shared AND _lockdc_has_shared_library AND _lockdc_shared_missing_reason STREQUAL "")
-  set(_lockdc_shared_links)
-  list(APPEND _lockdc_shared_links
-    ${_lockdc_curl_shared_target}
-    ${_lockdc_openssl_ssl_shared_target}
-    ${_lockdc_openssl_crypto_shared_target}
-    ${_lockdc_nghttp2_shared_target}
-    ${_lockdc_libssh2_shared_target}
-    ${_lockdc_zlib_shared_target}
-    ${_lockdc_pslog_shared_target}
-    lonejson::lonejson
-    ${_lockdc_liblql_shared_target}
-  )
-  list(APPEND _lockdc_shared_links Threads::Threads)
-  if(NOT "@CMAKE_DL_LIBS@" STREQUAL "")
-    list(APPEND _lockdc_shared_links "@CMAKE_DL_LIBS@")
-  endif()
-  if(NOT "@LOCKDC_EXPORTED_ATOMIC_LIBRARY@" STREQUAL "")
-    list(APPEND _lockdc_shared_links "@LOCKDC_EXPORTED_ATOMIC_LIBRARY@")
-  endif()
-  if(NOT "@LOCKDC_COVERAGE_RUNTIME_LIBRARY@" STREQUAL "")
-    list(APPEND _lockdc_shared_links "@LOCKDC_COVERAGE_RUNTIME_LIBRARY@")
-  endif()
-  if(APPLE)
-    list(APPEND _lockdc_shared_links "-framework CoreFoundation" "-framework SystemConfiguration")
+  if(_lockdc_unavailable)
+    string(JOIN ", " _lockdc_unavailable_text ${_lockdc_unavailable})
+    list(APPEND _lockdc_missing "lockdc::${_lockdc_variant} requires imported targets ${_lockdc_unavailable_text}.")
+    continue()
   endif()
 
-  add_library(lockdc::shared SHARED IMPORTED)
-  set_target_properties(lockdc::shared PROPERTIES
-    IMPORTED_LOCATION "${lockdc_LIBRARY_DIR}/@LOCKDC_SHARED_LINK_NAME@"
-    INTERFACE_INCLUDE_DIRECTORIES "${lockdc_INCLUDE_DIR}"
-    INTERFACE_COMPILE_DEFINITIONS "LONEJSON_WITH_JWT;LONEJSON_WITH_OIDC"
-    INTERFACE_LINK_LIBRARIES "${_lockdc_shared_links}"
-  )
-  set(lockdc_shared_FOUND TRUE)
-endif()
-
-if(NOT TARGET lockdc::static AND _lockdc_has_static_library AND NOT _lockdc_static_missing_reasons)
-  set(_lockdc_static_links)
-  list(APPEND _lockdc_static_links
-    CURL::libcurl
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    nghttp2::nghttp2
-    Libssh2::libssh2
-    ZLIB::ZLIB
-    pslog::pslog_static
-    lonejson::lonejson_static
-    liblql::lql_static
-  )
-  list(APPEND _lockdc_static_links Threads::Threads)
-  if(NOT "@CMAKE_DL_LIBS@" STREQUAL "")
-    list(APPEND _lockdc_static_links "@CMAKE_DL_LIBS@")
+  include("${CMAKE_CURRENT_LIST_DIR}/lockdc_${_lockdc_variant}_targets.cmake")
+  if(_lockdc_replacements)
+    get_target_property(_lockdc_links ${_lockdc_target} INTERFACE_LINK_LIBRARIES)
+    foreach(_lockdc_pair IN LISTS _lockdc_replacements)
+      string(REPLACE "," ";" _lockdc_names "${_lockdc_pair}")
+      list(GET _lockdc_names 0 _lockdc_primary)
+      list(GET _lockdc_names 1 _lockdc_fallback)
+      list(TRANSFORM _lockdc_links REPLACE "^${_lockdc_primary}$" "${_lockdc_fallback}")
+    endforeach()
+    set_property(TARGET ${_lockdc_target} PROPERTY INTERFACE_LINK_LIBRARIES "${_lockdc_links}")
   endif()
-  if(NOT "@LOCKDC_EXPORTED_ATOMIC_LIBRARY@" STREQUAL "")
-    list(APPEND _lockdc_static_links "@LOCKDC_EXPORTED_ATOMIC_LIBRARY@")
-  endif()
-  if(NOT "@LOCKDC_COVERAGE_RUNTIME_LIBRARY@" STREQUAL "")
-    list(APPEND _lockdc_static_links "@LOCKDC_COVERAGE_RUNTIME_LIBRARY@")
-  endif()
-  if(APPLE)
-    list(APPEND _lockdc_static_links "-framework CoreFoundation" "-framework SystemConfiguration")
-  endif()
-
-  add_library(lockdc::static STATIC IMPORTED)
-  set_target_properties(lockdc::static PROPERTIES
-    IMPORTED_LOCATION "${lockdc_LIBRARY_DIR}/liblockdc.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${lockdc_INCLUDE_DIR}"
-    INTERFACE_COMPILE_DEFINITIONS "LONEJSON_WITH_JWT;LONEJSON_WITH_OIDC"
-    INTERFACE_LINK_LIBRARIES "${_lockdc_static_links}"
-  )
-  set(lockdc_static_FOUND TRUE)
-endif()
-
-if("shared" IN_LIST lockdc_FIND_COMPONENTS AND lockdc_FIND_REQUIRED_shared AND NOT lockdc_shared_FOUND)
-  if(_lockdc_shared_missing_reason STREQUAL "")
-    set(_lockdc_shared_missing_reason
-      "lockdc shared target is not available in this installation.")
-  endif()
-  _lockdc_mark_not_found("${_lockdc_shared_missing_reason}")
-endif()
-
-if("static" IN_LIST lockdc_FIND_COMPONENTS AND lockdc_FIND_REQUIRED_static AND NOT lockdc_static_FOUND)
-  if(_lockdc_static_missing_reasons)
-    string(REPLACE ";" " " _lockdc_static_missing_message "${_lockdc_static_missing_reasons}")
-    string(APPEND _lockdc_static_missing_message
-      " Set the affected package *_DIR variables or CMAKE_PREFIX_PATH to compatible dependency prefixes.")
-  else()
-    set(_lockdc_static_missing_message
-      "lockdc static target is not available in this installation.")
-  endif()
-  _lockdc_mark_not_found("${_lockdc_static_missing_message}")
-endif()
-
-if(NOT lockdc_FIND_COMPONENTS AND NOT lockdc_shared_FOUND AND NOT lockdc_static_FOUND)
-  if(NOT _lockdc_shared_missing_reason STREQUAL "")
-    _lockdc_mark_not_found("${_lockdc_shared_missing_reason}")
-  elseif(_lockdc_static_missing_reasons)
-    string(REPLACE ";" " " _lockdc_static_missing_message "${_lockdc_static_missing_reasons}")
-    string(APPEND _lockdc_static_missing_message
-      " Set the affected package *_DIR variables or CMAKE_PREFIX_PATH to compatible dependency prefixes.")
-    _lockdc_mark_not_found("${_lockdc_static_missing_message}")
-  else()
-    _lockdc_mark_not_found("lockdc package did not provide any usable imported targets.")
-  endif()
-endif()
+  set(lockdc_${_lockdc_variant}_FOUND TRUE)
+endforeach()
 
 check_required_components(lockdc)
+if(NOT lockdc_FIND_COMPONENTS AND NOT lockdc_shared_FOUND AND NOT lockdc_static_FOUND)
+  set(lockdc_FOUND FALSE)
+endif()
+if(NOT lockdc_FOUND)
+  string(JOIN " " lockdc_NOT_FOUND_MESSAGE ${_lockdc_missing})
+endif()

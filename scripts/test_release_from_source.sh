@@ -39,8 +39,8 @@ if [[ -z "$source_root" ]]; then
     printf 'test_release_from_source.sh: failed to locate extracted source tree\n' >&2
     exit 1
 fi
-if [[ ! -f "$source_root/VERSION" ]]; then
-    printf 'test_release_from_source.sh: extracted source tree is missing VERSION\n' >&2
+if [[ ! -s "$source_root/VERSION" || ! -s "$source_root/RELEASE_MANIFEST" ]]; then
+    printf 'test_release_from_source.sh: extracted source tree requires VERSION and RELEASE_MANIFEST\n' >&2
     exit 1
 fi
 release_version=$(tr -d '[:space:]' <"$source_root/VERSION")
@@ -52,7 +52,6 @@ fi
 
 host_target_id=x86_64-linux-gnu
 external_root="$repo_root_arg/.cache/deps/$host_target_id"
-dependency_build_root="$repo_root_arg/.cache/deps-build/$host_target_id"
 toolchain_file="$source_root/cmake/toolchains/x86_64-linux-gnu.cmake"
 if [[ ! -d "$external_root" ]]; then
     printf 'test_release_from_source.sh: dependency root is missing: %s\n' "$external_root" >&2
@@ -65,13 +64,12 @@ if [[ ! -f "$toolchain_file" ]]; then
     exit 1
 fi
 
-cmake -S "$source_root" -B "$build_root" -G Ninja \
+env -u LOCKDC_VERSION_OVERRIDE -u LOCKDC_VERSION_SOURCE_DIR \
+    cmake -S "$source_root" -B "$build_root" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$toolchain_file" \
-    -DLOCKDC_BUILD_DEPENDENCIES=OFF \
     -DLOCKDC_BUILD_E2E_TESTS=OFF \
     -DLOCKDC_BUILD_FUZZERS=OFF \
-    -DLOCKDC_EXTERNAL_ROOT="$external_root" \
-    -DLOCKDC_DEPENDENCY_BUILD_ROOT="$dependency_build_root"
+    -DLOCKDC_EXTERNAL_ROOT="$external_root"
 configured_version=$(sed -n 's/^#define LC_VERSION_STRING "\(.*\)"/\1/p' \
     "$build_root/generated/include/lc/version.h")
 if [[ "$configured_version" != "$release_version" ]]; then
@@ -86,4 +84,4 @@ if [[ "$pc_version" != "$release_version" ]]; then
     exit 1
 fi
 cmake --build "$build_root" --target lc_unit_contracts
-ctest --test-dir "$build_root" --output-on-failure --stop-on-failure -R '^lc_unit_contracts$'
+ctest --test-dir "$build_root" --output-on-failure --stop-on-failure --no-tests=error -R '^lc_unit_contracts$'

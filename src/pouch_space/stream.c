@@ -465,6 +465,9 @@ static int stream_refresh_edit(ps_stream *s, const ps_owned_status *status,
     return stream_error(error, LC_ERR_TRANSPORT,
                         "cannot initialize refreshed stream view");
   staged.head = s->head;
+  /* Canonical recovery reads records through this view's stream identity. */
+  staged.space = s->space;
+  staged.key = s->key;
   rc = stream_load(&staged, status, s->recover, s->recovery_context, NULL,
                    error);
   if (rc == LC_OK) {
@@ -553,6 +556,7 @@ int ps_stream_status(ps_stream *s, ps_stream_info *out, lc_error *error) {
     out->capacity = s->capacity;
     out->runs = s->mappings == STREAM_FULL ? s->count : status.runs;
     out->stored_bytes = status.stored_bytes;
+    out->payload_bytes = status.payload_bytes;
     out->readers = s->readers;
     out->sealed = s->sealed;
     out->retired = s->retired;

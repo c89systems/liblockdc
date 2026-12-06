@@ -75,9 +75,13 @@ foreach(lockdc_preset IN LISTS lockdc_release_presets)
 
     if(lockdc_release_version STREQUAL "")
         set(lockdc_release_version "${LOCKDC_VERSION}")
+        set(lockdc_provider_selection "${LOCKDC_BUILD_POSTGRES}")
     elseif(NOT lockdc_release_version STREQUAL LOCKDC_VERSION)
         message(FATAL_ERROR
             "release preset ${lockdc_preset} resolved version ${LOCKDC_VERSION}, expected ${lockdc_release_version}")
+    endif()
+    if(NOT LOCKDC_BUILD_POSTGRES STREQUAL lockdc_provider_selection)
+        message(FATAL_ERROR "${lockdc_preset} does not match the release matrix PostgreSQL selection")
     endif()
 
     set(lockdc_release_archive "${lockdc_dist_dir}/liblockdc-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}.tar.gz")
