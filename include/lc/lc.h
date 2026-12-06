@@ -5622,8 +5622,7 @@ void lc_attachment_delete_all_op_init(lc_attachment_delete_all_op *request);
  * Close existing clients, supply the original key, and allow space for a
  * second store before upgrading. If pending history cannot be verified, the
  * upgrade preserves current state and requires affected history consumers to
- * rescan. The warning goes to the configured logger or to standard error
- * when no logger was supplied.
+ * rescan. The warning goes to the configured logger.
  * Select `disable_migration` in `lc_pouch_settings` to opt out with
  * `pouch_migration_disabled`.
  */

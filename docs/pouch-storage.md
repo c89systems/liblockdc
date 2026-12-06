@@ -86,7 +86,7 @@ updates retained in the checkpoint. If replay cannot verify pending history
 in a namespace, the upgrade preserves its current state and uses it as a new
 replay baseline. After publication it sends a
 `migration.history_rescan_required` warning for each affected namespace
-to the configured logger or to standard error if no logger was supplied.
+through the configured logger.
 Consumers behind the baseline must
 [rebuild from current state](pouch-backup.md#resume-a-durable-history-consumer).
 Consumers in namespaces with complete history keep their positions.

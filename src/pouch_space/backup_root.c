@@ -697,37 +697,21 @@ int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *view,
 
 void ps_backup_history_gaps_close(ps_backup_history_gap *gap,
                                   lc_pouch *source) {
-  pslog_logger *fallback = NULL;
-  pslog_logger *logger = source ? source->logger : NULL;
-  if (gap && source && source->base_logger == lc_log_noop_logger()) {
-    pslog_config config;
-    pslog_default_config(&config);
-    config.min_level = PSLOG_LEVEL_WARN;
-    config.output = pslog_output_from_fp(stderr, 0);
-    fallback = pslog_new(&config);
-    logger = fallback;
-    if (!logger)
-      fputs("Pouch migration warning: pending history was incomplete. "
-            "Rebuild affected durable consumers from current state.\n",
-            stderr);
-  }
   while (gap) {
     ps_backup_history_gap *next = gap->next;
-    if (logger) {
+    if (source) {
       pslog_field fields[3];
       fields[0] = lc_log_str_field("namespace", gap->name);
       fields[1] = lc_log_str_field("path", source->root_path);
       fields[2] = lc_log_str_field(
           "reason", "Pending history was incomplete. Rebuild durable "
                     "consumers from current state.");
-      lc_log_warn(logger, "migration.history_rescan_required", fields,
+      lc_log_warn(source->logger, "migration.history_rescan_required", fields,
                   sizeof(fields) / sizeof(fields[0]));
     }
     lc_free_with_allocator(NULL, gap);
     gap = next;
   }
-  if (fallback)
-    fallback->destroy(fallback);
 }
 
 int ps_backup_root_import(int fd, lc_pouch *candidate,
