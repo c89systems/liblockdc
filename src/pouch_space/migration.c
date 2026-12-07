@@ -1241,8 +1241,8 @@ static int rewrite_metadata(lc_pouch *source, const char *path,
                             const char *workspace,
                             const lc_allocator *allocator,
                             const ps_pouch_state_options *requested,
-                            ps_backup_view **view, lc_pouch **out,
-                            lc_error *e) {
+                            ps_backup_view **view, ps_backup_history_gap **gaps,
+                            lc_pouch **out, lc_error *e) {
   ps_pouch_state_options target_options = {0};
   lc_pouch *target = NULL;
   int rc;
@@ -1266,7 +1266,7 @@ static int rewrite_metadata(lc_pouch *source, const char *path,
   if (rc == LC_OK)
     rc = ps_pouch_state_open(path, 1, allocator, &target_options, &target, e);
   if (rc == LC_OK)
-    rc = ps_backup_root_seed(source, *view, target, workspace, 1, e);
+    rc = ps_backup_root_seed(source, *view, target, workspace, gaps, e);
   if (rc == LC_OK)
     rc = ps_checkpoint(ps_root_space(ps_pouch_state_root(target)), e);
   lc_pouch_close(target);
@@ -1285,6 +1285,7 @@ int ps_pouch_metadata_upgrade(const char *path, const lc_allocator *allocator,
   ps_pouch_state_options source_options = *requested;
   ps_backup_stage *stage = NULL;
   ps_backup_view *view = NULL;
+  ps_backup_history_gap *gaps = NULL;
   lc_pouch *source = NULL, *target = NULL;
   ps_space *space;
   int rc, cleanup;
@@ -1308,7 +1309,7 @@ int ps_pouch_metadata_upgrade(const char *path, const lc_allocator *allocator,
   boundary("metadata-source-locked");
   rc = rewrite_metadata(source, ps_backup_stage_candidate(stage),
                         ps_backup_stage_workspace(stage), allocator, requested,
-                        &view, &target, e);
+                        &view, &gaps, &target, e);
   lc_pouch_close(target);
   if (rc == LC_OK) {
     boundary("metadata-candidate-ready");
@@ -1317,6 +1318,7 @@ int ps_pouch_metadata_upgrade(const char *path, const lc_allocator *allocator,
   if (rc == LC_OK)
     boundary("metadata-published");
 done:
+  ps_backup_history_gaps_close(gaps, rc == LC_OK ? source : NULL);
   ps_backup_view_close(view);
   lc_pouch_close(source);
   cleanup = ps_backup_stage_close(stage, rc == LC_OK ? e : NULL);

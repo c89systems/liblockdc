@@ -132,7 +132,8 @@ client can publish there.
 ## Resume a durable history consumer
 
 Supply a rescan callback when creating the consumer. The library runs it when
-an operation encounters a restored root and the consumer needs a new baseline.
+an operation encounters a restored root and the consumer needs a new baseline,
+or during registration when a metadata upgrade invalidated the saved position.
 
 ```c
 static int rebuild_projection(void *context, const char *ns,
@@ -168,6 +169,10 @@ If a full replacement contains the consumer's saved position, the existing
 consumer resumes from that position without calling the rescan handler. When
 the first operation on a new generation is `advance`, its returned position
 reports the restored or rescanned baseline. Use that position before advancing
-again. A consumer opened without a callback can receive
-`pouch_history_rescan_required` and must rebuild and register a new position
-explicitly.
+again.
+
+On `pouch_history_rescan_required`, a consumer without a callback must pause
+all writers to the namespace before rebuilding from current state. Unregister
+the old cursor if it is still registered, then register the same ID at the
+rebuilt sequence or with `LC_HISTORY_CONSUMER_START_AT_CURRENT`. Resume
+writers after registration succeeds.

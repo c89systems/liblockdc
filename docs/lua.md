@@ -307,11 +307,12 @@ requires `pouch.fsync_batch_max_ops = 0`. Existing roots inherit the stored
 compression mode when omitted. See [compression and conversion](pouch-compression.md)
 for explicit mode changes and recovery.
 
-On `pouch://`, an open of an eligible legacy directory migrates it in place
-under exclusive ownership. Close other clients and keep the key available
-before the first upgrade. Set `pouch.disable_migration = true` to refuse
-migration with `server_code = "pouch_migration_disabled"`. See the
-[storage upgrade procedure](pouch-storage.md#upgrade-a-multifile-root).
+On `pouch://`, an open upgrades eligible stores in place under exclusive
+ownership. Close other clients and keep the original key available.
+Set `pouch.disable_migration = true` to refuse migration with
+`server_code = "pouch_migration_disabled"`. See
+[multifile migration](pouch-storage.md#upgrade-a-multifile-root) and
+[encrypted container upgrade](pouch-storage.md#upgrade-a-v0320-encrypted-container).
 
 Typed Pouch settings are local-only: supplying a non-empty `pouch` table to a
 remote or Unix-socket client returns the normal structured open error. See
@@ -602,11 +603,13 @@ through the C tool, the Lua client follows the destination on its next root
 operation. If `history:advance()` is the first consumer call after cutover,
 it reports the restored acknowledgement. Continue from that position.
 
-If the consumer reports `pouch_history_rescan_required`, rebuild the
-projection from the restored data, close the old history handle, and register
-the same identity at the rebuilt position. You can pause writers through the
-rebuild and registration to use `start_at_current = true`. The automatic rescan
-callback is available through the [C API](pouch-backup.md#resume-a-durable-history-consumer).
+If a restore or metadata upgrade causes `pouch_history_rescan_required`,
+pause all writers to the namespace before rebuilding the projection.
+Unregister the old cursor if it is still registered, close its handle, and
+register the same identity at the rebuilt position or with
+`start_at_current = true`. Resume writers after registration succeeds.
+The [C API rescan callback](pouch-backup.md#resume-a-durable-history-consumer)
+supports rebuilding while writers continue.
 
 ## Inbox/outboxes
 

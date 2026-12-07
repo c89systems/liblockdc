@@ -2,6 +2,7 @@
 #include "backup_root.h"
 #include "backup_state.h"
 #include "lc_api_internal.h"
+#include "lc_log.h"
 #include "lc_pouch_internal.h"
 #include "lc_pouch_outbox_store.h"
 #include "lc_pouch_retention_record.h"
@@ -559,18 +560,18 @@ static int import_archive(int fd, lc_pouch *candidate,
   return rc;
 }
 
-typedef struct incomplete_history {
+struct ps_backup_history_gap {
   const char *name;
-  struct incomplete_history *next;
-} incomplete_history;
+  ps_backup_history_gap *next;
+};
 
 typedef struct seed_root {
   lc_pouch *source, *target;
   const ps_backup_namespace *ns;
   ps_namespace *target_ns;
   const char *workspace;
-  incomplete_history **incomplete;
-  int preserve_leases;
+  ps_backup_history_gap **gaps;
+  int upgrade;
 } seed_root;
 
 static int seed_record(void *arg, uint64_t id,
@@ -583,7 +584,7 @@ static int seed_record(void *arg, uint64_t id,
   if (rc == LC_OK)
     rc = ps_backup_state_copy(
         seed->source->crypto, io, seed->target, seed->target_ns,
-        ps_backup_namespace_name(seed->ns), entry, seed->preserve_leases, e);
+        ps_backup_namespace_name(seed->ns), entry, seed->upgrade, e);
   ps_namespace_read_close(window);
   return rc;
 }
@@ -606,7 +607,7 @@ static int seed_collection(seed_root *seed, ps_backup_collection *source,
   int sealed = ps_space_metadata_sealed(source_space);
   int convert = sealed || ps_space_metadata_sealed(target_space);
   int rc = LC_OK;
-  if (!seed->preserve_leases)
+  if (!seed->upgrade)
     reset_collection_lease(&head);
   if (convert) {
     if (!seed->workspace)
@@ -652,17 +653,19 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
   if (rc == LC_OK)
     rc = ps_backup_namespace_markers(ns, seed_marker, seed, e);
   if (rc == LC_OK)
-    rc = ps_backup_namespace_seed_records(
-        seed->source, ns, seed_record, seed,
-        seed->incomplete ? &needs_rescan : NULL, e);
+    rc = ps_backup_namespace_seed_records(seed->source, ns, seed_record, seed,
+                                          &needs_rescan, e);
+  if (rc == LC_OK && needs_rescan && seed->upgrade)
+    rc = lc_pouch_history_require_rescan(seed->target,
+                                         ps_backup_namespace_name(ns), e);
   if (rc == LC_OK && needs_rescan) {
-    incomplete_history *gap = lc_alloc_with_allocator(NULL, sizeof(*gap));
+    ps_backup_history_gap *gap = lc_alloc_with_allocator(NULL, sizeof(*gap));
     if (!gap)
       rc = failure(e, LC_ERR_NOMEM, "cannot track incomplete Pouch history");
     else {
       gap->name = ps_backup_namespace_name(ns);
-      gap->next = *seed->incomplete;
-      *seed->incomplete = gap;
+      gap->next = *seed->gaps;
+      *seed->gaps = gap;
     }
   }
   if (rc == LC_OK && work->present)
@@ -682,47 +685,63 @@ static int seed_namespace(void *arg, const ps_backup_namespace *ns,
 
 int ps_backup_root_seed(lc_pouch *source, const ps_backup_view *view,
                         lc_pouch *candidate, const char *workspace,
-                        int preserve_leases, lc_error *e) {
+                        ps_backup_history_gap **gaps, lc_error *e) {
   seed_root seed = {0};
   seed.source = source;
   seed.target = candidate;
   seed.workspace = workspace;
-  seed.preserve_leases = preserve_leases;
+  seed.upgrade = 1;
+  seed.gaps = gaps;
   return ps_backup_view_visit(view, seed_namespace, &seed, e);
+}
+
+void ps_backup_history_gaps_close(ps_backup_history_gap *gap,
+                                  lc_pouch *source) {
+  while (gap) {
+    ps_backup_history_gap *next = gap->next;
+    if (source) {
+      pslog_field fields[3];
+      fields[0] = lc_log_str_field("namespace", gap->name);
+      fields[1] = lc_log_str_field("path", source->root_path);
+      fields[2] = lc_log_str_field(
+          "reason", "Pending history was incomplete. Rebuild durable "
+                    "consumers from current state.");
+      lc_log_warn(source->logger, "migration.history_rescan_required", fields,
+                  sizeof(fields) / sizeof(fields[0]));
+    }
+    lc_free_with_allocator(NULL, gap);
+    gap = next;
+  }
 }
 
 int ps_backup_root_import(int fd, lc_pouch *candidate,
                           lc_pouch_crypto *archive_key, const char *workspace,
                           lc_pouch *destination, const ps_backup_view *merge,
                           lc_error *e) {
-  incomplete_history *incomplete = NULL;
+  ps_backup_history_gap *incomplete = NULL, *gap;
   seed_root seed = {0};
   int rc = LC_OK;
   if (merge) {
     seed.source = destination;
     seed.target = candidate;
     seed.workspace = workspace;
-    seed.incomplete = &incomplete;
+    seed.gaps = &incomplete;
     rc = ps_backup_view_visit(merge, seed_namespace, &seed, e);
   }
   if (rc == LC_OK)
     rc =
         import_archive(fd, candidate, archive_key, workspace, merge != NULL, e);
-  while (incomplete) {
-    incomplete_history *gap = incomplete;
-    if (rc == LC_OK) {
-      lc_pouch_generation acknowledged;
-      int consumers;
-      /* Only a merge that required a rescan removes the original consumers. */
-      rc = lc_pouch_history_oldest_acknowledged(candidate, gap->name,
-                                                &consumers, &acknowledged, e);
-      if (rc == LC_OK && consumers)
-        rc = lc_error_set(e, LC_ERR_PROTOCOL, 0,
-                          "cannot verify all pending Pouch history", gap->name,
-                          "pouch_history_unavailable", "pouch");
-    }
-    incomplete = gap->next;
-    lc_free_with_allocator(NULL, gap);
+  for (gap = incomplete; rc == LC_OK && gap; gap = gap->next) {
+    lc_pouch_generation acknowledged;
+    int consumers;
+    /* Only a merge that required a rescan removes the original consumers. */
+    rc = lc_pouch_history_oldest_acknowledged(candidate, gap->name, &consumers,
+                                              &acknowledged, e);
+    if (rc == LC_OK && consumers)
+      rc = lc_error_set(e, LC_ERR_PROTOCOL, 0,
+                        "cannot verify all pending Pouch history", gap->name,
+                        "pouch_history_unavailable", "pouch");
   }
+  ps_backup_history_gaps_close(incomplete, NULL);
   return rc;
 }

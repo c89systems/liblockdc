@@ -28,6 +28,23 @@ local function complete(operation)
   return result
 end
 local coordinator = assert(client:xa_coordinator({ await = await }))
+local function recover_abort(txn_id)
+  local deadline
+  while true do
+    local operation = assert(coordinator:recover_start(txn_id, deadline))
+    -- Use one recovery deadline even if PostgreSQL still reports active work.
+    deadline = deadline or assert(operation:wait()).deadline_ms
+    local recovered, err, code = await(operation)
+    local state = assert(operation:result())
+    assert(operation:close_blocking())
+    assert(state.done and state.decision == lockdc.XA_DECISION_ABORT)
+    if recovered then
+      assert(state.applied)
+      return
+    end
+    assert(code == lockdc.ERR_PENDING and not state.applied, err and err.message)
+  end
+end
 local resources = { assert(lockdc.xid_new()), assert(lockdc.xid_new()) }
 for index, connection in ipairs({ lockdc_test_first, lockdc_test_second }) do
   -- Synthesized strings survive a later lookup/GC because the helper copies
@@ -59,6 +76,7 @@ local function adapter(borrow)
 end
 for mode = 0, 2 do
   local name, key
+  local await_error, await_code
   local receipt, err, code, state = coordinator:transaction(function(tx)
     name = "lua-" .. tx:id()
     key = name
@@ -80,13 +98,24 @@ for mode = 0, 2 do
     end
     if mode == 1 then error("intentional callback abort") end
     return name
+  end, function(operation)
+    local result
+    result, await_error, await_code = await(operation)
+    return result, await_error, await_code
   end)
   if mode == 0 then
     assert(receipt, err and err.message)
     assert(receipt.applied and receipt.decision == 1 and #receipt.outboxes == 1)
     assert(#receipt.outboxes[1].outbox_receipts == 1)
   else
-    assert(receipt == nil and code == lockdc.ERR_INVALID and state.applied and state.decision == 2)
+    assert(receipt == nil and code == lockdc.ERR_INVALID and state and state.done
+      and state.decision == lockdc.XA_DECISION_ABORT,
+      ("Lua XA abort mode %d: code=%s decision=%s error=%s"):format(
+        mode, tostring(code), tostring(state and state.decision), tostring(err and err.message)))
+    if not state.applied then
+      assert(await_code == lockdc.ERR_PENDING, await_error and await_error.message)
+      recover_abort(state.txn_id)
+    end
   end
   assert(escaped:view() == nil) -- Scoped cleanup never leaves a native pointer usable.
   assert(escaped:close())

@@ -31,6 +31,9 @@ Use the relevant preparation command for the candidate.
 Use `LOCKDC_VERSION_OVERRIDE` for an untagged rehearsal of a specific version.
 Set `LOCKDC_BUILD_POSTGRES=ON` when shipping the optional provider. The matrix
 applies these settings to reused build directories as well.
+For a standalone `make package` rehearsal with a reused build directory,
+set the override explicitly with
+`cmake --preset x86_64-linux-gnu-release -DLOCKDC_VERSION_OVERRIDE=<version>`.
 
 After verification, squash the verified tree onto local `trunk` for the
 engineer to amend and sign. Verify the signed commit has the rehearsed tree,

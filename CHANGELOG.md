@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.34.0
+
+- Open and upgrade encrypted v0.32.0 Pouch stores even when pending history
+  is incomplete. The upgrade preserves current state and pending outbox work.
+  Affected consumers rebuild their projections from current state before
+  resuming. The configured logger receives a warning for each affected
+  namespace. See [encrypted container upgrade](docs/pouch-storage.md#upgrade-a-v0320-encrypted-container)
+  and [consumer recovery](docs/pouch-backup.md#resume-a-durable-history-consumer).
+- Preserve file permissions from verified dependency SDK archives during
+  extraction on Linux and macOS.
+
 ## 0.33.0
 
 - Encrypt application metadata in encrypted single-file Pouch stores. An

@@ -581,6 +581,8 @@ int lc_pouch_history_oldest_acknowledged(lc_pouch *pouch, const char *ns,
 int lc_pouch_history_import(lc_pouch *source, lc_pouch *target, const char *ns,
                             lc_error *);
 int lc_pouch_history_mark_restored(lc_pouch *, const char *ns, lc_error *);
+/* Set a new replay floor while retaining registrations that need a rescan. */
+int lc_pouch_history_require_rescan(lc_pouch *, const char *ns, lc_error *);
 /* Discard implicit credentials while retaining the durable fencing counter.
  * Explicit participants keep their coordinator recovery evidence. */
 int lc_pouch_restore_lease_metadata(const char *ns, const char *key,

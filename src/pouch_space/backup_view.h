@@ -21,6 +21,7 @@ int ps_backup_view_merge(lc_pouch *, ps_backup_view **, lc_error *);
  */
 int ps_backup_view_upgrade(lc_pouch *, int change_codec, ps_backup_view **,
                            lc_error *);
+/* Report incomplete history after the upgraded root has been published. */
 void ps_backup_view_close(ps_backup_view *);
 const ps_backup_cut *ps_backup_view_cut(const ps_backup_view *);
 typedef int (*ps_backup_namespace_fn)(void *, const ps_backup_namespace *,
@@ -44,8 +45,8 @@ int ps_backup_namespace_records(lc_pouch *, const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
 int ps_backup_namespace_history(const ps_backup_namespace *,
                                 ps_namespace_record_fn, void *, lc_error *);
-/* Seed pending history and the remaining current state. A merge can proceed
- * past a gap only if it can later verify that the consumers must rescan. */
+/* Seed pending history and the remaining current state. A caller that accepts
+ * a gap must require a rescan in the affected namespace. */
 int ps_backup_namespace_seed_records(lc_pouch *, const ps_backup_namespace *,
                                      ps_namespace_record_fn, void *,
                                      int *needs_rescan, lc_error *);
