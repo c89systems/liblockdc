@@ -211,8 +211,6 @@ if(NOT lockdc_sdk_rpath_injected EQUAL -1)
         "the prefix-selected module must provide that RPATH itself")
 endif()
 
-set(lua_build_root "${lua_rock_workdir}/.luarocks-build")
-
 set(test_env
     "LOCKDC_LUA_BIN=${LOCKDC_LUA_BIN}"
     "LOCKDC_LUAROCKS_BIN=${LOCKDC_LUAROCKS_BIN}"
@@ -279,9 +277,6 @@ endif()
 
 list(APPEND test_env "LOCKDC_LUAROCKS_WORKDIR=${lua_rock_workdir}")
 list(APPEND test_env "LOCKDC_LUA_SMOKE_ROOT=${lua_tree_dir}/collection-writer.pouch")
-if(LOCKDC_LUA_PACKAGE_PATH MATCHES "[.]rockspec$")
-    list(APPEND test_env "LOCKDC_LUAROCKS_BUILD_ROOT=${lua_build_root}")
-endif()
 
 set(validation_mode)
 if(LOCKDC_LUA_PREPARE_FIXTURE)

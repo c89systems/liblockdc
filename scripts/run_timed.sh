@@ -16,11 +16,14 @@ timing_depth=${LOCKDC_TIMING_DEPTH:-0}
 timing_log=${LOCKDC_TIMING_LOG:-}
 timing_root=0
 
-if [ -z "$timing_log" ]; then
-    # Lifecycle clean removes every repository-local generated directory.
-    # Keep the outer record in the system temporary area so it survives the
-    # complete command without leaving repository scratch behind.
-    timing_dir=${LOCKDC_TIMING_DIR:-"${TMPDIR:-/tmp}/liblockdc-timings"}
+# Clean removes build/, and release starts with a clean. Time those outer
+# commands on the terminal and let the subsequent phases own their logs.
+source "$script_dir/assert_generated_path.sh"
+if [[ -n "$timing_log" ]]; then
+    lockdc_assert_generated_path "$repo_root" "$timing_log"
+elif [[ "$label" != clean && "$label" != release ]]; then
+    timing_dir=${LOCKDC_TIMING_DIR:-"$repo_root/build/timings"}
+    lockdc_assert_generated_path "$repo_root" "$timing_dir"
     if mkdir -p "$timing_dir" 2>/dev/null; then
         timing_log="$timing_dir/run-$(date -u +%Y%m%dT%H%M%SZ)-$$.tsv"
         if printf 'started_at\tfinished_at\tlabel\telapsed_seconds\tstatus\tdepth\n' > "$timing_log"; then

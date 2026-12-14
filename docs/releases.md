@@ -5,13 +5,16 @@ See [supported targets](../README.md#supported-targets) for the release matrix a
 
 ## Release prerequisites
 
-The full release also uses clang-format, Valgrind, Go and curl for native E2E
-fixtures, and `qemu-aarch64` and `qemu-arm` for Linux cross-runtime tests.
+Packaging uses GNU tar, gzip and Info-ZIP `zip`. The full release also uses
+clang-format, Valgrind, Go and curl for native E2E fixtures, and
+`qemu-aarch64` and `qemu-arm` for Linux cross-runtime tests.
 The Darwin SDK is built locally with osxcross.
 
-Set `OSXCROSS_ROOT` to a complete installation. Set `CPKT_OSXCROSS_HOST` to
-select a specific installed prefix. Prepare the Darwin toolchain and its Linux
-host MIG helper before running the matrix or release gate.
+Set `OSXCROSS_ROOT` to a complete installation. Use `CPKT_OSXCROSS_HOST` to
+choose an installed prefix and `OSXCROSS_SDKROOT` to choose an absolute,
+versioned macOS SDK path. The release matrix checks the selected SDK by
+compiling and linking an arm64 executable. Prepare osxcross and its Linux host
+MIG helper before running the matrix or release gate.
 
 ```sh
 scripts/cpkt-toolchains.sh ensure arm64-apple-darwin

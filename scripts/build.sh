@@ -17,7 +17,7 @@ case "$preset" in
 esac
 
 if [ "$preset" = fuzz ]; then
-  "$script_dir/cpkt-aflpp.sh" ensure
+  env -u MAKEFLAGS -u MFLAGS "$script_dir/cpkt-aflpp.sh" ensure
 fi
 
 cmake --preset "$preset"

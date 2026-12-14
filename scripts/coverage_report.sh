@@ -20,8 +20,9 @@ fi
 mkdir -p "$report_dir"
 find "$report_dir" -maxdepth 1 -type f -name '*.gcov' -delete
 
-set -- "$build_dir"/CMakeFiles/lc_test_static.dir/src/*.gcda
-if [ ! -e "$1" ]; then
+shopt -s globstar nullglob
+set -- "$build_dir"/CMakeFiles/lc_test_static.dir/src/**/*.gcda
+if [ "$#" -eq 0 ]; then
     printf 'no coverage data found in %s\n' \
         "$build_dir/CMakeFiles/lc_test_static.dir/src" >&2
     printf 'run the coverage-instrumented tests first\n' >&2

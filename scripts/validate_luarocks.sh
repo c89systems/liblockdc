@@ -19,9 +19,9 @@ lua_script="$4"
 lua_bin="${LOCKDC_LUA_BIN:?LOCKDC_LUA_BIN must name the project-built Bootlin Lua runner}"
 luarocks_bin="${LOCKDC_LUAROCKS_BIN:-luarocks}"
 lua_version="${LOCKDC_LUA_VERSION:-5.5}"
-lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-https://github.com/c89systems/lonejson/releases/download/v0.53.1/lonejson-0.53.1-1.src.rock}"
-luarocks_build_root="${LOCKDC_LUAROCKS_BUILD_ROOT:-${tree_dir}/.luarocks-build}"
+lonejson_src_rock="${LOCKDC_LONEJSON_SRC_ROCK:-}"
 luarocks_workdir="${LOCKDC_LUAROCKS_WORKDIR:-$PWD}"
+luarocks_build_root="$luarocks_workdir/build/luarocks"
 run_lua_smoke="${LOCKDC_RUN_LUA_SMOKE:-1}"
 
 # shellcheck source=assert_generated_path.sh
@@ -61,6 +61,10 @@ if [ "$mode" != run ]; then
   require_path "$lua_package_path"
   require_path "$luarocks_cc"
   require_path "$luarocks_lua_incdir/lua.h"
+  if [ ! -f "$lonejson_src_rock" ]; then
+    printf '%s\n' 'LOCKDC_LONEJSON_SRC_ROCK must name the source rock prepared by the CMake test.' >&2
+    exit 1
+  fi
 else
   require_path "$tree_dir/lib/lua/$lua_version/lockdc/core.so"
   require_path "$tree_dir/share/lua/$lua_version/lockdc/init.lua"
@@ -73,47 +77,30 @@ if [ "$lua_runtime_version" != "Lua 5.5" ]; then
 fi
 
 install_lonejson_dependency() (
-  # LoneJSON 0.44 selects its native Bootlin toolchain through CMake.  Do not
-  # preload liblockdc's vendored libraries into that host-tool invocation:
-  # loader diagnostics on stderr are part of the target-discovery output.
-  unset LD_LIBRARY_PATH
-  unset LD_PRELOAD
+  require_command unzip
+  require_command tar
 
-  case "$lonejson_src_rock" in
-    *.src.rock)
-      if [ -f "$lonejson_src_rock" ]; then
-        require_command unzip
-        require_command tar
-
-        lonejson_unpack_dir="${tree_dir}-lonejson-src"
-        lockdc_assert_generated_path "$luarocks_workdir" "$lonejson_unpack_dir"
-        rm -rf "$lonejson_unpack_dir"
-        mkdir -p "$lonejson_unpack_dir"
-        (
-          cd "$lonejson_unpack_dir"
-          unzip -q "$lonejson_src_rock"
-          lonejson_archive="$(find . -maxdepth 1 -type f -name '*.tar.gz' | sed 's#^\./##' | head -n 1)"
-          lonejson_rockspec="$(find . -maxdepth 1 -type f -name '*.rockspec' | sed 's#^\./##' | head -n 1)"
-          if [ -z "$lonejson_archive" ] || [ -z "$lonejson_rockspec" ]; then
-            printf 'invalid lonejson source rock layout: %s\n' "$lonejson_src_rock" >&2
-            exit 1
-          fi
-          tar -xzf "$lonejson_archive"
-          lonejson_source_dir="$(find . -mindepth 1 -maxdepth 1 -type d | sed 's#^\./##' | head -n 1)"
-          if [ -z "$lonejson_source_dir" ]; then
-            printf 'lonejson source rock has no extracted source directory: %s\n' "$lonejson_src_rock" >&2
-            exit 1
-          fi
-          cp "$lonejson_rockspec" "$lonejson_source_dir/"
-          cd "$lonejson_source_dir"
-          "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lonejson_rockspec"
-        )
-        return 0
-      fi
-      ;;
-  esac
-
-  "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" install "$lonejson_src_rock"
+  lonejson_unpack_dir="${tree_dir}-lonejson-src"
+  lockdc_assert_generated_path "$luarocks_workdir" "$lonejson_unpack_dir"
+  rm -rf "$lonejson_unpack_dir"
+  mkdir -p "$lonejson_unpack_dir"
+  cd "$lonejson_unpack_dir"
+  unzip -q "$lonejson_src_rock"
+  lonejson_archive="$(find . -maxdepth 1 -type f -name '*.tar.gz' | sed 's#^\./##' | head -n 1)"
+  lonejson_rockspec="$(find . -maxdepth 1 -type f -name '*.rockspec' | sed 's#^\./##' | head -n 1)"
+  if [ -z "$lonejson_archive" ] || [ -z "$lonejson_rockspec" ]; then
+    printf 'invalid lonejson source rock layout: %s\n' "$lonejson_src_rock" >&2
+    exit 1
+  fi
+  tar -xzf "$lonejson_archive"
+  lonejson_source_dir="$(find . -mindepth 1 -maxdepth 1 -type d | sed 's#^\./##' | head -n 1)"
+  if [ -z "$lonejson_source_dir" ]; then
+    printf 'lonejson source rock has no extracted source directory: %s\n' "$lonejson_src_rock" >&2
+    exit 1
+  fi
+  cp "$lonejson_rockspec" "$lonejson_source_dir/"
+  cd "$lonejson_source_dir"
+  "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lonejson_rockspec"
 )
 
 unset LD_LIBRARY_PATH
@@ -123,7 +110,7 @@ export LOCKDC_PREFIX="$sdk_prefix"
 export LONEJSON_LIBDIR
 
 if [ "$mode" != run ]; then
-  rm -rf "$tree_dir" "$luarocks_build_root"
+  rm -rf "$tree_dir"
   mkdir -p "$tree_dir"
   cd "$luarocks_workdir"
 
@@ -135,8 +122,8 @@ if [ "$mode" != run ]; then
   )
   case "$lua_package_path" in
     *.rockspec)
-      LOCKDC_LUAROCKS_BUILD_ROOT="$luarocks_build_root" \
-        "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lua_package_path" "${luarocks_target_variables[@]}"
+      rm -rf "$luarocks_build_root"
+      "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" make "$lua_package_path" "${luarocks_target_variables[@]}"
       ;;
     *.src.rock|*.rock)
       "$luarocks_bin" --tree "$tree_dir" --lua-version "$lua_version" install "$lua_package_path" "${luarocks_target_variables[@]}"

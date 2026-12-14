@@ -26,7 +26,7 @@ build = {
       ["lockdc.init"] = "lua/lockdc/init.lua",
     },
     lib = {
-      ["lockdc.core"] = ".luarocks-build/lockdc/core.so",
+      ["lockdc.core"] = "build/luarocks/lockdc/core.so",
     },
   },
 }

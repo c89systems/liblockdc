@@ -295,7 +295,7 @@ function(lockdc_strip_packaged_artifact artifact_path)
     endif()
 
     execute_process(
-        COMMAND "${CMAKE_STRIP}" -S "${artifact_path}"
+        COMMAND "${CMAKE_STRIP}" -D -S "${artifact_path}"
         RESULT_VARIABLE _lockdc_strip_result
         ERROR_VARIABLE _lockdc_strip_error
     )
@@ -315,29 +315,9 @@ foreach(_lockdc_owned_library_artifact IN LISTS _lockdc_owned_library_artifacts)
 endforeach()
 
 file(MAKE_DIRECTORY "${LOCKDC_DIST_DIR}")
-find_program(LOCKDC_TAR_BIN NAMES tar)
-find_program(LOCKDC_GZIP_BIN NAMES gzip)
-if(NOT LOCKDC_TAR_BIN)
-    message(FATAL_ERROR "failed to find tar for archive creation")
-endif()
-if(NOT LOCKDC_GZIP_BIN)
-    message(FATAL_ERROR "failed to find gzip for archive creation")
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/LcArchive.cmake")
 function(lockdc_create_archive prefix)
-    set(base "${LOCKDC_DIST_DIR}/${prefix}.tar")
-    file(REMOVE "${base}" "${base}.gz")
-    execute_process(
-        COMMAND "${LOCKDC_TAR_BIN}" -cf "${base}" --format=gnu --owner 0 --group 0 "${prefix}"
-        WORKING_DIRECTORY "${package_stage_root}"
-        RESULT_VARIABLE result)
-    if(NOT result EQUAL 0)
-        message(FATAL_ERROR "failed to create ${prefix} archive")
-    endif()
-    execute_process(COMMAND "${LOCKDC_GZIP_BIN}" -9 -f "${base}"
-        RESULT_VARIABLE result)
-    if(NOT result EQUAL 0)
-        message(FATAL_ERROR "failed to gzip ${prefix} archive")
-    endif()
+    lockdc_write_tarball("${package_stage_root}" "${prefix}" "${LOCKDC_DIST_DIR}/${prefix}.tar.gz")
 endfunction()
 lockdc_create_archive("${package_prefix_name}")
 

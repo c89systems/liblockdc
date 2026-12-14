@@ -22,11 +22,9 @@ if [ "${1:-}" = --for-build ]; then
         *) postgres=ON ;;
       esac
     fi
-    if [ -z "${CPKT_DEPENDENCY_CACHE:-}" ]; then
-      cache_path=$(sed -n 's/^CPKT_DEPENDENCY_CACHE:[^=]*=//p' "$cache")
-      if [ -n "$cache_path" ]; then
-        cache_args+=(-DCPKT_DEPENDENCY_CACHE="$cache_path")
-      fi
+    cache_path=$(sed -n 's/^CPKT_DEPENDENCY_CACHE:[^=]*=//p' "$cache")
+    if [ -n "$cache_path" ]; then
+      cache_args+=(-DCPKT_DEPENDENCY_CACHE="$cache_path")
     fi
   fi
 fi
@@ -54,10 +52,7 @@ case "$preset" in
     if [ -z "${CPKT_OSXCROSS_HOST:-}" ] && [ -n "${LOCKDC_OSXCROSS_HOST:-}" ]; then
       export CPKT_OSXCROSS_HOST=$LOCKDC_OSXCROSS_HOST
     fi
-    description=$("$script_dir/cpkt-toolchains.sh" discover "$target")
-    if ! grep -qx 'status=ready' <<<"$description"; then
-      "$script_dir/cpkt-toolchains.sh" ensure "$target"
-    fi
+    "$script_dir/cpkt-toolchains.sh" ensure "$target" >/dev/null
     ;;
   deps-aarch64-linux-gnu-native)
     [ "$(uname -s):$(uname -m)" = Linux:aarch64 ] && [ -x /usr/bin/gcc-15 ] || {

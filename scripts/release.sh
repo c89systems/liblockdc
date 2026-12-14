@@ -13,7 +13,7 @@ run_step() {
 cd "$repo_root"
 
 run_step __lifecycle-version-contract
-if ! "$script_dir/osxcross_available.sh"; then
+if ! "$script_dir/osxcross_available.sh" --prepare; then
     printf '%s\n' 'release: arm64-apple-darwin requires a complete local osxcross toolchain' >&2
     exit 1
 fi

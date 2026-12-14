@@ -16,7 +16,7 @@ the same handle and share its lifetime and error contract. The examples use
 the receiver form. Receiver layout changes follow the
 [shared-library ABI contract](#abi-and-storage-compatibility).
 
-The installed [public header](../include/lc/lc.h) is the detailed API reference;
+The installed [public header](https://github.com/c89systems/liblockdc/blob/trunk/include/lc/lc.h) is the detailed API reference;
 the generated `lc/version.h` also documents the compile-time semantic-version
 and ABI macros. Adjacent C comments describe types, declarations and ownership
 in clangd hover and completion. Follow these conventions:
@@ -89,7 +89,7 @@ operation manually.
 ## JSON and lonejson
 
 `liblockdc` uses the pinned lonejson SDK for the following operations.
-[Dependency pins](../cmake/LcDependencyPins.cmake)
+[Dependency pins](https://github.com/c89systems/liblockdc/blob/trunk/cmake/LcDependencyPins.cmake)
 
 - typed JSON response parsing for management, attachment, queue, namespace,
   transaction, and state metadata paths
@@ -214,7 +214,17 @@ against the matching core SDK. See the
 See [Pouch guards](pouch-storage.md#coordinate-application-sessions) for
 ownership and contention behavior.
 
-The SDK uses lonejson 0.53.1 with its own ABI **29**.
+The release build pins three dependencies whose installed CMake packages
+can also be supplied by the application. The minimum versions below apply
+to `find_package(lockdc CONFIG)`.
+
+| CMake package | Release build | Minimum | Shared ABI |
+| --- | --- | --- | --- |
+| `pslog` | 0.14.0 | 0.13.0 | 0 |
+| `liblql` | 0.6.0 | 0.4.1 | 0 |
+| `lonejson` | 0.54.0 | 0.50.0 | 29 |
+
+The lonejson package must provide the `curl`, `oidc` and `openssl` components.
 ABI 29 was introduced in lonejson 0.49.0 with `value_visitor_stream_open` on
 the runtime receiver. Mapped-record init/reset/cleanup calls return status and
 accept an optional error output. Check initialization/reset before using records;

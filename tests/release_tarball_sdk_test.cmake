@@ -23,10 +23,6 @@ if(NOT DEFINED CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "")
     set(CMAKE_BUILD_TYPE "Release")
 endif()
 
-if(NOT DEFINED LOCKDC_RUN_DOWNSTREAM_BINARIES)
-    set(LOCKDC_RUN_DOWNSTREAM_BINARIES ON)
-endif()
-
 if(NOT DEFINED LOCKDC_USE_EXISTING_ARCHIVE)
     set(LOCKDC_USE_EXISTING_ARCHIVE OFF)
 endif()
@@ -38,6 +34,7 @@ if(DEFINED LOCKDC_DIST_DIR AND NOT LOCKDC_DIST_DIR STREQUAL "")
     set(lockdc_requested_dist_dir "${LOCKDC_DIST_DIR}")
 endif()
 include("${LOCKDC_BINARY_DIR}/package-metadata.cmake")
+lockdc_sdk_runner()
 if(DEFINED lockdc_requested_dist_dir)
     set(LOCKDC_DIST_DIR "${lockdc_requested_dist_dir}")
 endif()
@@ -110,10 +107,28 @@ endif()
 lockdc_resolve_bootlin_runtime("${CMAKE_SYSROOT}" "${LOCKDC_EXTERNAL_ROOT}"
     "${release_prefix}/lib" lockdc_bootlin_runtime_loader
     lockdc_bootlin_runtime_dirs)
-string(REPLACE ";" "\\;" lockdc_bootlin_runtime_dirs_arg
-    "${lockdc_bootlin_runtime_dirs}")
+if(LOCKDC_BUILD_POSTGRES)
+    set(provider_name "liblockdc-postgres-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}")
+    set(provider_archive "${dist_dir}/${provider_name}.tar.gz")
+    file(ARCHIVE_EXTRACT INPUT "${provider_archive}" DESTINATION "${extract_root}")
+    set(provider_prefix "${extract_root}/${provider_name}")
+    lockdc_check_postgres_archive("${provider_prefix}" "${release_prefix}")
+    include("${LOCKDC_ROOT}/tests/package_archive_assertions.cmake")
+    string(REPLACE "liblockdc." "liblockdc_postgres." provider_library "${LOCKDC_SHARED_LIB_NAME}")
+    if(LOCKDC_TARGET_ID MATCHES "apple-darwin$")
+        set(provider_soname liblockdc_postgres.0.dylib)
+    else()
+        set(provider_soname liblockdc_postgres.so.0)
+    endif()
+    assert_shared_library_metadata("${provider_prefix}" "${provider_archive}"
+        "${provider_library}" "${provider_soname}" RPATH)
+    assert_archive_numeric_owner_group("${provider_archive}")
+    assert_packaged_binaries_have_no_sanitizer_runtime("${provider_prefix}" "${provider_archive}")
+    list(APPEND lockdc_bootlin_runtime_dirs "${provider_prefix}/lib")
+endif()
 lockdc_bootlin_runtime_link_flags("${lockdc_bootlin_runtime_loader}"
     "${lockdc_bootlin_runtime_dirs}" lockdc_bootlin_direct_link_flags)
+string(REPLACE ";" "\\;" runtime_flags_arg "${lockdc_bootlin_direct_link_flags}")
 
 foreach(required_path
     "${release_prefix}/include/lc/lc.h"
@@ -240,15 +255,8 @@ file(WRITE "${consumer_src_dir}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(lockdc_release_tarball_consumer C)
 
-if(NOT "${LOCKDC_BOOTLIN_RUNTIME_LOADER}" STREQUAL "")
-    set(CMAKE_SKIP_BUILD_RPATH TRUE)
-    add_link_options(
-        "LINKER:--dynamic-linker,${LOCKDC_BOOTLIN_RUNTIME_LOADER}"
-        "LINKER:--disable-new-dtags")
-    foreach(lockdc_runtime_dir IN LISTS LOCKDC_BOOTLIN_RUNTIME_DIRS)
-        add_link_options("LINKER:-rpath,${lockdc_runtime_dir}")
-    endforeach()
-endif()
+set(CMAKE_SKIP_BUILD_RPATH TRUE)
+add_link_options(${LOCKDC_SDK_RUNTIME_FLAGS})
 
 find_package(lockdc CONFIG REQUIRED)
 
@@ -301,6 +309,16 @@ if(TARGET lockdc::shared)
         pslog::pslog_shared
         lonejson::lonejson
         liblql::lql_shared)
+endif()
+
+if(LOCKDC_PROVIDER_PREFIX)
+    list(APPEND CMAKE_FIND_ROOT_PATH ${CMAKE_PREFIX_PATH})
+    find_package(lockdc_postgres CONFIG REQUIRED COMPONENTS static shared
+        PATHS "${LOCKDC_PROVIDER_PREFIX}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    foreach(linkage static shared)
+        add_executable(postgres_${linkage} postgres_sdk_consumer.c)
+        target_link_libraries(postgres_${linkage} PRIVATE lockdc::postgres_${linkage})
+    endforeach()
 endif()
 
 add_library(api_surface OBJECT api_surface.c)
@@ -389,25 +407,6 @@ int main(void) {
     }
 
     return 0;
-}
-]=])
-
-file(WRITE "${consumer_src_dir}/pkgconfig_static_main.c" [=[
-#include <lc/lc.h>
-
-int main(void) {
-    lonejson_int64 value;
-
-    value = 0;
-    return lc_version_string() != 0 && value == 0 ? 0 : 1;
-}
-]=])
-
-file(WRITE "${consumer_src_dir}/pkgconfig_shared_main.c" [=[
-#include <lc/lc.h>
-
-int main(void) {
-    return lc_version_string() != 0 ? 0 : 1;
 }
 ]=])
 
@@ -576,8 +575,20 @@ set(lockdc_consumer_configure_args
         "-Dlockdc_DIR=${release_prefix}/lib/cmake/lockdc"
         "-DLOCKDC_RELEASE_PREFIX=${release_prefix}"
         "-DLOCKDC_EXTERNAL_ROOT=${LOCKDC_EXTERNAL_ROOT}"
-        "-DLOCKDC_BOOTLIN_RUNTIME_LOADER=${lockdc_bootlin_runtime_loader}"
-        "-DLOCKDC_BOOTLIN_RUNTIME_DIRS=${lockdc_bootlin_runtime_dirs_arg}")
+        "-DLOCKDC_SDK_RUNTIME_FLAGS=${runtime_flags_arg}")
+set(consumer_binaries example_static test_static example_shared test_shared)
+if(LOCKDC_BUILD_POSTGRES)
+    configure_file("${LOCKDC_ROOT}/tests/integration/postgres_sdk_consumer.c"
+        "${consumer_src_dir}/postgres_sdk_consumer.c" COPYONLY)
+    list(APPEND lockdc_consumer_configure_args
+        "-DLOCKDC_PROVIDER_PREFIX=${provider_prefix}"
+        "-DCpktPostgres_DIR=${LOCKDC_EXTERNAL_ROOT}/cpktdb/install/lib/cmake/CpktPostgres")
+    list(APPEND consumer_binaries postgres_static postgres_shared)
+endif()
+if(CMAKE_OSX_DEPLOYMENT_TARGET)
+    list(APPEND lockdc_consumer_configure_args
+        "-DLOCKDC_MACOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
 if(DEFINED CMAKE_TOOLCHAIN_FILE
         AND NOT "${CMAKE_TOOLCHAIN_FILE}" STREQUAL "")
     list(APPEND lockdc_consumer_configure_args
@@ -611,9 +622,10 @@ if(NOT build_result EQUAL 0)
 endif()
 
 if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
-    foreach(binary_name example_static test_static example_shared test_shared)
+    foreach(binary_name IN LISTS consumer_binaries)
         execute_process(
-            COMMAND "${consumer_bin_dir}/${binary_name}"
+            COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${consumer_bin_dir}/${binary_name}"
+            TIMEOUT 30
             RESULT_VARIABLE run_result
             OUTPUT_VARIABLE run_stdout
             ERROR_VARIABLE run_stderr
@@ -629,7 +641,7 @@ if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
         set(binary_name collections_${linkage})
         execute_process(
             COMMAND "${CMAKE_COMMAND}" -E env LOCKDC_TEST_ALLOCATOR_TRACKING=1
-                "${consumer_bin_dir}/${binary_name}"
+                ${CMAKE_CROSSCOMPILING_EMULATOR} "${consumer_bin_dir}/${binary_name}"
                 "pouch://${test_root}/${binary_name}.pouch"
             RESULT_VARIABLE run_result
             OUTPUT_VARIABLE run_stdout
@@ -646,6 +658,7 @@ if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
             execute_process(
                 COMMAND "${CMAKE_COMMAND}" -E env LOCKDC_TEST_ALLOCATOR_TRACKING=1
                     "${CMAKE_COMMAND}"
+                    "-DTEST_RUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}"
                     -DTEST_BINARY=${consumer_bin_dir}/pouch_replacement_${linkage}
                     -DTEST_DIRECTORY=${test_root}/replacement-${linkage}-${mode}
                     -DTEST_MODE=${mode}
@@ -671,42 +684,6 @@ set(lockdc_pkgconfig_path_entries
     "${LOCKDC_EXTERNAL_ROOT}/pslog/install/lib/pkgconfig"
     "${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/pkgconfig"
     "${LOCKDC_EXTERNAL_ROOT}/liblql/install/lib/pkgconfig")
-string(JOIN ":" lockdc_pkgconfig_path ${lockdc_pkgconfig_path_entries})
-
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E env
-        "PKG_CONFIG_PATH=${lockdc_pkgconfig_path}"
-        "${LOCKDC_PKG_CONFIG_BIN}" --static --cflags lockdc
-    RESULT_VARIABLE lockdc_pkgconfig_cflags_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_cflags
-    ERROR_VARIABLE lockdc_pkgconfig_cflags_stderr
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT lockdc_pkgconfig_cflags_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to resolve pkg-config cflags for release tarball static consumer\n"
-        "stdout:\n${lockdc_pkgconfig_cflags}\n"
-        "stderr:\n${lockdc_pkgconfig_cflags_stderr}")
-endif()
-
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E env
-        "PKG_CONFIG_PATH=${lockdc_pkgconfig_path}"
-        "${LOCKDC_PKG_CONFIG_BIN}" --static --libs lockdc
-    RESULT_VARIABLE lockdc_pkgconfig_libs_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_libs
-    ERROR_VARIABLE lockdc_pkgconfig_libs_stderr
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT lockdc_pkgconfig_libs_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to resolve pkg-config libs for release tarball static consumer\n"
-        "stdout:\n${lockdc_pkgconfig_libs}\n"
-        "stderr:\n${lockdc_pkgconfig_libs_stderr}")
-endif()
-
-separate_arguments(lockdc_pkgconfig_cflags_list UNIX_COMMAND "${lockdc_pkgconfig_cflags}")
-separate_arguments(lockdc_pkgconfig_libs_list UNIX_COMMAND "${lockdc_pkgconfig_libs}")
 set(lockdc_direct_link_flags)
 if(DEFINED CMAKE_EXE_LINKER_FLAGS AND NOT "${CMAKE_EXE_LINKER_FLAGS}" STREQUAL "")
     separate_arguments(lockdc_direct_link_flags UNIX_COMMAND "${CMAKE_EXE_LINKER_FLAGS}")
@@ -722,128 +699,93 @@ if(LOCKDC_TARGET_ID MATCHES "apple-darwin$"
         "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
 
-set(lockdc_pkgconfig_static_consumer "${consumer_bin_dir}/release_tarball_pkgconfig_static")
-set(lockdc_pkgconfig_static_link_flags)
-if(NOT LOCKDC_TARGET_ID MATCHES "apple-darwin$")
-    list(APPEND lockdc_pkgconfig_static_link_flags -static)
-endif()
-execute_process(
-    COMMAND "${CMAKE_C_COMPILER}"
-        ${lockdc_pkgconfig_cflags_list}
-        ${lockdc_pkgconfig_static_link_flags}
-        "${consumer_src_dir}/pkgconfig_static_main.c"
-        -o "${lockdc_pkgconfig_static_consumer}"
-        ${lockdc_direct_link_flags}
-        ${lockdc_pkgconfig_libs_list}
-    RESULT_VARIABLE lockdc_pkgconfig_build_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_build_stdout
-    ERROR_VARIABLE lockdc_pkgconfig_build_stderr
-)
-if(NOT lockdc_pkgconfig_build_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to build release tarball pkg-config static consumer\n"
-        "cflags: ${lockdc_pkgconfig_cflags}\n"
-        "libs: ${lockdc_pkgconfig_libs}\n"
-        "stdout:\n${lockdc_pkgconfig_build_stdout}\n"
-        "stderr:\n${lockdc_pkgconfig_build_stderr}")
-endif()
-
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E env
-        "PKG_CONFIG_PATH=${lockdc_pkgconfig_path}"
-        "${LOCKDC_PKG_CONFIG_BIN}" --cflags lockdc
-    RESULT_VARIABLE lockdc_pkgconfig_shared_cflags_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_shared_cflags
-    ERROR_VARIABLE lockdc_pkgconfig_shared_cflags_stderr
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT lockdc_pkgconfig_shared_cflags_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to resolve pkg-config cflags for release tarball shared consumer\n"
-        "stdout:\n${lockdc_pkgconfig_shared_cflags}\n"
-        "stderr:\n${lockdc_pkgconfig_shared_cflags_stderr}")
-endif()
-
-execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E env
-        "PKG_CONFIG_PATH=${lockdc_pkgconfig_path}"
-        "${LOCKDC_PKG_CONFIG_BIN}" --libs lockdc
-    RESULT_VARIABLE lockdc_pkgconfig_shared_libs_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_shared_libs
-    ERROR_VARIABLE lockdc_pkgconfig_shared_libs_stderr
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-)
-if(NOT lockdc_pkgconfig_shared_libs_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to resolve pkg-config libs for release tarball shared consumer\n"
-        "stdout:\n${lockdc_pkgconfig_shared_libs}\n"
-        "stderr:\n${lockdc_pkgconfig_shared_libs_stderr}")
-endif()
-
-foreach(expected_pkgconfig_shared_lib
-    -llockdc
-    -lpslog
-    -llonejson
-    -lcurl
-    -lssh2
-    -lssl
-    -lcrypto
-    -lnghttp2
-    -lz
-    -llql)
-    string(FIND "${lockdc_pkgconfig_shared_libs}"
-        "${expected_pkgconfig_shared_lib}" expected_pkgconfig_shared_lib_index)
-    if(expected_pkgconfig_shared_lib_index EQUAL -1)
-        message(FATAL_ERROR
-            "release pkg-config --libs lockdc is missing shared-link dependency '${expected_pkgconfig_shared_lib}'\n"
-            "libs: ${lockdc_pkgconfig_shared_libs}")
-    endif()
-endforeach()
-
-separate_arguments(lockdc_pkgconfig_shared_cflags_list UNIX_COMMAND "${lockdc_pkgconfig_shared_cflags}")
-separate_arguments(lockdc_pkgconfig_shared_libs_list UNIX_COMMAND "${lockdc_pkgconfig_shared_libs}")
-
-set(lockdc_pkgconfig_shared_consumer "${consumer_bin_dir}/release_tarball_pkgconfig_shared")
-set(lockdc_pkgconfig_shared_rpath_flag "-Wl,-rpath,${release_prefix}/lib")
-execute_process(
-    COMMAND "${CMAKE_C_COMPILER}"
-        ${lockdc_pkgconfig_shared_cflags_list}
-        "${consumer_src_dir}/pkgconfig_shared_main.c"
-        ${lockdc_pkgconfig_shared_rpath_flag}
-        -o "${lockdc_pkgconfig_shared_consumer}"
-        ${lockdc_direct_link_flags}
-        ${lockdc_bootlin_direct_link_flags}
-        ${lockdc_pkgconfig_shared_libs_list}
-    RESULT_VARIABLE lockdc_pkgconfig_shared_build_result
-    OUTPUT_VARIABLE lockdc_pkgconfig_shared_build_stdout
-    ERROR_VARIABLE lockdc_pkgconfig_shared_build_stderr
-)
-if(NOT lockdc_pkgconfig_shared_build_result EQUAL 0)
-    message(FATAL_ERROR
-        "failed to build release tarball pkg-config shared consumer\n"
-        "cflags: ${lockdc_pkgconfig_shared_cflags}\n"
-        "libs: ${lockdc_pkgconfig_shared_libs}\n"
-        "stdout:\n${lockdc_pkgconfig_shared_build_stdout}\n"
-        "stderr:\n${lockdc_pkgconfig_shared_build_stderr}")
-endif()
-
-if(LOCKDC_TARGET_ID MATCHES "musl" AND LOCKDC_FILE_BIN)
+if(LOCKDC_TARGET_ID MATCHES "apple-darwin$")
     execute_process(
-        COMMAND "${LOCKDC_FILE_BIN}" "${lockdc_pkgconfig_static_consumer}"
-        RESULT_VARIABLE lockdc_pkgconfig_file_result
-        OUTPUT_VARIABLE lockdc_pkgconfig_file_output
-        ERROR_VARIABLE lockdc_pkgconfig_file_stderr
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-    )
-    if(NOT lockdc_pkgconfig_file_result EQUAL 0)
-        message(FATAL_ERROR
-            "failed to inspect release tarball pkg-config static consumer\n"
-            "stdout:\n${lockdc_pkgconfig_file_output}\n"
-            "stderr:\n${lockdc_pkgconfig_file_stderr}")
+        COMMAND "${LOCKDC_ROOT}/scripts/discover_target_tools.sh"
+            --build-dir "${LOCKDC_BINARY_DIR}" --target-id "${LOCKDC_TARGET_ID}" --tool otool
+        OUTPUT_VARIABLE LOCKDC_OTOOL OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
+function(check_pkgconfig_consumer package linkage source binary)
+    set(options)
+    set(link_flags)
+    if(linkage STREQUAL "static")
+        set(options --static)
+    else()
+        set(link_flags ${lockdc_bootlin_direct_link_flags})
+        # Cross ld needs a link-time search path for indirect shared dependencies.
+        if(lockdc_bootlin_runtime_loader)
+            string(JOIN ":" search_dirs ${lockdc_bootlin_runtime_dirs})
+            list(APPEND link_flags "-Wl,-rpath-link,${search_dirs}")
+        endif()
     endif()
-    if(NOT lockdc_pkgconfig_file_output MATCHES "statically linked")
-        message(FATAL_ERROR
-            "musl release tarball pkg-config static consumer is not fully static\n"
-            "file:\n${lockdc_pkgconfig_file_output}")
+    string(JOIN ":" search_path ${lockdc_pkgconfig_path_entries})
+    foreach(field cflags libs)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E env "PKG_CONFIG_PATH=${search_path}"
+            "${LOCKDC_PKG_CONFIG_BIN}" ${options} --${field} "${package}"
+            OUTPUT_VARIABLE flags OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+        separate_arguments(${field} UNIX_COMMAND "${flags}")
+    endforeach()
+    if(linkage STREQUAL "static")
+        if(LOCKDC_TARGET_ID MATCHES "apple-darwin$")
+            # Darwin prefers dylibs even with --static. Preserve pkg-config ordering.
+            foreach(library IN LISTS sdk_libraries)
+                list(FIND libs "-l${library}" index)
+                if(index EQUAL -1)
+                    message(FATAL_ERROR "${package} omitted -l${library} from static flags")
+                endif()
+                list(REMOVE_AT libs ${index})
+                list(INSERT libs ${index} "${${library}_prefix}/lib/lib${library}.a")
+            endforeach()
+        else()
+            set(link_flags -static)
+        endif()
+    else()
+        foreach(lib lockdc pslog lonejson curl ssh2 ssl crypto nghttp2 z lql)
+            if(NOT "-l${lib}" IN_LIST libs)
+                message(FATAL_ERROR "${package} omitted -l${lib} from shared flags: ${libs}")
+            endif()
+        endforeach()
     endif()
+
+    set(exe "${consumer_bin_dir}/${binary}_${linkage}")
+    execute_process(COMMAND "${CMAKE_C_COMPILER}" ${cflags} "${consumer_src_dir}/${source}"
+        -o "${exe}" ${lockdc_direct_link_flags} ${link_flags} ${libs} COMMAND_ERROR_IS_FATAL ANY)
+    if(LOCKDC_TARGET_ID MATCHES "apple-darwin$")
+        execute_process(COMMAND "${LOCKDC_OTOOL}" -L "${exe}"
+            OUTPUT_VARIABLE dependencies COMMAND_ERROR_IS_FATAL ANY)
+        string(FIND "${dependencies}" "@rpath/${LOCKDC_SHARED_SONAME} " dylib)
+        if((linkage STREQUAL "static" AND dependencies MATCHES "/liblockdc(_postgres)?[.][^/\n]*dylib") OR
+           (linkage STREQUAL "shared" AND dylib EQUAL -1) OR
+           (linkage STREQUAL "shared" AND package STREQUAL "lockdc-postgres" AND
+            NOT dependencies MATCHES "@rpath/liblockdc_postgres[.][0-9]+[.]dylib "))
+            message(FATAL_ERROR "Unexpected ${package} ${linkage} linkage:\n${dependencies}")
+        endif()
+    elseif(linkage STREQUAL "static" AND LOCKDC_TARGET_ID MATCHES "musl" AND LOCKDC_FILE_BIN)
+        execute_process(COMMAND "${LOCKDC_FILE_BIN}" "${exe}"
+            OUTPUT_VARIABLE description COMMAND_ERROR_IS_FATAL ANY)
+        if(NOT description MATCHES "statically linked")
+            message(FATAL_ERROR "Expected a fully static musl consumer: ${description}")
+        endif()
+    endif()
+    if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
+        execute_process(COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${exe}"
+            TIMEOUT 30 COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+endfunction()
+
+set(sdk_libraries lockdc)
+set(lockdc_prefix "${release_prefix}")
+foreach(linkage static shared)
+    check_pkgconfig_consumer(lockdc ${linkage} test.c release_tarball_pkgconfig)
+endforeach()
+if(LOCKDC_BUILD_POSTGRES)
+    list(APPEND sdk_libraries lockdc_postgres)
+    set(lockdc_postgres_prefix "${provider_prefix}")
+    list(PREPEND lockdc_pkgconfig_path_entries "${provider_prefix}/lib/pkgconfig"
+        "${LOCKDC_EXTERNAL_ROOT}/cpktdb/install/lib/pkgconfig")
+    foreach(linkage static shared)
+        check_pkgconfig_consumer(lockdc-postgres ${linkage} postgres_sdk_consumer.c postgres_pkgconfig)
+    endforeach()
 endif()

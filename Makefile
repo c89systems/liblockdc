@@ -211,7 +211,7 @@ LOCKD_GO_MODULE_DIR := $(ROOT)/.cache/go/pkg/mod/pkt.systems/lockd@$(LOCKD_GO_VE
 	deps-debug deps-release deps-cross \
 	build build-debug build-host build-release build-e2e build-coverage build-fuzz \
 	test test-debug test-pouch-outbox-preflight test-host test-cross test-e2e test-install-tree example-smoke-local test-all test-coverage \
-	format \
+	format format-check \
 	finalize-slice valgrind coverage fuzz fuzz-smoke fuzz-long pouch-integration-fuzz bench benchmarks bench-check bench-gate benchmarks-go perf-gate benchmark-pouch-perf benchmark-outbox-pouch benchmark-outbox-stateful benchmark-outbox-command-wait benchmark-outbox-hardening benchmark-outbox-remote benchmark-pouch-routine benchmark-pouch-perf-index-docs benchmark-pouch-perf-full-text-keys benchmark-pouch-perf-full-text-reopen-keys benchmark-pouch-perf-flush-intermediate benchmark-pouch-perf-flush-reopen benchmark-pouch-go benchmark-pouch-go-fast benchmark-pouch-go-medium benchmark-pouch-go-acceptance benchmark-pouch-go-production benchmark-pouch-go-durable benchmark-pouch-go-compaction benchmark-pouch-go-concurrency benchmark-pouch-go-parity-gate benchmark-pouch-go-durable-gate benchmark-pouch-go-core-soak pouch-replay-capture-churn worst-case-scenario \
 	package package-source package-source-smoke package-checksums package-verify verify-release-archives verify-release-privacy clean-dist \
 	lua-rock lua-test lua-env release-lua-artifacts \
@@ -248,6 +248,7 @@ help:
 		'  Host port overrides: LOCKDC_DISK_A_PORT, LOCKDC_DISK_B_PORT, LOCKDC_S3_PORT, LOCKDC_MINIO_API_PORT, LOCKDC_MINIO_CONSOLE_PORT.' \
 		'  LOCKDC_E2E_KEEP_DEVSERVICES=1 explicitly keeps the E2E stack for debugging.' \
 		'make format             Run clang-format over repo .c and .h files.' \
+		'make format-check       Check C and header formatting without editing files.' \
 		'make finalize-slice     Run formatting plus the narrow debug test gate for an ordinary implementation slice.' \
 		'make valgrind           Build the valgrind preset and run the native Valgrind Memcheck subset.' \
 		'make coverage           Run the coverage preset and generate coverage-report.' \
@@ -302,7 +303,7 @@ help:
 		'make verify-release-privacy  Scan checksum-listed release artifacts for local private traces.' \
 		'make lua-rock           Build the Lua release package and source rock artifacts.' \
 		'make lua-test           Run local Lua layout, SDK, facade, and binding smoke tests.' \
-		'make lua-env            Print shell-evaluable exports for the repo-local Lua 5.5 rock tree.' \
+		'make lua-env            Print shell exports for the project Lua 5.5 runner and modules.' \
 		'make release-lua-artifacts  Stage Lua artifacts under build/package-lua/.' \
 		'make clean-dist         Reset dist/ release artifacts.' \
 		'make cross-build        Build all non-host cross release presets.' \
@@ -342,7 +343,7 @@ __deps-cross:
 	bash ./scripts/deps.sh deps-aarch64-linux-musl --for-build "$(ROOT)/build/aarch64-linux-musl-release"
 	bash ./scripts/deps.sh deps-armhf-linux-gnu --for-build "$(ROOT)/build/armhf-linux-gnu-release"
 	bash ./scripts/deps.sh deps-armhf-linux-musl --for-build "$(ROOT)/build/armhf-linux-musl-release"
-	if bash ./scripts/osxcross_available.sh; then bash ./scripts/deps.sh deps-arm64-apple-darwin --for-build "$(ROOT)/build/arm64-apple-darwin-release"; else printf '[deps] skipping deps-arm64-apple-darwin: osxcross toolchain not available\n'; fi
+	if [ -n "$${OSXCROSS_SDKROOT+x}" ] || bash ./scripts/osxcross_available.sh; then bash ./scripts/deps.sh deps-arm64-apple-darwin --for-build "$(ROOT)/build/arm64-apple-darwin-release"; else printf '[deps] skipping deps-arm64-apple-darwin: osxcross toolchain not available\n'; fi
 
 build-debug:
 	$(TIMED) build-debug $(MAKE_RECURSE) __build-debug
@@ -389,7 +390,7 @@ build-fuzz:
 
 __build-fuzz: deps_consumer := $(ROOT)/build/$(FUZZ_PRESET)
 __build-fuzz: __deps-debug
-	bash ./scripts/cpkt-aflpp.sh ensure
+	env -u MAKEFLAGS -u MFLAGS bash ./scripts/cpkt-aflpp.sh ensure
 	$(CMAKE) --preset $(FUZZ_PRESET)
 	$(CMAKE) --build --preset $(FUZZ_PRESET)
 
@@ -493,6 +494,9 @@ format:
 __format:
 	CLANG_FORMAT='$(CLANG_FORMAT)' bash ./scripts/format.sh
 
+format-check:
+	$(TIMED) format-check $(MAKE_RECURSE) __format-check
+
 __format-check:
 	CLANG_FORMAT='$(CLANG_FORMAT)' bash ./scripts/format.sh --check
 
@@ -513,7 +517,7 @@ test-coverage:
 	$(TIMED) test-coverage $(MAKE_RECURSE) __test-coverage
 
 __test-coverage: __build-coverage
-	$(CTEST) --preset $(COVERAGE_PRESET) --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
+	$(CTEST) --preset $(COVERAGE_PRESET) --stop-on-failure --no-tests=error --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
 	$(CMAKE) --build --preset coverage-report
 
 coverage:
@@ -1101,7 +1105,7 @@ lua-test:
 	$(TIMED) lua-test $(MAKE_RECURSE) __lua-test
 
 __lua-test: __build-debug
-	$(CTEST) --preset debug-lua --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
+	$(CTEST) --preset debug-lua --stop-on-failure --no-tests=error --parallel $(LOCKDC_CTEST_PARALLEL_LEVEL)
 
 lua-env:
 	@$(MAKE_RECURSE) --no-print-directory __lua-env >&2
@@ -1116,7 +1120,7 @@ lua-env:
 	printf 'export LOCKDC_PREFIX=%q\n' "$(LOCKDC_LUA_ENV_PACKAGE_PREFIX)/liblockdc-$$lockdc_version-x86_64-linux-gnu"
 	@printf 'export LOCKDC_LUA_BIN=%q\n' '$(X86_64_GNU_RELEASE_BUILD_DIR)/lockdc_lua_runner'
 	@printf 'export LUA_PATH=%q\n' '$(ROOT)/lua/?.lua;$(ROOT)/lua/?/init.lua;;'
-	@printf 'export LUA_CPATH=%q\n' '$(ROOT)/.luarocks-build/lockdc/?.so;;'
+	@printf 'export LUA_CPATH=%q\n' '$(X86_64_GNU_RELEASE_BUILD_DIR)/lua/?.so;;'
 
 __lua-env: __build-x86_64-linux-gnu-release
 	@:

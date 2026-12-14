@@ -1,5 +1,6 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/LcDependencyPins.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/release_privacy_scan.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/package_documentation.cmake")
 get_filename_component(LOCKDC_TEST_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 function(assert_contains archive_listing archive_path pattern description)
@@ -27,7 +28,7 @@ function(assert_symlink_target extract_root archive_path symlink_path)
     endif()
 endfunction()
 
-function(assert_shared_library_runpath extract_root archive_path shared_lib_name)
+function(assert_shared_library_metadata extract_root archive_path shared_lib_name soname path_tag)
     if(shared_lib_name MATCHES "\\.dylib$")
         string(REGEX MATCH "^lib[^.]+\\.[0-9]+\\." _darwin_versioned_name_match "${shared_lib_name}")
         if(NOT _darwin_versioned_name_match)
@@ -63,15 +64,10 @@ function(assert_shared_library_runpath extract_root archive_path shared_lib_name
                 "${otool_id_output}${otool_id_error}")
         endif()
         string(REGEX REPLACE "\n$" "" otool_id_output "${otool_id_output}")
-        if(NOT otool_id_output MATCHES "\n@rpath/")
+        string(REGEX REPLACE "^.*\n" "" install_name "${otool_id_output}")
+        if(NOT install_name STREQUAL "@rpath/${soname}")
             message(FATAL_ERROR
-                "archive Darwin shared library install name is not @rpath-relative in "
-                "lib/${shared_lib_name}: ${archive_path}\n${otool_id_output}")
-        endif()
-        if(otool_id_output MATCHES "\n@rpath/liblockdc\\.dylib($|\n)")
-            message(FATAL_ERROR
-                "archive Darwin shared library has an unversioned install name in "
-                "lib/${shared_lib_name}: ${archive_path}\n${otool_id_output}")
+                "Expected @rpath/${soname} in ${archive_path}, found ${install_name}")
         endif()
 
         execute_process(
@@ -152,14 +148,14 @@ function(assert_shared_library_runpath extract_root archive_path shared_lib_name
             "failed to inspect shared library dynamic tags in ${archive_path}\n${readelf_output}${readelf_error}")
     endif()
 
-    if(readelf_output MATCHES "\\(RUNPATH\\).*\\[/")
-        message(FATAL_ERROR
-            "archive contains absolute RUNPATH in lib/${shared_lib_name}: ${archive_path}\n${readelf_output}")
+    string(REGEX MATCH "[(]SONAME[)][^\n]*" soname_line "${readelf_output}")
+    string(FIND "${soname_line}" "[${soname}]" soname_index)
+    if(soname_index EQUAL -1)
+        message(FATAL_ERROR "Expected SONAME ${soname} in ${archive_path}, found ${soname_line}")
     endif()
-
-    if(NOT readelf_output MATCHES "\\(RUNPATH\\).*\\[\\$ORIGIN\\]")
+    if(NOT readelf_output MATCHES "[(]${path_tag}[)][^\n]*[[][$]ORIGIN[]]")
         message(FATAL_ERROR
-            "archive shared library is missing relocatable $ORIGIN RUNPATH in lib/${shared_lib_name}: ${archive_path}\n${readelf_output}")
+            "Expected $ORIGIN ${path_tag} in lib/${shared_lib_name}: ${archive_path}\n${readelf_output}")
     endif()
 endfunction()
 
@@ -505,6 +501,7 @@ function(assert_archive_layout archive_path version target_id shared_lib_name sh
     if(NOT extract_result EQUAL 0)
         message(FATAL_ERROR "failed to extract archive for validation: ${archive_path}")
     endif()
+    assert_packaged_documentation("${extract_root}/${archive_prefix}/share/doc/liblockdc")
     foreach(public_doc README.md CHANGELOG.md docs/c-api.md docs/development.md
         docs/releases.md docs/xa.md docs/postgres.md
         docs/lua.md docs/pouch-terminal-retention.md)
@@ -532,7 +529,8 @@ function(assert_archive_layout archive_path version target_id shared_lib_name sh
     if(DEFINED shared_link_name AND NOT "${shared_link_name}" STREQUAL "")
         assert_symlink_target("${extract_root}" "${archive_path}" "${archive_prefix}/lib/${shared_link_name}")
     endif()
-    assert_shared_library_runpath("${extract_root}/${archive_prefix}" "${archive_path}" "${shared_lib_name}")
+    assert_shared_library_metadata("${extract_root}/${archive_prefix}" "${archive_path}"
+        "${shared_lib_name}" "${shared_soname}" RUNPATH)
     assert_sdk_metadata("${extract_root}/${archive_prefix}" "${archive_path}" "${version}" "${target_id}" "${shared_lib_name}" "${shared_soname}" "${shared_link_name}")
     if(NOT DEFINED LOCKDC_SANITIZER_INSTRUMENTED OR LOCKDC_SANITIZER_INSTRUMENTED STREQUAL "" OR
        LOCKDC_SANITIZER_INSTRUMENTED STREQUAL "0")

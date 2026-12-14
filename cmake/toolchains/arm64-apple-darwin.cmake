@@ -2,8 +2,8 @@ set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_SYSTEM_PROCESSOR arm64)
 set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 
-get_filename_component(_lockdc_toolchain_resolver
-    "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-toolchains.sh" ABSOLUTE)
+include("${CMAKE_CURRENT_LIST_DIR}/../LcLifecycleScripts.cmake")
+set(_lockdc_toolchain_resolver "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-toolchains.sh")
 set(_lockdc_discovery_command "${CMAKE_COMMAND}" -E env)
 if(DEFINED LOCKDC_OSXCROSS_HOST AND NOT LOCKDC_OSXCROSS_HOST STREQUAL "")
     list(APPEND _lockdc_discovery_command "CPKT_OSXCROSS_HOST=${LOCKDC_OSXCROSS_HOST}")
@@ -22,7 +22,7 @@ if(NOT _lockdc_discovery_result EQUAL 0 OR
     message(FATAL_ERROR
         "Darwin osxcross and pinned host MIG are not ready. Run scripts/cpkt-toolchains.sh ensure arm64-apple-darwin and reconfigure. ${_lockdc_discovery_error}")
 endif()
-foreach(_lockdc_key root prefix mig migcom mig_revision)
+foreach(_lockdc_key root prefix sysroot mig migcom mig_revision)
     string(REGEX MATCH "(^|\n)${_lockdc_key}=([^\r\n]+)" _lockdc_match "${_lockdc_toolchain_description}")
     if(NOT _lockdc_match)
         message(FATAL_ERROR "Darwin resolver did not report ${_lockdc_key}")
@@ -39,32 +39,30 @@ set(CMAKE_OSX_DEPLOYMENT_TARGET "${LOCKDC_MACOS_DEPLOYMENT_TARGET}" CACHE STRING
 
 set(LOCKDC_OSXCROSS_BIN_DIR "${LOCKDC_OSXCROSS_ROOT}/bin")
 set(ENV{PATH} "${LOCKDC_OSXCROSS_BIN_DIR}:$ENV{PATH}")
-set(CMAKE_C_COMPILER "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-clang" CACHE FILEPATH "")
-set(CMAKE_CXX_COMPILER "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-clang++" CACHE FILEPATH "")
-set(CMAKE_AR "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-ar" CACHE FILEPATH "")
-set(CMAKE_RANLIB "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-ranlib" CACHE FILEPATH "")
-set(CMAKE_LINKER "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-ld" CACHE FILEPATH "")
-set(CMAKE_NM "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-nm" CACHE FILEPATH "")
-set(CMAKE_STRIP "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-strip" CACHE FILEPATH "")
-set(CMAKE_INSTALL_NAME_TOOL "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-install_name_tool" CACHE FILEPATH "")
-set(LOCKDC_OTOOL "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-otool" CACHE FILEPATH "")
-
-foreach(_lockdc_required_tool
-        CMAKE_C_COMPILER
-        CMAKE_CXX_COMPILER
-        CMAKE_AR
-        CMAKE_RANLIB
-        CMAKE_LINKER
-        CMAKE_NM
-        CMAKE_STRIP
-        CMAKE_INSTALL_NAME_TOOL
-        LOCKDC_OTOOL)
-    if(NOT EXISTS "${${_lockdc_required_tool}}")
+function(lockdc_set_osxcross_tool variable suffix)
+    set(tool "${LOCKDC_OSXCROSS_BIN_DIR}/${LOCKDC_OSXCROSS_HOST}-${suffix}")
+    if(DEFINED CACHE{${variable}} AND NOT "$CACHE{${variable}}" STREQUAL "${tool}")
         message(FATAL_ERROR
-            "The arm64 Apple Darwin osxcross toolchain is missing ${_lockdc_required_tool}: "
-            "${${_lockdc_required_tool}}. Set OSXCROSS_ROOT or install osxcross under $HOME/.local/cross/osxcross.")
+            "Cached ${variable} '$CACHE{${variable}}' conflicts with selected osxcross tool "
+            "'${tool}'. Run make clean before switching toolchains.")
     endif()
-endforeach()
+    if(NOT EXISTS "${tool}")
+        message(FATAL_ERROR
+            "The arm64 Apple Darwin osxcross toolchain is missing ${variable}: "
+            "${tool}. Set OSXCROSS_ROOT or install osxcross under $HOME/.local/cross/osxcross.")
+    endif()
+    set(${variable} "${tool}" CACHE FILEPATH "")
+endfunction()
+
+lockdc_set_osxcross_tool(CMAKE_C_COMPILER clang)
+lockdc_set_osxcross_tool(CMAKE_CXX_COMPILER clang++)
+lockdc_set_osxcross_tool(CMAKE_AR ar)
+lockdc_set_osxcross_tool(CMAKE_RANLIB ranlib)
+lockdc_set_osxcross_tool(CMAKE_LINKER ld)
+lockdc_set_osxcross_tool(CMAKE_NM nm)
+lockdc_set_osxcross_tool(CMAKE_STRIP strip)
+lockdc_set_osxcross_tool(CMAKE_INSTALL_NAME_TOOL install_name_tool)
+lockdc_set_osxcross_tool(LOCKDC_OTOOL otool)
 
 set(_lockdc_darwin_linker_flag "--ld-path=${CMAKE_LINKER}")
 foreach(_lockdc_linker_flags
@@ -78,19 +76,8 @@ endforeach()
 unset(_lockdc_linker_flags)
 unset(_lockdc_darwin_linker_flag)
 
-file(GLOB _lockdc_osxcross_sdks LIST_DIRECTORIES true "${LOCKDC_OSXCROSS_ROOT}/SDK/MacOSX*.sdk")
-if(NOT _lockdc_osxcross_sdks)
-    message(FATAL_ERROR "failed to locate a usable osxcross macOS SDK under ${LOCKDC_OSXCROSS_ROOT}/SDK")
-endif()
-list(SORT _lockdc_osxcross_sdks COMPARE NATURAL)
-list(REVERSE _lockdc_osxcross_sdks)
-list(GET _lockdc_osxcross_sdks 0 LOCKDC_OSXCROSS_SDK)
-if(NOT EXISTS "${LOCKDC_OSXCROSS_SDK}/usr/include")
-    message(FATAL_ERROR "failed to locate a usable osxcross macOS SDK under ${LOCKDC_OSXCROSS_ROOT}/SDK")
-endif()
-
-set(CMAKE_OSX_SYSROOT "${LOCKDC_OSXCROSS_SDK}" CACHE PATH "" FORCE)
-set(CMAKE_FIND_ROOT_PATH "${LOCKDC_OSXCROSS_SDK}")
+set(CMAKE_OSX_SYSROOT "${_lockdc_resolved_sysroot}" CACHE PATH "" FORCE)
+set(CMAKE_FIND_ROOT_PATH "${_lockdc_resolved_sysroot}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)

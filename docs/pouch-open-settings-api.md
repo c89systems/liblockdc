@@ -57,8 +57,8 @@ C89-compatible while using the full `uint64_t` mask. Unknown bits, invalid
 booleans, invalid engines, invalid compression, and selected empty strings are
 rejected by `lc_client_open()`.
 
-The settings object is valid only for exactly one local `pouch://` endpoint. A
-non-empty mask with a remote TCP/TLS or Unix-socket client returns
+Use the settings object with a single local `pouch://` or `pouch+multifile://`
+endpoint. A non-empty mask with a remote TCP/TLS or Unix-socket client returns
 `LC_ERR_INVALID` before the transport opens; the library never serializes
 local-root settings onto a remote request.
 
@@ -164,8 +164,10 @@ Common legacy options are:
 - `terminal_reclaim_min_bytes=<u64>` to set the minimum committed tail size
   for background terminal-history compaction of an active segment (default
   1 MiB). Repacking its mappings leaves the committed tail size intact.
-  Closed sources in a terminal pass can also qualify at the ordinary cut-off
-  for reclaimable bytes.
+  For closed sources in a single-file terminal pass, the reclaimable-byte
+  threshold is the smaller of this setting and the ordinary reclaim threshold,
+  capped at 256 KiB. A [partially repacked source](pouch-space.md#terminal-reclamation)
+  can resume below that threshold.
 - `queue_watch=true` to request queue notifications, with periodic rescans
   for time-based and missed changes
 - `query_engine=index|scan` and `query_fallback_engine=index|scan` for the

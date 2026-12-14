@@ -64,12 +64,14 @@ int REAL_FCNTL(int, int, ...);
 int WRAP_FCNTL(int fd, int command, ...) {
   va_list ap;
   struct flock *lock;
-  REQUIRE(command == F_OFD_SETLK || command == F_OFD_SETLKW ||
-          command == F_OFD_GETLK);
+  int pin_lock = command == F_OFD_SETLK || command == F_OFD_SETLKW ||
+                 command == F_OFD_GETLK;
+  /* gcov locks its data files with process locks during fork and exit. */
+  REQUIRE(pin_lock || command == F_SETLKW || command == F_SETLK);
   va_start(ap, command);
   lock = va_arg(ap, struct flock *);
   va_end(ap);
-  if (lock_fail && ++lock_calls == lock_fail) {
+  if (pin_lock && lock_fail && ++lock_calls == lock_fail) {
     errno = lock_reason;
     return -1;
   }

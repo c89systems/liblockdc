@@ -13,5 +13,5 @@ dependencies = { "lua >= 5.5, < 5.6", "lockdc == @PROJECT_VERSION@-1" }
 build = {
   type = "command",
   build_command = "bash scripts/build_postgres_lua_rock.sh \"$(CC)\" \"$(CFLAGS)\" \"$(LIBFLAG)\" \"$(OBJ_EXTENSION)\" \"$(LIB_EXTENSION)\" \"$(LUA_INCDIR)\" \"@PROJECT_VERSION@\"",
-  install = { lib = { ["lockdc.postgres"] = ".luarocks-build/lockdc/postgres.so" } },
+  install = { lib = { ["lockdc.postgres"] = "build/luarocks/lockdc/postgres.so" } },
 }

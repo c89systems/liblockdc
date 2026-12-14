@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.35.0
+
+- Build all seven SDKs with lonejson 0.54.0 (ABI 29), liblql 0.6.0 (ABI 0),
+  and libpslog 0.14.0 (ABI 0). The minimum versions for downstream consumers
+  are unchanged, as are the core ABI (10) and PostgreSQL provider ABI (0).
+- Include linked guides in SDK archives so readers can follow documentation
+  links offline.
+- Build the LuaRocks core module at the path the rockspec installs, preventing
+  an inherited build directory override from selecting an older module.
+- Check the selected Darwin SDK, compiler and linker against the configured
+  build before packaging. Exercise the packaged Linux SDKs and PostgreSQL
+  providers with native and emulated consumers.
+
 ## 0.34.0
 
 - Open and upgrade encrypted v0.32.0 Pouch stores even when pending history

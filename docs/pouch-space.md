@@ -224,6 +224,20 @@ wake waiters through the mapped readiness page. Each wake prompts a fresh
 queue scan. The timed rescan also observes changes when a publisher exits
 before notifying or a visibility timeout expires.
 
+## Terminal reclamation
+
+When a namespace has a terminal work hint, the background worker estimates
+dead payload bytes separately from sparse mapping overhead. Overlapping body
+references can inflate the live-byte estimate. If that estimate would rule
+out a source, the worker can count the union of live ranges incrementally.
+
+Each turn shares a budget of 256 range operations across sources, reserving
+128 for repacking. The sweep examines at most eight 32 KiB pieces, including
+pieces that cannot shrink. A deferred attempt advances the starting point
+for the next sweep so other sources get a turn. Unfinished work keeps the
+namespace hint pending. See the [open settings](pouch-open-settings-api.md)
+for the active and closed source thresholds.
+
 ## Verification and performance
 
 Test observable behavior through the production Pouch and lockd paths. Linux
@@ -234,7 +248,7 @@ lock ranges above the 32-bit offset limit. Readiness tests exercise simulated
 native hardware. Cover process and I/O failure, concurrent owners, retained readers,
 durable and NoSync recovery, fixed-capacity reclamation, explicit growth, and
 transaction completion. Use the applicable Pouch Space CTest groups and the
-[lifecycle comparison](../bench/pouch_space/lifecycle_compare.c).
+[lifecycle comparison](https://github.com/c89systems/liblockdc/blob/trunk/bench/pouch_space/lifecycle_compare.c).
 On Linux, the `pouch_space_smoke` target builds all executables selected by
 the `pouch-space` CTest label. On Apple Silicon it builds the platform,
 coordination, and physical storage executables. The platform probe checks
@@ -325,11 +339,11 @@ peak resident memory. Review these costs before deployment.
 
 ## Historical evidence
 
-- [Original proposal and design rationale](archive/pouch-space-proposal.md)
-- [Implementation history, tests, and benchmark results](archive/pouch-space-implementation.md)
-- [Foundation measurements and reproduction](archive/pouch-space-measurements.md)
-- [Original foundation design](archive/pouch-space-foundation-design.md)
-- [Multifile storage and directory conversion](archive/pouch-multifile-storage.md)
-- [Physical interface](../src/pouch_space/space.h)
+- [Original proposal and design rationale](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-space-proposal.md)
+- [Implementation history, tests, and benchmark results](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-space-implementation.md)
+- [Foundation measurements and reproduction](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-space-measurements.md)
+- [Original foundation design](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-space-foundation-design.md)
+- [Multifile storage and directory conversion](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-multifile-storage.md)
+- [Physical interface](https://github.com/c89systems/liblockdc/blob/trunk/src/pouch_space/space.h)
 
 Later implementation commits record their verification and measurements.

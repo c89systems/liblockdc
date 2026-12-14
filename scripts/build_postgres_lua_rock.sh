@@ -5,8 +5,8 @@ if [ "$#" -ne 7 ]; then
   exit 2
 fi
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-build_root="$repo_root/.luarocks-build/postgres"
-module_dir="$repo_root/.luarocks-build/lockdc"
+build_root="$repo_root/build/luarocks/postgres"
+module_dir="$repo_root/build/luarocks/lockdc"
 source "$repo_root/scripts/assert_generated_path.sh"
 lockdc_assert_generated_path "$repo_root" "$build_root"
 lockdc_assert_generated_path "$repo_root" "$module_dir"

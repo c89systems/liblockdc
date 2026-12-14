@@ -1,8 +1,10 @@
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/LcDependencyPins.cmake")
+
 function(lockdc_acquire_lonejson_lua_rock output)
     set(LOCKDC_ARCHIVE_COMPONENT "lonejson Lua rock")
-    set(LOCKDC_ARCHIVE_NAME "lonejson-0.53.1-1.src.rock")
-    set(LOCKDC_ARCHIVE_URL "https://github.com/c89systems/lonejson/releases/download/v0.53.1/${LOCKDC_ARCHIVE_NAME}")
-    set(LOCKDC_ARCHIVE_SHA256 "a5cbad0fd7bec5133502c45cef143f04f466d1150ea623700cd4bd770180a574")
+    set(LOCKDC_ARCHIVE_NAME "lonejson-${LOCKDC_LONEJSON_VERSION}-1.src.rock")
+    set(LOCKDC_ARCHIVE_URL "https://github.com/c89systems/lonejson/releases/download/v${LOCKDC_LONEJSON_VERSION}/${LOCKDC_ARCHIVE_NAME}")
+    set(LOCKDC_ARCHIVE_SHA256 "${LOCKDC_LONEJSON_LUA_ROCK_SHA256}")
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../cmake/acquire_verified_archive.cmake")
     set(${output} "${lockdc_archive_path}" PARENT_SCOPE)
 endfunction()

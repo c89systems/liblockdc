@@ -20,8 +20,7 @@ if(NOT DEFINED LOCKDC_VERSION OR "${LOCKDC_VERSION}" STREQUAL "")
     set(LOCKDC_VERSION "0.0.0")
 endif()
 
-find_program(LOCKDC_TAR_BIN NAMES tar REQUIRED)
-find_program(LOCKDC_GZIP_BIN NAMES gzip REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/LcArchive.cmake")
 
 set(source_root_name "liblockdc-${LOCKDC_VERSION}")
 set(archive_base "${LOCKDC_DIST_DIR}/${source_root_name}.tar")
@@ -41,30 +40,14 @@ execute_process(
             "${LOCKDC_ROOT}" "${stage_dir}" "${LOCKDC_VERSION}"
     RESULT_VARIABLE stage_result
 )
-if(NOT stage_result EQUAL 0)
-    file(REMOVE_RECURSE "${stage_root}")
-    message(FATAL_ERROR "failed to stage source archive tree")
-endif()
-
-execute_process(
-    COMMAND "${LOCKDC_TAR_BIN}" -cf "${archive_base}" --format=gnu --owner=0 --group=0
-            "${source_root_name}"
-    WORKING_DIRECTORY "${stage_root}"
-    RESULT_VARIABLE archive_result
-)
-if(NOT archive_result EQUAL 0)
-    file(REMOVE_RECURSE "${stage_root}")
-    message(FATAL_ERROR "failed to create source archive")
-endif()
-
-execute_process(
-    COMMAND "${LOCKDC_GZIP_BIN}" -9 -f -n "${archive_base}"
-    RESULT_VARIABLE gzip_result
-)
-if(NOT gzip_result EQUAL 0)
-    file(REMOVE_RECURSE "${stage_root}")
-    message(FATAL_ERROR "failed to gzip source archive")
+if(stage_result EQUAL 0)
+    lockdc_try_write_tarball("${stage_root}" "${source_root_name}" "${archive_path}" archive_error)
+else()
+    set(archive_error "failed to stage source archive tree: ${stage_result}")
 endif()
 
 file(REMOVE_RECURSE "${stage_root}")
+if(archive_error)
+    message(FATAL_ERROR "${archive_error}")
+endif()
 message(STATUS "Wrote ${archive_path}")

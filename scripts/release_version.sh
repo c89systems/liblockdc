@@ -12,13 +12,13 @@ fail() {
 }
 
 validate_semver() {
-  printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+  [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 }
 
 resolve_git_version() {
   local exact_tags exact_count exact_tag tag tag_type
 
-  exact_tags=$(git -C "$source_dir" tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' || true)
+  exact_tags=$(git -C "$source_dir" tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*')
   exact_count=0
   exact_tag=
   if [ -n "$exact_tags" ]; then
@@ -26,7 +26,10 @@ resolve_git_version() {
       if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
         continue
       fi
-      tag_type=$(git -C "$source_dir" cat-file -t "$tag")
+      if git -C "$source_dir" symbolic-ref --quiet "refs/tags/$tag" >/dev/null; then
+        fail "exact release tag $tag must not be symbolic"
+      fi
+      tag_type=$(git -C "$source_dir" cat-file -t "refs/tags/$tag")
       if [ "$tag_type" != "commit" ]; then
         fail "exact release tag $tag must be a lightweight tag that resolves directly to a commit"
       fi
@@ -60,13 +63,10 @@ fi
 
 if [ -n "$git_toplevel" ] && [ "$git_toplevel" = "$source_real" ]; then
   resolve_git_version
-elif [ -n "$override" ]; then
-  validate_semver "$override" || fail 'LOCKDC_VERSION_OVERRIDE must be a semantic version like 0.1.0'
-  printf '%s\n' "$override"
-elif [ -f "$source_dir/VERSION" ]; then
-  version=$(tr -d '[:space:]' <"$source_dir/VERSION")
+elif [[ -f "$source_dir/VERSION" && -s "$source_dir/RELEASE_MANIFEST" ]]; then
+  version=$(<"$source_dir/VERSION")
   validate_semver "$version" || fail 'VERSION must contain a semantic version like 0.1.0'
   printf '%s\n' "$version"
 else
-  printf '%s\n' '0.0.0'
+  fail 'source archive requires VERSION and RELEASE_MANIFEST'
 fi

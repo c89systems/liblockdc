@@ -8,10 +8,27 @@ function(lockdc_import_cmake_cache_value binary_dir var_name)
         REGEX "^${var_name}(:[^=]+)?="
         LIMIT_COUNT 1)
     if(cache_line)
+        # file(STRINGS) escapes list separators within a line (e.g. QEMU;-L;sysroot).
+        list(GET cache_line 0 cache_line)
         string(FIND "${cache_line}" "=" cache_separator)
         math(EXPR cache_value_start "${cache_separator} + 1")
         string(SUBSTRING "${cache_line}" ${cache_value_start} -1 cache_value)
         set(${var_name} "${cache_value}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+# Linux SDK consumers use the same runner and sysroot as the target tests.
+function(lockdc_sdk_runner)
+    if(NOT CMAKE_TOOLCHAIN_FILE OR LOCKDC_TARGET_ID MATCHES "-linux-")
+        lockdc_import_cmake_cache_value("${LOCKDC_BINARY_DIR}" CMAKE_CROSSCOMPILING_EMULATOR)
+        if(LOCKDC_TARGET_ID MATCHES "^(aarch64|armhf)-" AND CMAKE_TOOLCHAIN_FILE AND
+           NOT CMAKE_CROSSCOMPILING_EMULATOR)
+            message(FATAL_ERROR "Missing Linux SDK runner for ${LOCKDC_TARGET_ID}")
+        endif()
+        set(CMAKE_CROSSCOMPILING_EMULATOR "${CMAKE_CROSSCOMPILING_EMULATOR}" PARENT_SCOPE)
+        set(LOCKDC_RUN_DOWNSTREAM_BINARIES ON PARENT_SCOPE)
+    else()
+        set(LOCKDC_RUN_DOWNSTREAM_BINARIES OFF PARENT_SCOPE)
     endif()
 endfunction()
 
@@ -52,13 +69,15 @@ endfunction()
 
 function(lockdc_bootlin_runtime_link_flags runtime_loader runtime_dirs output)
     set(runtime_flags)
-    if(NOT "${runtime_loader}" STREQUAL "")
-        list(APPEND runtime_flags
-            "-Wl,--dynamic-linker,${runtime_loader}"
-            "-Wl,--disable-new-dtags")
-        foreach(runtime_dir IN LISTS runtime_dirs)
-            list(APPEND runtime_flags "-Wl,-rpath,${runtime_dir}")
-        endforeach()
+    if(runtime_loader)
+        list(APPEND runtime_flags "-Wl,--dynamic-linker,${runtime_loader}")
     endif()
+    # Linux needs transitive RPATH lookup even when using the native loader.
+    if(LOCKDC_TARGET_ID MATCHES "-linux-")
+        list(APPEND runtime_flags "-Wl,--disable-new-dtags")
+    endif()
+    foreach(runtime_dir IN LISTS runtime_dirs)
+        list(APPEND runtime_flags "-Wl,-rpath,${runtime_dir}")
+    endforeach()
     set(${output} "${runtime_flags}" PARENT_SCOPE)
 endfunction()

@@ -524,11 +524,11 @@ interval. Required coverage includes:
 ## Implementation boundaries
 
 The integration points are the request/result structures in
-[`lc.h`](../include/lc/lc.h), the client/lease/Lua forwarding paths, HTTP request
-construction in [`lc_state_api.c`](../src/lc_state_api.c), and both common and
+[`lc.h`](https://github.com/c89systems/liblockdc/blob/trunk/include/lc/lc.h), the client/lease/Lua forwarding paths, HTTP request
+construction in [`lc_state_api.c`](https://github.com/c89systems/liblockdc/blob/trunk/src/lc_state_api.c), and both common and
 streaming response-header parsers. Pouch state persistence and promotion live
-in [`lc_pouch_state.c`](../src/lc_pouch_state.c); lease/transaction/attachment
-policy lives in [`lc_pouch_client.c`](../src/lc_pouch_client.c). The existing
+in [`lc_pouch_state.c`](https://github.com/c89systems/liblockdc/blob/trunk/src/lc_pouch_state.c); lease/transaction/attachment
+policy lives in [`lc_pouch_client.c`](https://github.com/c89systems/liblockdc/blob/trunk/src/lc_pouch_client.c). The existing
 worker and durable maintenance scheduling are in
-[`lc_pouch.c`](../src/lc_pouch.c). Extend those boundaries rather than adding a
+[`lc_pouch.c`](https://github.com/c89systems/liblockdc/blob/trunk/src/lc_pouch.c). Extend those boundaries rather than adding a
 parallel storage engine, transaction coordinator, or scheduler.

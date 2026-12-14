@@ -59,10 +59,9 @@ endforeach()
 lockdc_resolve_bootlin_runtime("${CMAKE_SYSROOT}" "${LOCKDC_EXTERNAL_ROOT}"
     "${install_prefix}/lib" lockdc_bootlin_runtime_loader
     lockdc_bootlin_runtime_dirs)
-string(REPLACE ";" "\\;" lockdc_bootlin_runtime_dirs_arg
-    "${lockdc_bootlin_runtime_dirs}")
 lockdc_bootlin_runtime_link_flags("${lockdc_bootlin_runtime_loader}"
     "${lockdc_bootlin_runtime_dirs}" lockdc_bootlin_direct_link_flags)
+string(REPLACE ";" "\\;" runtime_flags_arg "${lockdc_bootlin_direct_link_flags}")
 
 foreach(forbidden_path
     "${install_prefix}/include/lonejson.h"
@@ -170,15 +169,8 @@ file(WRITE "${consumer_src_dir}/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.21)
 project(lockdc_install_tree_consumer C)
 
-if(NOT "${LOCKDC_BOOTLIN_RUNTIME_LOADER}" STREQUAL "")
-    set(CMAKE_SKIP_BUILD_RPATH TRUE)
-    add_link_options(
-        "LINKER:--dynamic-linker,${LOCKDC_BOOTLIN_RUNTIME_LOADER}"
-        "LINKER:--disable-new-dtags")
-    foreach(lockdc_runtime_dir IN LISTS LOCKDC_BOOTLIN_RUNTIME_DIRS)
-        add_link_options("LINKER:-rpath,${lockdc_runtime_dir}")
-    endforeach()
-endif()
+set(CMAKE_SKIP_BUILD_RPATH TRUE)
+add_link_options(${LOCKDC_SDK_RUNTIME_FLAGS})
 
 set(lockdc_search CONFIG PATHS "${LOCKDC_SDK_PREFIX}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 if(LOCKDC_SDK_DEV_ONLY)
@@ -305,25 +297,6 @@ int main(void) {
 }
 ]=])
 
-file(WRITE "${consumer_src_dir}/pkgconfig_static_main.c" [=[
-#include <lc/lc.h>
-
-int main(void) {
-    lonejson_int64 value;
-
-    value = 0;
-    return lc_version_string() != 0 && value == 0 ? 0 : 1;
-}
-]=])
-
-file(WRITE "${consumer_src_dir}/pkgconfig_shared_main.c" [=[
-#include <lc/lc.h>
-
-int main(void) {
-    return lc_version_string() != 0 ? 0 : 1;
-}
-]=])
-
 set(lockdc_consumer_prefix_path
     "${install_prefix}"
     "${LOCKDC_EXTERNAL_ROOT}/cpkt/install"
@@ -351,8 +324,7 @@ set(lockdc_consumer_configure_command
     "-Dpslog_DIR=${LOCKDC_EXTERNAL_ROOT}/pslog/install/lib/cmake/pslog"
     "-Dlonejson_DIR=${LOCKDC_EXTERNAL_ROOT}/lonejson/install/lib/cmake/lonejson"
     "-Dliblql_DIR=${LOCKDC_EXTERNAL_ROOT}/liblql/install/lib/cmake/liblql"
-    "-DLOCKDC_BOOTLIN_RUNTIME_LOADER=${lockdc_bootlin_runtime_loader}"
-    "-DLOCKDC_BOOTLIN_RUNTIME_DIRS=${lockdc_bootlin_runtime_dirs_arg}"
+    "-DLOCKDC_SDK_RUNTIME_FLAGS=${runtime_flags_arg}"
 )
 if(DEFINED CMAKE_TOOLCHAIN_FILE AND NOT CMAKE_TOOLCHAIN_FILE STREQUAL "")
     list(APPEND lockdc_consumer_configure_command "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
@@ -488,8 +460,7 @@ execute_process(
     COMMAND "${LOCKDC_C_COMPILER}"
         ${lockdc_consumer_compile_and_link_flags}
         ${lockdc_pkgconfig_shared_cflags_list}
-        "${consumer_src_dir}/pkgconfig_shared_main.c"
-        -Wl,-rpath,${install_prefix}/lib
+        "${consumer_src_dir}/main.c"
         -o "${lockdc_pkgconfig_shared_consumer}"
         ${lockdc_bootlin_direct_link_flags}
         ${lockdc_pkgconfig_shared_libs_list}
@@ -549,7 +520,7 @@ if(NOT DEFINED LOCKDC_SANITIZER_INSTRUMENTED OR LOCKDC_SANITIZER_INSTRUMENTED ST
             ${lockdc_consumer_compile_and_link_flags}
             ${lockdc_pkgconfig_cflags_list}
             -static
-            "${consumer_src_dir}/pkgconfig_static_main.c"
+            "${consumer_src_dir}/main.c"
             -o "${lockdc_pkgconfig_static_consumer}"
             ${lockdc_pkgconfig_libs_list}
         RESULT_VARIABLE lockdc_pkgconfig_build_result
@@ -585,4 +556,20 @@ if(NOT DEFINED LOCKDC_SANITIZER_INSTRUMENTED OR LOCKDC_SANITIZER_INSTRUMENTED ST
                 "file:\n${lockdc_pkgconfig_file_output}")
         endif()
     endif()
+endif()
+
+lockdc_sdk_runner()
+if(LOCKDC_RUN_DOWNSTREAM_BINARIES)
+    foreach(consumer IN ITEMS
+            "${consumer_bin_dir}/lockdc_install_tree_consumer_static"
+            "${consumer_bin_dir}/lockdc_install_tree_consumer_shared"
+            "${dev_consumer_bin_dir}/lockdc_install_tree_consumer_static"
+            "${lockdc_pkgconfig_shared_consumer}"
+            ${lockdc_pkgconfig_static_consumer})
+        execute_process(COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} "${consumer}"
+            TIMEOUT 30 RESULT_VARIABLE result)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "Installed SDK consumer failed (${result}): ${consumer}")
+        endif()
+    endforeach()
 endif()

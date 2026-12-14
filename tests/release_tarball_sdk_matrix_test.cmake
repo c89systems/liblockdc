@@ -30,19 +30,12 @@ foreach(lockdc_preset IN LISTS lockdc_release_presets)
             "${lockdc_build_dir}/package-metadata.cmake")
     endif()
 
-    # Execute native consumers in the same invocation that builds them. Cross
-    # consumers retain compile/link proof; their runtime lane uses its runner.
-    set(run_downstream OFF)
-    if(lockdc_preset MATCHES "^x86_64-linux-(gnu|musl)-release$")
-        set(run_downstream ON)
-    endif()
     execute_process(
         COMMAND "${CMAKE_COMMAND}"
             -DLOCKDC_BINARY_DIR=${lockdc_build_dir}
             -DLOCKDC_ROOT=${LOCKDC_ROOT}
             -DLOCKDC_DIST_DIR=${lockdc_dist_dir}
             -DLOCKDC_USE_EXISTING_ARCHIVE=ON
-            -DLOCKDC_RUN_DOWNSTREAM_BINARIES=${run_downstream}
             -P "${LOCKDC_ROOT}/tests/release_tarball_sdk_test.cmake"
         RESULT_VARIABLE verify_result
         OUTPUT_VARIABLE verify_stdout

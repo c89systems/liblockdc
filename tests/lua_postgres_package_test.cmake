@@ -1,20 +1,27 @@
 include("${LOCKDC_ROOT}/tests/bootlin_runtime_test_support.cmake")
-include("${LOCKDC_BINARY_DIR}/package-metadata.cmake")
+if(NOT LOCKDC_USE_EXISTING_ARCHIVE)
+    include("${LOCKDC_BINARY_DIR}/package-metadata.cmake")
+endif()
 lockdc_import_cmake_cache_value("${LOCKDC_BINARY_DIR}" CMAKE_TOOLCHAIN_FILE)
 set(root "${LOCKDC_BINARY_DIR}/lua-postgres-package-test")
-set(dist "${root}/dist")
 set(sdk "${root}/sdk")
 file(REMOVE_RECURSE "${root}")
-file(MAKE_DIRECTORY "${dist}" "${root}/unpacked" "${root}/tmp")
+file(MAKE_DIRECTORY "${root}/unpacked" "${root}/tmp")
 function(checked label)
     execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE error)
     if(NOT rc EQUAL 0)
         message(FATAL_ERROR "${label} failed (${rc})\n${output}\n${error}")
     endif()
 endfunction()
-checked("Lua source package" "${CMAKE_COMMAND}" -DLOCKDC_ROOT=${LOCKDC_ROOT}
-    -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR} -DLOCKDC_DIST_DIR=${dist}
-    -P "${LOCKDC_ROOT}/cmake/package_lua_rock.cmake")
+if(LOCKDC_USE_EXISTING_ARCHIVE)
+    set(dist "${lockdc_dist_dir}")
+else()
+    set(dist "${root}/dist")
+    file(MAKE_DIRECTORY "${dist}")
+    checked("Lua source package" "${CMAKE_COMMAND}" -DLOCKDC_ROOT=${LOCKDC_ROOT}
+        -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR} -DLOCKDC_DIST_DIR=${dist}
+        -P "${LOCKDC_ROOT}/cmake/package_lua_rock.cmake")
+endif()
 set(rock "${dist}/lockdc-postgres-${LOCKDC_VERSION}-1.src.rock")
 if(NOT EXISTS "${rock}" OR NOT EXISTS "${dist}/lockdc-postgres-${LOCKDC_VERSION}-1.rockspec")
     message(FATAL_ERROR "Missing selected PostgreSQL Lua release artifacts")
@@ -36,10 +43,19 @@ string(FIND "${spec}" "${LOCKDC_ROOT}" private_path)
 if(local_source EQUAL -1 OR NOT private_path EQUAL -1)
     message(FATAL_ERROR "PostgreSQL source rock has invalid/private source metadata")
 endif()
-foreach(component runtime dev postgres-runtime postgres-dev)
-    checked("Installed ${component} SDK" "${CMAKE_COMMAND}" --install "${LOCKDC_BINARY_DIR}"
-        --prefix "${sdk}" --component ${component})
-endforeach()
+if(LOCKDC_USE_EXISTING_ARCHIVE)
+    file(MAKE_DIRECTORY "${sdk}")
+    foreach(package liblockdc liblockdc-postgres)
+        checked("Extract ${package} SDK" tar -xzf
+            "${dist}/${package}-${LOCKDC_VERSION}-${LOCKDC_TARGET_ID}.tar.gz"
+            --strip-components=1 -C "${sdk}")
+    endforeach()
+else()
+    foreach(component runtime dev postgres-runtime postgres-dev)
+        checked("Installed ${component} SDK" "${CMAKE_COMMAND}" --install "${LOCKDC_BINARY_DIR}"
+            --prefix "${sdk}" --component ${component})
+    endforeach()
+endif()
 set(prefixes "${sdk}")
 foreach(component cpkt cpktdb pslog lonejson liblql)
     string(APPEND prefixes ":${LOCKDC_EXTERNAL_ROOT}/${component}/install")
@@ -59,6 +75,10 @@ set(module "${LOCKDC_BINARY_DIR}/lua-rock-tests/lua-postgres-package/tree/lib/lu
 file(STRINGS "${module}" linked_paths REGEX "${link_probe}")
 if(NOT linked_paths)
     message(FATAL_ERROR "Installed PostgreSQL Lua module discarded downstream LDFLAGS")
+endif()
+# The matrix owns the final checksums and privacy scan. Keep rebuild checks local.
+if(LOCKDC_USE_EXISTING_ARCHIVE)
+    return()
 endif()
 # Rebuilding a rockspec reuses its CMake build directory. A changed LDFLAGS
 # must affect the next link, rather than retaining CMake's initial environment.
@@ -80,7 +100,7 @@ foreach(pass first second)
         "${CMAKE_C_COMPILER}" "-O0" "-shared" o so
         "${LOCKDC_EXTERNAL_ROOT}/cpkt/install/include" "${LOCKDC_VERSION}")
 endforeach()
-file(STRINGS "${source}/.luarocks-build/lockdc/postgres.so" linked_paths
+file(STRINGS "${source}/build/luarocks/lockdc/postgres.so" linked_paths
     REGEX "${link_probe}-second")
 if(NOT linked_paths)
     message(FATAL_ERROR "Rebuilt PostgreSQL Lua module ignored changed downstream LDFLAGS")

@@ -16,7 +16,8 @@ lua_incdir="$6"
 expected_lockdc_version="$7"
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-build_root="${LOCKDC_LUAROCKS_BUILD_ROOT:-${repo_root}/.luarocks-build}"
+# The rockspec installs build/luarocks/lockdc/core.so relative to its source tree.
+build_root="$repo_root/build/luarocks"
 module_dir="${build_root}/lockdc"
 object_path="${build_root}/lockdc_lua.${obj_ext}"
 collections_object_path="${build_root}/lockdc_collections_lua.${obj_ext}"

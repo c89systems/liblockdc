@@ -87,61 +87,7 @@ file(RENAME "${extract}/${core_name}" "${root}/relocated-core-archive")
 file(RENAME "${extract}/${provider_name}" "${root}/relocated-provider-archive")
 set(core_sdk "${root}/relocated-core-archive")
 set(sdk "${root}/relocated-provider-archive")
-lockdc_assert_pkgconfig_requires("${sdk}/lib/pkgconfig/lockdc-postgres.pc"
-  "lockdc >= ${LOCKDC_COMPATIBLE_SINCE}, cpkt-postgres >= 18.6")
-foreach(public_doc CHANGELOG.md docs/postgres.md docs/xa.md docs/lua.md)
-  get_filename_component(doc_name "${public_doc}" NAME)
-  set(packaged_doc "${sdk}/share/doc/liblockdc_postgres/${doc_name}")
-  if(NOT EXISTS "${packaged_doc}")
-    message(FATAL_ERROR "Provider archive is missing documentation: ${doc_name}")
-  endif()
-  file(SHA256 "${LOCKDC_ROOT}/${public_doc}" expected_doc_digest)
-  file(SHA256 "${packaged_doc}" packaged_doc_digest)
-  if(NOT expected_doc_digest STREQUAL packaged_doc_digest)
-    message(FATAL_ERROR "Provider archive contains stale documentation: ${doc_name}")
-  endif()
-endforeach()
-foreach(provider core db)
-  if(provider STREQUAL "core")
-    set(bundle cpkt)
-  else()
-    set(bundle cpktdb)
-  endif()
-  file(SHA256 "${LOCKDC_EXTERNAL_ROOT}/${bundle}/install/share/cpkt/packages/${provider}.json" expected)
-  file(SHA256 "${sdk}/share/doc/liblockdc_postgres/sdk-provenance/${provider}.json" actual)
-  if(NOT expected STREQUAL actual)
-    message(FATAL_ERROR "Archived ${provider} SDK provenance changed")
-  endif()
-  file(READ "${sdk}/share/doc/liblockdc_postgres/sdk-provenance/${provider}.json" provider_manifest)
-  string(JSON ${provider}_release GET "${provider_manifest}" release_version)
-endforeach()
-foreach(license cpkt cpktdb postgresql openldap cyrus-sasl krb5 curl openssl zlib nghttp2 libssh2)
-  if(NOT EXISTS "${sdk}/share/doc/liblockdc_postgres/licenses/${license}/LICENSE")
-    message(FATAL_ERROR "Archived provider license missing: ${license}")
-  endif()
-endforeach()
-if(EXISTS "${sdk}/include/lc/lc.h" OR EXISTS "${sdk}/lib/liblockdc.a" OR
-   EXISTS "${sdk}/lib/libpq.a" OR EXISTS "${sdk}/lib/cmake/lockdc")
-  message(FATAL_ERROR "Provider archive bundles core/native SDK payload")
-endif()
-if(EXISTS "${core_sdk}/include/lc/postgres.h" OR EXISTS "${core_sdk}/lib/liblockdc_postgres.a")
-  message(FATAL_ERROR "Core archive bundles optional provider payload")
-endif()
-foreach(required lib/liblockdc_postgres.a lib/liblockdc_postgres.so
-    include/lc/postgres.h lib/cmake/lockdc_postgres/lockdc_postgresConfig.cmake
-    lib/pkgconfig/lockdc-postgres.pc share/lockdc_postgres/package-metadata.cmake)
-  if(NOT EXISTS "${sdk}/${required}")
-    message(FATAL_ERROR "Provider archive is missing ${required}")
-  endif()
-endforeach()
-include("${sdk}/share/lockdc_postgres/package-metadata.cmake")
-set(notices_path "${sdk}/share/doc/liblockdc_postgres/lockdc-postgres-notices.txt")
-file(READ "${notices_path}" notices)
-string(FIND "${notices}" "Consumed SDK releases: cpkt ${core_release}, cpktdb ${db_release}." version_notice)
-if(NOT LOCKDC_POSTGRES_CPKT_VERSION STREQUAL core_release
-   OR NOT LOCKDC_POSTGRES_CPKTDB_VERSION STREQUAL db_release OR version_notice EQUAL -1)
-  message(FATAL_ERROR "Archived PostgreSQL SDK versions differ from the selected SDK manifests")
-endif()
+lockdc_check_postgres_archive("${sdk}" "${core_sdk}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -DLOCKDC_ROOT=${LOCKDC_ROOT}
     -DLOCKDC_BINARY_DIR=${LOCKDC_BINARY_DIR} -DLOCKDC_DIST_DIR=${dist}
     -P "${LOCKDC_ROOT}/cmake/package_checksums.cmake"
@@ -156,24 +102,7 @@ if(selected_checksum EQUAL -1)
 endif()
 set(source "${root}/consumer")
 file(MAKE_DIRECTORY "${source}")
-file(WRITE "${source}/main.c" [=[
-#include <lc/postgres.h>
-int main(void) {
-  lc_xa_connection_view view;
-  lc_postgres *resource = (lc_postgres *)1;
-  lc_postgres_config config;
-  lc_xa_coordinator *coordinator = (lc_xa_coordinator *)1;
-  const lc_xa_driver *driver = lc_postgres_driver();
-  config.resource_id = "invalid";
-  config.connection_info = "host=/invalid";
-  lc_xa_connection_view_init(&view);
-  return driver->size != sizeof(*driver) || driver->abi_version != LC_XA_DRIVER_ABI ||
-         view.size != sizeof(view) || view.abi_version != LC_XA_CONNECTION_VIEW_ABI ||
-         lc_postgres_open(0, &config, &resource, 0) != LC_ERR_INVALID ||
-         resource != 0 || lc_xa_coordinator_open(0, 0, &coordinator, 0) != LC_ERR_INVALID ||
-         coordinator != 0 || cpkt_postgres_library_version() < 180000;
-}
-]=])
+configure_file("${LOCKDC_ROOT}/tests/integration/postgres_sdk_consumer.c" "${source}/main.c" COPYONLY)
 file(WRITE "${source}/main.cpp" [=[
 #include <lc/postgres.h>
 int main() {

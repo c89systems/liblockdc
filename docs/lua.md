@@ -60,6 +60,11 @@ For local examples and test modules, use the `LOCKDC_LUA_BIN` value printed by
 Bootlin runtime. LuaRocks remains a packaging tool; it is not used as the
 interpreter for a Bootlin-built native module.
 
+The rockspecs install `build/luarocks/lockdc/core.so` and, for the optional
+provider, `build/luarocks/lockdc/postgres.so` relative to the rock source
+directory. These are separate from the CMake modules on the local runner's
+search path.
+
 ## Local runner and search paths
 
 `make lua-env` prints shell-evaluable exports for the project-built Bootlin Lua
@@ -79,10 +84,10 @@ The LuaRocks path export supplies the installed `lonejson` module as well as
 interpreter: prefix-selected `lockdc` modules carry their SDK runtime path and
 the lifecycle checks them through the Bootlin runner.
 
-SDK builds use lonejson 0.53.1 for mapped state load/save and internal typed
+SDK builds use lonejson 0.54.0 for mapped state load/save and internal typed
 JSON parsing. The Lua rock accepts lonejson 0.51.0-1 or newer.
 
-Lonejson 0.53.1 uses native ABI **29**, introduced in 0.49.0 with an additional
+Lonejson 0.54.0 uses native ABI **29**, introduced in 0.49.0 with an additional
 runtime receiver method. When upgrading from liblockdc 0.30.x, rebuild the Lua
 native modules against the new SDK and install a supported lonejson rock.
 Use matching headers and libraries throughout the embedding application.
@@ -1176,7 +1181,7 @@ The receiver has `register_start(name, configuration, deadline_ms)`,
 `begin_start(deadline_ms)`, `adopt_start(id, deadline_ms)`,
 `recover_start(id, deadline_ms)`, `retire_start(deadline_ms)` and
 `close_blocking()`. A C embedding explicitly registers linked drivers through
-[`lc_lua_xa_register_driver`](../src/lua/lockdc_lua.h); missing registration
+[`lc_lua_xa_register_driver`](https://github.com/c89systems/liblockdc/blob/trunk/src/lua/lockdc_lua.h); missing registration
 returns `nil, error, ERR_INVALID`. Configuration conversion is protected against
 Lua exceptions and its temporary is released before native operation advancement.
 
@@ -1216,7 +1221,7 @@ unbound Lua outbox callbacks retain their existing behavior.
 
 A borrow's `view()` exposes identity/kind metadata, and `close()` releases its
 reference. C query adapters consume either facade or core borrow values through
-[`lc_lua_xa_borrow_retain`](../src/lua/lockdc_lua.h), retain the token while results
+[`lc_lua_xa_borrow_retain`](https://github.com/c89systems/liblockdc/blob/trunk/src/lua/lockdc_lua.h), retain the token while results
 or callbacks use it, and revalidate with `lc_xa_borrow_view` before every native
 access. No native pointer or private userdata layout is part of the Lua API.
 Prepare requires every borrower/result to release protocol ownership first.
@@ -1262,7 +1267,7 @@ selects `LOCKDC_LUA_TOOLCHAIN_FILE`; headers come from the selected Lua 5.5 SDK.
 
 Fully static embeddings compile the facade sources, link the public static
 provider target, and preload `luaopen_lockdc_postgres` with `luaL_requiref`.
-The [`lc_lua_postgres_register`](../src/lua/lockdc_postgres_lua.h) C helper also
+The [`lc_lua_postgres_register`](https://github.com/c89systems/liblockdc/blob/trunk/src/lua/lockdc_postgres_lua.h) C helper also
 remains available. This capability is absent from the base core module; requiring
 the optional module is explicit Lua module loading, not core plugin discovery.
 Provider callbacks and query adapters must remain linked for all retained tokens.
@@ -1345,10 +1350,10 @@ local receipt, err, code, state = coordinator:transaction(function(tx)
 end)
 ```
 
-The [compiled embedding](../tests/integration/test_lua_postgres_xa.c) uses only
+The [compiled embedding](https://github.com/c89systems/liblockdc/blob/trunk/tests/integration/test_lua_postgres_xa.c) uses only
 this public bridge and cpktdb's public C89 facade. Its explicitly named blocking
 query helper is a bounded test adapter; application adapters may expose their
-own asynchronous operations. The [Lua E2E](../tests/lua/test_lockdc_postgres_xa.lua)
+own asynchronous operations. The [Lua E2E](https://github.com/c89systems/liblockdc/blob/trunk/tests/lua/test_lockdc_postgres_xa.lua)
 checks real COMMIT and ABORT outcomes across two independent PostgreSQL instances,
 Pouch and outbox, including SQL failure and borrow release/GC. An ordinary
 unbound Lua outbox transaction does not enroll SQL automatically.

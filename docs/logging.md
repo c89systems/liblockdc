@@ -145,6 +145,15 @@ Pouch storage logs may use these storage-specific fields when relevant:
 - `elapsed_ms`
 - `error`
 
+## Pouch migration warnings
+
+After publishing an [encrypted container upgrade](pouch-storage.md#upgrade-a-v0320-encrypted-container),
+Pouch logs `migration.history_rescan_required` at warning level once per
+namespace with incomplete pending history. The fields are `namespace`, `path`
+and `reason`. With a null logger the warning is silent, including on stderr.
+History reads behind the new baseline still report
+`pouch_history_rescan_required`. [Rebuild the consumer from current state](pouch-backup.md#resume-a-durable-history-consumer).
+
 ## Pouch maintenance completion
 
 `compaction.complete` reports `cleanup_deleted` as the number of obsolete

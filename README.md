@@ -315,7 +315,7 @@ and the [release notes](CHANGELOG.md) before upgrading.
 
 | Topic | Guide |
 | --- | --- |
-| C handles, ownership and streaming | [C API](docs/c-api.md), [public header](include/lc/lc.h), [C examples](examples/) |
+| C handles, ownership and streaming | [C API](docs/c-api.md), [public header](https://github.com/c89systems/liblockdc/blob/trunk/include/lc/lc.h), [C examples](examples/) |
 | Lua installation, usage and embedding | [Lua SDK](docs/lua.md), [Lua examples](examples/lua/README.md) |
 | Pouch options, migration and codecs | [Opening Pouch](docs/pouch-open-settings-api.md), [compression](docs/pouch-compression.md) |
 | Online checkpoints and root recovery | [Backup and restore](docs/pouch-backup.md) |

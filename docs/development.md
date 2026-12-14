@@ -5,7 +5,8 @@ development target is x86_64 Linux.
 
 ## Build and test
 
-Install GNU Make, Ninja, Git, and CMake 3.25 or later for the presets.
+Install Bash 4.4 or later, GNU Make, Ninja, Git, curl and CMake 3.25 or later for
+the presets.
 The normal Make targets prepare the pinned Bootlin toolchain and SDKs.
 
 ```sh
@@ -23,7 +24,7 @@ ctest --preset debug --output-on-failure --no-tests=error -R '^pouch_space_backu
 
 Use `make test-all` for Debug and E2E with native lockd and MinIO fixtures.
 That path also requires Go and curl. Use `make test-e2e` to exercise the
-[rootless Podman environment](../devenv/README.md). See the
+[rootless Podman environment](https://github.com/c89systems/liblockdc/blob/trunk/devenv/README.md). See the
 [NFSv4 mount guide](pouch-storage.md#local-nfsv4-test-mounts) for shared-storage
 integration tests and the [benchmark guide](../benchmark/README.md) for
 performance checks. Release checks are listed in the [release guide](releases.md).
@@ -31,9 +32,12 @@ performance checks. Release checks are listed in the [release guide](releases.md
 Linux glibc Debug CTest uses 128 KiB default worker stacks to match musl.
 Run the stack checks with `ctest --preset debug --output-on-failure -L stack`.
 
+Run `make clean` before rebuilding the fuzz preset after an AFL++ compiler
+revision change. This lets CMake apply the preset to the new compiler.
+
 The manual GitHub workflows provide
-[native correctness](../.github/workflows/native-correctness.yml) and
-[macOS diagnostics](../.github/workflows/pouch-space-macos.yml) on published refs.
+[native correctness](https://github.com/c89systems/liblockdc/blob/trunk/.github/workflows/native-correctness.yml) and
+[macOS diagnostics](https://github.com/c89systems/liblockdc/blob/trunk/.github/workflows/pouch-space-macos.yml) on published refs.
 
 ## clangd and public headers
 
@@ -54,14 +58,16 @@ cmake --build --preset debug --target regenerate-pouch-follow
 
 ## Dependencies
 
-[Build pins and checksums](../cmake/LcDependencyPins.cmake) and
-[consumer version floors](../CMakeLists.txt) are maintained in CMake. cpkt
+[Build pins and checksums](https://github.com/c89systems/liblockdc/blob/trunk/cmake/LcDependencyPins.cmake) and
+[consumer version floors](https://github.com/c89systems/liblockdc/blob/trunk/CMakeLists.txt) are maintained in CMake. cpkt
 supplies system libraries, the Lua runtime, and test-only cmocka. libpslog,
 lonejson, and liblql are separate SDKs.
 
 `CPKT_TOOLCHAIN_CACHE` and `CPKT_DEPENDENCY_CACHE` override the shared
 `~/.cache/cpkt/toolchains` and `~/.cache/cpkt/deps` defaults. With
-`XDG_CACHE_HOME` set, the defaults are under that directory. Use an absolute
+`XDG_CACHE_HOME` set, the defaults are under that directory. For an existing
+build, `--for-build` uses the `CPKT_DEPENDENCY_CACHE` value saved by CMake
+before consulting the environment. Use an absolute
 `CPKT_DEPENDENCY_CACHE` override for LuaRocks validation.
 
 If an extracted SDK under `.cache/deps/<target>/<component>/` is incomplete,

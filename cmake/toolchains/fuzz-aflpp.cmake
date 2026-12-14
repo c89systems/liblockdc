@@ -5,8 +5,7 @@ set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 include("${CMAKE_CURRENT_LIST_DIR}/../CpktBootlinToolchain.cmake")
 cpkt_configure_bootlin_toolchain(x86_64-linux-gnu)
 
-set(_lockdc_aflpp_resolver "${CMAKE_CURRENT_LIST_DIR}/../../scripts/cpkt-aflpp.sh")
-get_filename_component(_lockdc_aflpp_resolver "${_lockdc_aflpp_resolver}" ABSOLUTE)
+set(_lockdc_aflpp_resolver "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-aflpp.sh")
 execute_process(
     COMMAND "${_lockdc_aflpp_resolver}" discover
     RESULT_VARIABLE _lockdc_aflpp_result

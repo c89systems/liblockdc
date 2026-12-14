@@ -160,6 +160,8 @@ if(NOT source_extract_result EQUAL 0)
 endif()
 
 set(lockdc_lua_source_extract_root "${lockdc_lua_source_unpack_root}/liblockdc-lua-${LOCKDC_VERSION}")
+include("${CMAKE_CURRENT_LIST_DIR}/package_documentation.cmake")
+assert_packaged_documentation("${lockdc_lua_source_extract_root}")
 foreach(required_source
     "LICENSE"
     "README.md"
@@ -365,4 +367,8 @@ if(NOT lua_result EQUAL 0)
         "standalone Lua release package validation failed\n"
         "stdout:\n${lua_stdout}\n"
         "stderr:\n${lua_stderr}")
+endif()
+
+if(LOCKDC_USE_EXISTING_ARCHIVE AND LOCKDC_BUILD_POSTGRES)
+    include("${LOCKDC_ROOT}/tests/lua_postgres_package_test.cmake")
 endif()

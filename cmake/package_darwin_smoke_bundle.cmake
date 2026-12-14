@@ -28,6 +28,7 @@ endfunction()
 lockdc_import_cache_path(CMAKE_C_COMPILER)
 lockdc_import_cache_path(CMAKE_LINKER)
 lockdc_import_cache_path(CMAKE_TOOLCHAIN_FILE)
+lockdc_import_cache_path(CMAKE_OSX_DEPLOYMENT_TARGET)
 lockdc_import_cache_path(CMAKE_BUILD_TYPE)
 lockdc_import_cache_path(LOCKDC_OTOOL)
 
@@ -143,6 +144,7 @@ set(configure_args
     -S "${consumer_src_dir}"
     -B "${consumer_bin_dir}"
     "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+    "-DLOCKDC_MACOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
     "-DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
     "-DCMAKE_PREFIX_PATH=${lockdc_consumer_prefix_path_arg}"
     "-Dlockdc_DIR=${release_prefix}/lib/cmake/lockdc"

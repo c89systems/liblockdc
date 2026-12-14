@@ -72,25 +72,23 @@ if(NOT lockdc_cache_hit)
     string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef lockdc_tmp_suffix)
     set(lockdc_tmp_path "${lockdc_archive_path}.tmp.${lockdc_tmp_suffix}")
     file(REMOVE "${lockdc_tmp_path}")
-    file(DOWNLOAD
-        "${LOCKDC_ARCHIVE_URL}"
-        "${lockdc_tmp_path}"
+    find_program(lockdc_curl NAMES curl REQUIRED)
+    execute_process(
+        COMMAND "${lockdc_curl}" --disable --fail --location --silent --show-error
+                --proto =https --retry 2 --speed-limit 1 --speed-time 60
+                --output "${lockdc_tmp_path}" "${LOCKDC_ARCHIVE_URL}"
+        # Bound all attempts and retry delays with one deadline.
         TIMEOUT "${LOCKDC_ARCHIVE_TIMEOUT}"
-        INACTIVITY_TIMEOUT 60
-        TLS_VERIFY ON
-        STATUS lockdc_download_status
-        LOG lockdc_download_log)
-    list(GET lockdc_download_status 0 lockdc_download_code)
-    list(GET lockdc_download_status 1 lockdc_download_message)
-    if(NOT lockdc_download_code EQUAL 0)
+        RESULT_VARIABLE lockdc_download_code
+        ERROR_VARIABLE lockdc_download_message)
+    if(NOT lockdc_download_code STREQUAL "0")
         file(REMOVE "${lockdc_tmp_path}")
         message(FATAL_ERROR
             "failed to acquire ${LOCKDC_ARCHIVE_COMPONENT} archive\n"
             "url=${LOCKDC_ARCHIVE_URL}\n"
             "expected_sha256=${lockdc_archive_sha256}\n"
             "cache_path=${lockdc_archive_path}\n"
-            "status=${lockdc_download_code}: ${lockdc_download_message}\n"
-            "${lockdc_download_log}")
+            "status=${lockdc_download_code}: ${lockdc_download_message}")
     endif()
 
     file(SHA256 "${lockdc_tmp_path}" lockdc_tmp_sha256)
@@ -105,5 +103,9 @@ if(NOT lockdc_cache_hit)
             "cache_path=${lockdc_archive_path}")
     endif()
 
-    file(RENAME "${lockdc_tmp_path}" "${lockdc_archive_path}")
+    file(RENAME "${lockdc_tmp_path}" "${lockdc_archive_path}" RESULT publish_result)
+    if(NOT publish_result STREQUAL "0")
+        file(REMOVE "${lockdc_tmp_path}")
+        message(FATAL_ERROR "Cannot publish ${lockdc_archive_path}: ${publish_result}")
+    endif()
 endif()

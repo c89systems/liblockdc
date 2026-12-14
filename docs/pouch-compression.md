@@ -39,4 +39,4 @@ stored mode advances after the replacement work is complete.
 A `pouch://` open of a legacy directory follows the
 [migration contract](pouch-storage.md#upgrade-a-multifile-root). The
 `pouch+multifile://` receiver uses the
-[legacy directory conversion protocol](archive/pouch-multifile-compression.md).
+[legacy directory conversion protocol](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-multifile-compression.md).

@@ -134,8 +134,13 @@ static int setup(void **state) {
       strcpy(branch->txn_id, f->branches[0].txn_id);
     assert_int_equal(lc_xid_new(branch->resource_id, &f->error), LC_OK);
     assert_int_equal(lc_xid_new(branch->branch_id, &f->error), LC_OK);
-    assert_true(snprintf(branch->gid, sizeof(branch->gid), "lc-%s-%s",
-                         branch->txn_id, branch->branch_id) > 0);
+    {
+      char gid[sizeof(branch->gid)];
+      int length = snprintf(gid, sizeof(gid), "lc-%s-%s", branch->txn_id,
+                            branch->branch_id);
+      assert_true(length > 0 && (size_t)length < sizeof(gid));
+      memcpy(branch->gid, gid, (size_t)length + 1U);
+    }
     strcpy(branch->full_xid, "18446744073709551615");
     strcpy(branch->system_id, "7695692707854696465");
     strcpy(branch->database_oid, "16384");

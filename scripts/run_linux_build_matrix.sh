@@ -38,8 +38,25 @@ if [ "$mode" = with-tests ] || [ "${LOCKDC_VERSION_OVERRIDE+x}" = x ]; then
   configure_args+=(-DLOCKDC_VERSION_OVERRIDE="${LOCKDC_VERSION_OVERRIDE:-}")
 fi
 
-if "$script_dir/osxcross_available.sh"; then
-  presets+=(arm64-apple-darwin-release)
+source "$script_dir/darwin_release.sh"
+if [[ -f "$darwin_build/CMakeCache.txt" ]]; then
+  cached_host=$(darwin_cache_value LOCKDC_OSXCROSS_HOST)
+  if [[ -n "$cached_host" ]]; then
+    requested_host=${CPKT_OSXCROSS_HOST:-${LOCKDC_OSXCROSS_HOST:-}}
+    if [[ -n "$requested_host" && "$requested_host" != "$cached_host" ]]; then
+      printf 'Requested Darwin prefix %s conflicts with cached prefix %s. Run make clean before switching toolchains.\n' \
+        "$requested_host" "$cached_host" >&2
+      exit 1
+    fi
+    export CPKT_OSXCROSS_HOST=$cached_host
+  fi
+fi
+if "$script_dir/osxcross_available.sh" --prepare; then
+  # Configure and smoke-test the selected SDK before building any target.
+  presets=(arm64-apple-darwin-release "${presets[@]}")
+elif [[ "$mode" == with-tests || -v OSXCROSS_SDKROOT ]]; then
+  printf 'release-matrix: required Darwin toolchain unavailable (prefix %s)\n' "${CPKT_OSXCROSS_HOST:-auto}" >&2
+  exit 1
 else
   printf '[build] skipping arm64-apple-darwin-release: osxcross toolchain not available\n'
 fi
@@ -55,6 +72,9 @@ for preset in "${presets[@]}"; do
     esac
   fi
   cmake --preset "$preset" "${configure_args[@]}"
+  if [[ "$preset" == arm64-apple-darwin-release ]]; then
+    darwin_smoke
+  fi
   build_args=()
   if [ "${#targets[@]}" -gt 0 ]; then
     build_args=(--target "${targets[@]}")

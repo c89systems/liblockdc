@@ -31,7 +31,7 @@ storage settings. Fork before opening, or exec before using Pouch in the child.
 
 The writable directory receiver is available with
 `-DLOCKDC_ENABLE_POUCH_MULTIFILE=ON` and `pouch+multifile://`. Its
-[legacy storage specification](archive/pouch-multifile-storage.md) documents
+[legacy storage specification](https://github.com/c89systems/liblockdc/blob/trunk/docs/archive/pouch-multifile-storage.md) documents
 the directory layout, codec work files and multifile-specific behavior.
 
 ## Upgrade a multifile root
@@ -304,4 +304,4 @@ sudo rmdir /mnt/lockdc-nfs-a /srv/lockdc-nfs-test
 | Ordered positions, append receipts and edits | [Collections](collections.md), [atomic edits](collection-edits.md) |
 | Queue-based effects, retry and retention | [Inbox/outbox](inbox-outbox.md), [dispatchers](outbox-dispatch-architecture.md) |
 | Local coordinator and external participants | [XA](xa.md), [PostgreSQL](postgres.md) |
-| Ownership, streaming and ABI | [C API](c-api.md), [public header](../include/lc/lc.h) |
+| Ownership, streaming and ABI | [C API](c-api.md), [public header](https://github.com/c89systems/liblockdc/blob/trunk/include/lc/lc.h) |

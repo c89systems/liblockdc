@@ -3,10 +3,10 @@
 set -euo pipefail
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-repo_root="$(CDPATH= cd -- "$script_dir/.." && pwd)"
+repo_root="$(CDPATH= cd -- "$script_dir/.." && pwd -P)"
 timed_bin="$script_dir/run_timed.sh"
-if [ "$#" -ne 2 ] || { [ "$1" != stage ] && [ "$1" != verify ]; }; then
-    printf 'usage: %s stage|verify OUTPUT_DIR\n' "$0" >&2
+if [ "$#" -ne 2 ] || { [ "$1" != stage ] && [ "$1" != release ] && [ "$1" != verify ]; }; then
+    printf 'usage: %s stage|release|verify OUTPUT_DIR\n' "$0" >&2
     exit 2
 fi
 mode=$1
@@ -47,6 +47,22 @@ require_command cmake
 
 cd "$repo_root"
 
+if [[ "$mode" == release ]]; then
+    unset LD_LIBRARY_PATH
+
+    LOCKDC_BUILD_POSTGRES=${LOCKDC_BUILD_POSTGRES:-OFF} bash "$script_dir/run_linux_build_matrix.sh" with-tests
+
+    for preset in x86_64-linux-gnu-release x86_64-linux-musl-release; do
+      "$script_dir/run_timed.sh" "release-matrix test $preset" \
+        ctest --preset "$preset" --output-on-failure --progress --stop-on-failure \
+          --timeout "${LOCKDC_CTEST_TIMEOUT:-300}" --parallel "${LOCKDC_CTEST_PARALLEL_LEVEL:-4}" \
+          -LE 'lifecycle-host|release-artifact|native-behavior' --no-tests=error
+    done
+
+    "$script_dir/run_timed.sh" "release-matrix cross tests" \
+      bash "$script_dir/cross_test.sh" release
+fi
+
 release_presets=(
     x86_64-linux-gnu-release
     x86_64-linux-musl-release
@@ -61,6 +77,30 @@ for release_preset in "${release_presets[@]}"; do
     require_build_tree "$release_preset"
 done
 
+# Verification follows the tools that produced the archive. Staging also
+# requires the selected installation to agree with the configured graph.
+source "$script_dir/darwin_release.sh"
+compiler=$(darwin_cache_value CMAKE_C_COMPILER)
+linker=$(darwin_cache_value CMAKE_LINKER)
+sdk=$(darwin_cache_value CMAKE_OSX_SYSROOT)
+prefix=${compiler##*/}
+prefix=${prefix%-clang}
+if [[ "$mode" == verify ]]; then
+    export OSXCROSS_ROOT=${compiler%/bin/*} CPKT_OSXCROSS_HOST=$prefix OSXCROSS_SDKROOT=$sdk
+else
+    export CPKT_OSXCROSS_HOST=${CPKT_OSXCROSS_HOST:-${LOCKDC_OSXCROSS_HOST:-$prefix}}
+fi
+description=$("$script_dir/cpkt-toolchains.sh" discover arm64-apple-darwin)
+resolved_sdk=$(sed -n 's/^sysroot=//p' <<<"$description")
+if ! grep -Fxq 'status=ready' <<<"$description" ||
+   ! grep -Fxq "cc=$compiler" <<<"$description" ||
+   ! grep -Fxq "ld=$linker" <<<"$description" ||
+   [[ ${sdk##*/} != "${resolved_sdk##*/}" || ! ${sdk%/*} -ef ${resolved_sdk%/*} ]]; then
+    echo 'Darwin toolchain unavailable or inconsistent with the Release build. Check osxcross and rebuild the matrix.' >&2
+    exit 1
+fi
+export OSXCROSS_SDKROOT=$sdk
+
 host_release_preset=x86_64-linux-gnu-release
 host_lua_runner="$repo_root/build/$host_release_preset/lockdc_lua_runner"
 release_version=$(sed -n 's/^set(LOCKDC_VERSION "\(.*\)")$/\1/p' "$repo_root/build/$host_release_preset/package-metadata.cmake")
@@ -69,7 +109,10 @@ if [[ ! "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-if [ "$mode" = stage ]; then
+if [[ "$mode" == stage ]]; then
+    darwin_smoke
+fi
+if [[ "$mode" != verify ]]; then
     "$timed_bin" "release-matrix package clean-dist" cmake \
         -DLOCKDC_ROOT="$repo_root" -DLOCKDC_DIST_DIR="$output" \
         -P "$repo_root/cmake/package_clean_dist.cmake"

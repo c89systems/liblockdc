@@ -42,8 +42,11 @@ components. With the capability enabled, ordinary package assembly additionally
 creates `liblockdc-postgres-VERSION-TARGET.tar.gz`. This separate provider SDK
 contains both available link variants, its public header, CMake/pkg-config
 imports, notices, licenses and consumed SDK provenance. It includes no core
-library or native-client SDK. Install it alongside a compatible core SDK from
-0.32.0 and the compatible official cpkt/cpktdb SDKs. Their prefixes may differ.
+library or native-client SDK. The provider (ABI 0) requires a compatible
+core SDK (ABI 10, version 0.32.0 or later). The release uses cpktdb 0.4.0.
+Its CMake package `CpktPostgres` and pkg-config module `cpkt-postgres` use the
+PostgreSQL version, with a minimum of 18.6. The core, provider, cpkt and
+cpktdb SDKs can have separate prefixes.
 The complete release checksum inventory includes selected provider archives.
 
 The separate pkg-config module is `lockdc-postgres`. As with cpktdb, pkg-config
@@ -106,7 +109,7 @@ Ownerless raw terminal replays retain the recorded epoch; they cannot fence a
 managed owner by supplying a different term. Ownership changes still require
 the fenced recovery claim.
 Missing capability retains the journal and keeps Pouch publication
-closed. The [compiled integration example](../tests/integration/test_postgres_xa.c)
+closed. The [compiled integration example](https://github.com/c89systems/liblockdc/blob/trunk/tests/integration/test_postgres_xa.c)
 exercises these operations across two independent PostgreSQL servers and Pouch,
 including acknowledgement loss and server restart.
 
@@ -336,7 +339,7 @@ vote. Discovering prepared work after ABORT records observation for cleanup;
 it never changes the vote or global decision.
 
 The public-only executable usage and fault cases are in
-[`tests/integration/test_postgres_xa.c`](../tests/integration/test_postgres_xa.c).
+[`tests/integration/test_postgres_xa.c`](https://github.com/c89systems/liblockdc/blob/trunk/tests/integration/test_postgres_xa.c).
 With the provider selected, build `lc_integration_postgres_static` and
 `lc_integration_postgres_shared`, then run `ctest -R '^postgres_xa_native_test$'`.
 The rootless Podman Kube runner starts two independent pinned PostgreSQL servers

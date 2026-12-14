@@ -1,4 +1,4 @@
-set(CPKT_BOOTLIN_TOOLCHAIN_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+include("${CMAKE_CURRENT_LIST_DIR}/LcLifecycleScripts.cmake")
 
 function(cpkt_read_resolver_value out key description)
     string(REGEX MATCH "(^|\n)${key}=([^\r\n]+)" match "${description}")
@@ -10,8 +10,7 @@ function(cpkt_read_resolver_value out key description)
 endfunction()
 
 function(cpkt_configure_bootlin_toolchain target_id)
-    set(resolver "${CPKT_BOOTLIN_TOOLCHAIN_MODULE_DIR}/../scripts/cpkt-toolchains.sh")
-    get_filename_component(resolver "${resolver}" ABSOLUTE)
+    set(resolver "${CPKT_LIFECYCLE_SCRIPTS_DIR}/cpkt-toolchains.sh")
     if(NOT EXISTS "${resolver}")
         message(FATAL_ERROR
             "Missing lifecycle Bootlin resolver: ${resolver}")

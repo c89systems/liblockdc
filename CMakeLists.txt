@@ -1148,6 +1148,7 @@ if(LOCKDC_INSTALL)
         COMPONENT dev
     )
 
+    include(LcPublicGuides)
     foreach(_lc_component runtime dev)
         install(FILES
             "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
@@ -1156,11 +1157,11 @@ if(LOCKDC_INSTALL)
             DESTINATION share/doc/liblockdc
             COMPONENT "${_lc_component}"
         )
-        install(DIRECTORY docs/
-            DESTINATION share/doc/liblockdc/docs
-            COMPONENT "${_lc_component}"
-            FILES_MATCHING PATTERN "*.md"
-        )
+        foreach(guide IN LISTS lockdc_public_guides)
+            get_filename_component(guide_dir "${guide}" DIRECTORY)
+            install(FILES "${guide}" DESTINATION "share/doc/liblockdc/${guide_dir}"
+                COMPONENT "${_lc_component}")
+        endforeach()
     endforeach()
 endif()
 
@@ -1404,7 +1405,6 @@ endif()
 
 if(LOCKDC_BUILD_TESTS AND LOCKDC_ENABLE_COVERAGE AND LOCKDC_GCOV_BIN)
     add_custom_target(coverage-report
-        COMMAND ${CMAKE_CTEST_COMMAND} --test-dir ${CMAKE_CURRENT_BINARY_DIR} --output-on-failure
         COMMAND ${CMAKE_COMMAND} -E env GCOV=${LOCKDC_GCOV_BIN}
                 ${CMAKE_CURRENT_SOURCE_DIR}/scripts/coverage_report.sh
                 ${CMAKE_CURRENT_BINARY_DIR}
